@@ -22,6 +22,15 @@ export class VirtualKeypad {
     // UI References
     this.headerText = null;
     this.displayText = null;
+    this.onSpeak = null; // Optional speech callback(text, options)
+  }
+
+  _speak(text, options = {}) {
+    if (typeof this.onSpeak === 'function') {
+      this.onSpeak(text, options);
+    } else if (typeof window !== 'undefined' && window.hud && typeof window.hud.speak === 'function') {
+      window.hud.speak(text, options);
+    }
   }
 
   init(parent) {
@@ -221,6 +230,11 @@ export class VirtualKeypad {
     this.syncGrabHandle();
     this.updateDisplay();
     this.enforceDepth();
+
+    if (!(typeof optionsOrValue === 'object' && optionsOrValue?.silentOpen)) {
+      const spokenTitle = String(this.title || 'PIN').toLowerCase().replace(/^enter\s+/, '');
+      this._speak(`Virtual keypad opened to enter ${spokenTitle}. Enter digits and select OK, or Cancel to close.`);
+    }
   }
 
   close() {
@@ -237,24 +251,45 @@ export class VirtualKeypad {
   }
 
   cancel() {
-    if (this.onCancel) this.onCancel();
+    if (this.onCancel) {
+      this.onCancel();
+    } else {
+      this._speak('Keypad cancelled.');
+    }
     this.close();
   }
 
   handleInput(char) {
     if (char === 'OK') {
+      const len = this.value.length;
+      this._speak(len > 0 ? `Submitting ${len} ${len === 1 ? 'digit' : 'digits'}.` : 'Submitting empty code.');
       if (this.onEnter) this.onEnter(this.value);
       this.close();
     } else if (char === 'CANCEL') {
       this.cancel();
     } else if (char === 'DEL') {
-      this.value = this.value.slice(0, -1);
-      this.updateDisplay();
+      if (this.value.length === 0) {
+        this._speak('Input is already empty.');
+      } else {
+        this.value = this.value.slice(0, -1);
+        this.updateDisplay();
+        const len = this.value.length;
+        this._speak(len === 0 ? 'Input cleared.' : `Deleted. ${len} ${len === 1 ? 'digit' : 'digits'} entered.`);
+      }
     } else {
       // Digits (0-9)
       if (this.value.length < this.maxLength) {
         this.value += char;
         this.updateDisplay();
+        const len = this.value.length;
+        // Privacy-safe: never read masked PIN digits aloud
+        if (this.masked) {
+          this._speak(`Digit entered. ${len} ${len === 1 ? 'digit' : 'digits'}.`);
+        } else {
+          this._speak(`${char}. ${len} ${len === 1 ? 'digit' : 'digits'}.`);
+        }
+      } else {
+        this._speak(`Maximum of ${this.maxLength} digits reached. Select OK or Delete.`);
       }
     }
   }

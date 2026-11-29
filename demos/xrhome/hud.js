@@ -1,6 +1,9 @@
 import * as THREE from 'three';
 import * as xb from 'xrblocks';
 import { applyDepthBypassToUIRoot } from './services/occlusion-manager.js?v=20';
+import { cleanSpeechText } from './services/audio-guidance.js?v=1';
+
+const AUDIO_GUIDANCE_STORAGE_KEY = 'xrhome_audio_guidance_enabled';
 
 /**
  * HUDManager
@@ -21,21 +24,114 @@ export class HUDManager {
         this.lines = []; 
         this.maxLines = 5;
         this.isScanning = false;
+
+        // Audible Guidance Toggle (persisted locally, enabled by default for accessibility)
+        this.audioEnabled = this._loadAudioPreference();
+        this._lastSpokenText = '';
+        this._lastSpokenTime = 0;
         
         // 3D UI Refs
         this.statusText = null;
         this.scanButton = null;
+        this.audioToggleButton = null;
         this.clearPairingsButton = null;
         this.onResetPairings = null;
         this.onOpenRoomMenu = null;
+        this.onAudioToggle = null;
         this.logGrid = null;
     }
 
-    speak(text) {
-        if ('speechSynthesis' in window) {
-            window.speechSynthesis.cancel();
-            const utterance = new SpeechSynthesisUtterance(text);
-            window.speechSynthesis.speak(utterance);
+    _loadAudioPreference() {
+        try {
+            const saved = localStorage.getItem(AUDIO_GUIDANCE_STORAGE_KEY);
+            if (saved === null) return true;
+            return saved === 'true';
+        } catch (_) {
+            return true;
+        }
+    }
+
+    _saveAudioPreference() {
+        try {
+            localStorage.setItem(AUDIO_GUIDANCE_STORAGE_KEY, String(!!this.audioEnabled));
+        } catch (_) {}
+    }
+
+    stopSpeaking() {
+        if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+            try {
+                window.speechSynthesis.cancel();
+            } catch (_) {}
+        }
+    }
+
+    setAudioEnabled(enabled, { announce = true } = {}) {
+        const nextState = !!enabled;
+        this.audioEnabled = nextState;
+        this._saveAudioPreference();
+
+        if (!nextState) {
+            this.stopSpeaking();
+        }
+
+        if (this.mode === '2D') {
+            this.draw2D();
+        } else if (this.panel) {
+            // Re-render menu to refresh toggle button label, icon, and highlight state cleanly
+            this.renderMenu();
+        }
+
+        this.log(nextState ? 'Audio Guidance: ON' : 'Audio Guidance: OFF', '#FFFFFF');
+
+        if (announce) {
+            if (nextState) {
+                this.speak('Audio guidance enabled. Spoken device status and spatial directions are active.', { force: true, interrupt: true });
+            } else {
+                this.speak('Audio guidance muted.', { force: true, interrupt: true });
+            }
+        }
+
+        if (this.onAudioToggle) {
+            this.onAudioToggle(this.audioEnabled);
+        }
+    }
+
+    toggleAudio() {
+        this.setAudioEnabled(!this.audioEnabled);
+    }
+
+    speak(text, options = {}) {
+        const {
+            interrupt = true,
+            force = false,
+            dedupeMs = 700,
+            rate = 1.0
+        } = options || {};
+
+        if (!this.audioEnabled && !force) return;
+
+        const cleaned = cleanSpeechText(text);
+        if (!cleaned) return;
+
+        const now = Date.now();
+        if (!force && cleaned === this._lastSpokenText && (now - this._lastSpokenTime) < dedupeMs) {
+            return;
+        }
+        this._lastSpokenText = cleaned;
+        this._lastSpokenTime = now;
+
+        if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+            try {
+                if (interrupt) {
+                    window.speechSynthesis.cancel();
+                }
+                const utterance = new SpeechSynthesisUtterance(cleaned);
+                utterance.lang = 'en-US';
+                utterance.rate = rate;
+                window.speechSynthesis.speak(utterance);
+            } catch (err) {
+                console.warn('[HUD] Speech synthesis error:', err);
+            }
         }
     }
     
@@ -209,6 +305,9 @@ export class HUDManager {
             onClick: () => {
                 this.isMenuExpanded = !this.isMenuExpanded;
                 this.renderMenu();
+                this.speak(this.isMenuExpanded
+                    ? 'HUD expanded. Showing Scan, Audio Guidance, Room Menu, and Clear Pairings.'
+                    : 'HUD collapsed to compact view. Scan and Audio Guidance remain available.');
             }
         });
         this.toggleBtn = toggleBtn;
@@ -243,7 +342,31 @@ export class HUDManager {
             children: logChildren
         });
 
-        const actionButtons = [this.scanButton];
+        this.audioToggleButton = new xb.UIButton({
+            label: this.audioEnabled ? "AUDIO GUIDANCE: ON" : "AUDIO GUIDANCE: OFF",
+            icon: this.audioEnabled ? "volume_up" : "volume_off",
+            ariaLabel: this.audioEnabled ? "Mute Audio Guidance" : "Enable Audio Guidance",
+            userData: { interactive: true },
+            style: {
+                width: '100%',
+                height: 38,
+                borderRadius: 12,
+                backgroundColor: this.audioEnabled ? 'rgba(255, 255, 255, 0.28)' : 'rgba(255, 255, 255, 0.10)',
+                borderWidth: this.audioEnabled ? 1.5 : 1,
+                borderColor: this.audioEnabled ? '#FFFFFF' : 'rgba(255, 255, 255, 0.55)',
+                color: '#FFFFFF',
+                ':hover': {
+                    backgroundColor: 'rgba(255, 255, 255, 0.75)',
+                    color: '#000000',
+                    borderColor: '#FFFFFF',
+                },
+            },
+            onClick: () => {
+                this.toggleAudio();
+            }
+        });
+
+        const actionButtons = [this.scanButton, this.audioToggleButton];
         if (this.isMenuExpanded) {
             const roomMenuBtn = new xb.UIButton({
                 label: "ROOM & DEVICE MENU",
@@ -330,7 +453,7 @@ export class HUDManager {
 
         // 3D Physical Grab & Raycast Collider for WebXR direct and distant dragging
         // Note: Raw THREE.Mesh CANNOT be added to UICard (.add validates UIElement/TransformScript)
-        const grabGeom = new THREE.PlaneGeometry(0.56, this.isMenuExpanded ? 0.48 : 0.24);
+        const grabGeom = new THREE.PlaneGeometry(0.56, this.isMenuExpanded ? 0.56 : 0.32);
         const grabMat = new THREE.MeshBasicMaterial({
             transparent: true,
             opacity: 0.0,
@@ -459,6 +582,17 @@ export class HUDManager {
         
         this.scanButtonRect = { x: 20, y: scanY, w: 140, h: 40 };
 
+        // 2D Audio Guidance Toggle Button
+        const audioX = 176;
+        const audioW = 165;
+        ctx.fillStyle = this.audioEnabled ? '#ffffff' : '#444444';
+        ctx.fillRect(audioX, scanY, audioW, 40);
+        ctx.fillStyle = this.audioEnabled ? '#000000' : '#FFFFFF';
+        ctx.textAlign = 'center';
+        ctx.font = 'bold 18px Arial';
+        ctx.fillText(this.audioEnabled ? "AUDIO: ON" : "AUDIO: OFF", audioX + audioW / 2, scanY + 27);
+        this.audioButtonRect = { x: audioX, y: scanY, w: audioW, h: 40 };
+
         if (this.currentLights) {
             const video = document.getElementById('webrtc-video');
             let offsetX = 0, offsetY = 0, displayedW = w, displayedH = h;
@@ -538,6 +672,13 @@ export class HUDManager {
             const b = this.scanButtonRect;
             if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) {
                 return { type: 'SCAN' };
+            }
+        }
+
+        if (this.audioButtonRect) {
+            const a = this.audioButtonRect;
+            if (x >= a.x && x <= a.x + a.w && y >= a.y && y <= a.y + a.h) {
+                return { type: 'AUDIO_TOGGLE' };
             }
         }
         

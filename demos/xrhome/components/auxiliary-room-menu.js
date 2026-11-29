@@ -10,11 +10,12 @@ import * as xb from 'xrblocks';
 import { applyDepthBypassToUIRoot } from '../services/occlusion-manager.js?v=20';
 
 export class AuxiliaryRoomMenu {
-    constructor({ scene, smartHome, virtualLights = [], onLocate = null }) {
+    constructor({ scene, smartHome, virtualLights = [], onLocate = null, onSpeak = null }) {
         this.scene = scene;
         this.smartHome = smartHome;
         this.virtualLights = virtualLights;
         this.onLocate = onLocate;
+        this.onSpeak = onSpeak;
 
         this.panel = null;
         this.isOpen = false;
@@ -22,6 +23,14 @@ export class AuxiliaryRoomMenu {
         this.expandedAreas = new Set();
         this.tracerLine = null;
         this.tracerTimeout = null;
+    }
+
+    _speak(text, options = {}) {
+        if (typeof this.onSpeak === 'function') {
+            this.onSpeak(text, options);
+        } else if (typeof window !== 'undefined' && window.hud && typeof window.hud.speak === 'function') {
+            window.hud.speak(text, options);
+        }
     }
 
     /**
@@ -38,15 +47,30 @@ export class AuxiliaryRoomMenu {
     open(camera) {
         this.isOpen = true;
         this.render(camera);
+
+        // Announce high-level room/device summary for visually impaired navigation
+        const devices = Array.from((this.smartHome && this.smartHome.devices) ? this.smartHome.devices.values() : [])
+            .filter(d => !d.id.startsWith('button.') && !d.id.startsWith('select.') && !d.id.startsWith('binary_sensor.'));
+        const areas = new Set(devices.map(d => d.area || 'Other'));
+        const activeCount = devices.filter(d => d.isOn || d.state === 'on').length;
+        if (devices.length === 0) {
+            this._speak('Opened Room and Device Navigator. No smart home devices are currently loaded.');
+        } else {
+            this._speak(`Opened Room and Device Navigator. ${areas.size} ${areas.size === 1 ? 'room' : 'rooms'} available, ${activeCount} of ${devices.length} devices currently active.`);
+        }
     }
 
     close() {
+        const wasOpen = this.isOpen;
         this.isOpen = false;
         if (this.panel && this.scene) {
             this.scene.remove(this.panel);
             this.panel = null;
         }
         this.clearTracer();
+        if (wasOpen) {
+            this._speak('Closed Room and Device Navigator.');
+        }
     }
 
     /**
@@ -212,6 +236,7 @@ export class AuxiliaryRoomMenu {
                 },
                 onClick: async () => {
                     const targetState = !isAnyActive;
+                    this._speak(`Turning ${targetState ? 'on' : 'off'} all ${areaDevs.length} ${areaDevs.length === 1 ? 'device' : 'devices'} in ${areaName}.`);
                     const promises = [];
                     for (const dev of areaDevs) {
                         const domain = dev.domain || dev.id.split('.')[0];
@@ -261,9 +286,14 @@ export class AuxiliaryRoomMenu {
 
                     // Concurrently dispatch Home Assistant API calls in background
                     try {
-                        await Promise.allSettled(promises);
+                        const results = await Promise.allSettled(promises);
+                        const failedCount = results.filter(r => r.status === 'rejected' || r.value === false).length;
+                        if (failedCount > 0) {
+                            this._speak(`${failedCount} ${failedCount === 1 ? 'device' : 'devices'} in ${areaName} did not respond.`, { interrupt: false });
+                        }
                     } catch (e) {
                         console.warn(`[AuxiliaryRoomMenu] Error toggling area devices:`, e);
+                        this._speak(`Error updating devices in ${areaName}.`, { interrupt: false });
                     }
                 }
             });
@@ -286,8 +316,17 @@ export class AuxiliaryRoomMenu {
                     },
                 },
                 onClick: () => {
-                    if (isExpanded) this.expandedAreas.delete(areaName);
-                    else this.expandedAreas.add(areaName);
+                    if (isExpanded) {
+                        this.expandedAreas.delete(areaName);
+                        this._speak(`Collapsed ${areaName}.`);
+                    } else {
+                        this.expandedAreas.add(areaName);
+                        const activeNames = onDevs.slice(0, 3).map(d => d.name || d.id).join(', ');
+                        const activeDetail = onDevs.length > 0
+                            ? ` Active: ${activeNames}${onDevs.length > 3 ? ` and ${onDevs.length - 3} more` : ''}.`
+                            : '';
+                        this._speak(`Expanded ${areaName}. ${onDevs.length} of ${areaDevs.length} devices active.${activeDetail}`);
+                    }
                     this.render();
                 }
             });
@@ -362,32 +401,45 @@ export class AuxiliaryRoomMenu {
 
                             this.render();
 
+                            if (domain === 'lock') {
+                                this._speak(`${nextOn ? 'Locking' : 'Unlocking'} ${devName} in ${areaName}.`);
+                            } else if (domain === 'cover') {
+                                this._speak(`Toggling ${devName} in ${areaName}.`);
+                            } else {
+                                this._speak(`${devName} in ${areaName} turned ${nextOn ? 'on' : 'off'}.`);
+                            }
+
                             try {
+                                let res = true;
                                 if (domain === 'light') {
                                     if (typeof this.smartHome.toggleLight === 'function') {
-                                        await this.smartHome.toggleLight(dev.id, nextOn);
+                                        res = await this.smartHome.toggleLight(dev.id, nextOn);
                                     } else if (typeof this.smartHome.controlDevice === 'function') {
-                                        await this.smartHome.controlDevice(dev.id, nextOn ? 'turn_on' : 'turn_off', {}, 'light');
+                                        res = await this.smartHome.controlDevice(dev.id, nextOn ? 'turn_on' : 'turn_off', {}, 'light');
                                     }
                                 } else if (domain === 'switch') {
                                     if (typeof this.smartHome.toggleSwitch === 'function') {
-                                        await this.smartHome.toggleSwitch(dev.id, nextOn);
+                                        res = await this.smartHome.toggleSwitch(dev.id, nextOn);
                                     } else if (typeof this.smartHome.controlDevice === 'function') {
-                                        await this.smartHome.controlDevice(dev.id, nextOn ? 'turn_on' : 'turn_off', {}, 'switch');
+                                        res = await this.smartHome.controlDevice(dev.id, nextOn ? 'turn_on' : 'turn_off', {}, 'switch');
                                     }
                                 } else if (domain === 'lock') {
                                     if (typeof this.smartHome.controlLock === 'function') {
-                                        await this.smartHome.controlLock(dev.id, nextOn ? 'lock' : 'unlock');
+                                        res = await this.smartHome.controlLock(dev.id, nextOn ? 'lock' : 'unlock');
                                     }
                                 } else if (domain === 'cover') {
                                     if (typeof this.smartHome.toggleCover === 'function') {
-                                        await this.smartHome.toggleCover(dev.id);
+                                        res = await this.smartHome.toggleCover(dev.id);
                                     }
                                 } else if (typeof this.smartHome.controlDevice === 'function') {
-                                    await this.smartHome.controlDevice(dev.id, nextOn ? 'turn_on' : 'turn_off', {}, domain);
+                                    res = await this.smartHome.controlDevice(dev.id, nextOn ? 'turn_on' : 'turn_off', {}, domain);
+                                }
+                                if (res === false) {
+                                    this._speak(`Failed to update ${devName}.`, { interrupt: false });
                                 }
                             } catch (e) {
                                 console.warn(`[AuxiliaryRoomMenu] Error toggling device ${dev.id}:`, e);
+                                this._speak(`Error communicating with ${devName}.`, { interrupt: false });
                             }
                         }
                     });
@@ -415,7 +467,7 @@ export class AuxiliaryRoomMenu {
                             if (targetVL) {
                                 this.emitTracer(targetVL);
                             }
-                            if (this.onLocate) this.onLocate(dev, targetVL);
+                            if (this.onLocate) this.onLocate(dev, targetVL, activeCamera);
                         }
                     });
 

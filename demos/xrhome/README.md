@@ -99,6 +99,13 @@ Each device domain features a custom-engineered, glassmorphic 3D spatial panel w
 - **Smart Interactive vs. Drag Zones**: Transparently passes through clicks to HUD action buttons (Scan, Clear Pairings, Room Menu, Expand/Collapse) and Keypad keys while card margins, headers, log panels, and top grab bars initiate drag.
 - **World-Anchor Initialization**: Ensured the 3D HUD always mounts to the world scene (`xb.scene` / `worldScene`) rather than `camera`, preventing head-locked HUD drift.
 
+### 12. Accessible Audio Guidance, Spatial Narration & Unpaired Card Dragging (Version 2.22)
+
+- **Main HUD Audio Guidance Toggle**: Added a persistent **AUDIO GUIDANCE: ON / OFF** toggle (`volume_up` / `volume_off`) directly on the 3D HUD (visible in both expanded and collapsed modes) and 2D Desktop HUD, backed by `localStorage` with immediate speech cancellation on mute, emoji/unit sanitization, deduplication, and priority queuing.
+- **Spatial & Accessibility Narration (`services/audio-guidance.js`)**: Translates 3D head-relative bearings (left/right/ahead/behind, distance, elevation, and behind-wall occlusion), natural color/Kelvin names, and live Home Assistant telemetry into clear spoken guidance across all device domains for users with vision impairments.
+- **Comprehensive Spoken Navigation & Proactive Alerts**: Added rich spoken feedback across startup home summaries, room scanning detections with spatial directions, Auxiliary Room & Device Navigator (open/close, room expand, batch controls, and directional Locate cues), gaze expansion, security pass-through summon/return, pairing picker navigation, thermostats, lighting sliders/presets, privacy-safe masked PIN keypad entry, and non-interrupting external safety/appliance alerts (locks, garage obstructions, oven/dishwasher completion, Litter-Robot faults).
+- **Physical `CardGrabHandle` & Ray-Guided Unpaired Card Dragging**: Extended the physical `THREE.Mesh` grab-collider and visual grab-bar architecture to `VirtualLight3D` unpaired cards and unlocked lighting groups, resolving `@pmndrs/uikit` raycasting misses, preventing HUD proximity grabs from stealing card selections, preserving user-dragged positions across scans, and enabling smooth ray-guided arc repositioning.
+
 ---
 
 ## User Interaction Guide
@@ -240,6 +247,7 @@ demos/xrhome/
 ├── components/
 │   └── auxiliary-room-menu.js # Unified Auxiliary Room/Area Device Selector & Control Menu
 ├── services/
+│   ├── audio-guidance.js      # Spatial direction & accessible TTS narration helpers
 │   ├── firebase-ha-integration.js  # WebSocket bus, state hydration & entity management
 │   ├── group-manager.js       # Lighting and appliance group manager
 │   └── occlusion-manager.js   # Spatial occlusion and security pass-through manager

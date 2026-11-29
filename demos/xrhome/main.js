@@ -138,6 +138,14 @@ class HUDInteraction extends xb.Script {
             }
 
             if (abortDrag) {
+                if (activeDraggedObject) {
+                    activeDraggedObject.isDragging = false;
+                    if (activeDraggedObject.grabBar && activeDraggedObject.grabBar.setStyle) {
+                        activeDraggedObject.grabBar.setStyle({ backgroundColor: 'rgba(255, 255, 255, 0.45)' });
+                    } else if (hud && activeDraggedObject === hud.panel && hud.grabBar && hud.grabBar.setStyle) {
+                        hud.grabBar.setStyle({ backgroundColor: 'rgba(255, 255, 255, 0.40)' });
+                    }
+                }
                 dragController = null;
                 activeDraggedObject = null;
                 isActivelyDragging = false;
@@ -181,9 +189,9 @@ class HUDInteraction extends xb.Script {
                     hud.syncGrabHandle();
                 }
             } else if (isVL) {
-                // Use controller translation delta from initial drag click for Virtual Lights
-                _scratchDragOffset.copy(_scratchDragPos).sub(dragStartControllerPos);
-                objectToMove.position.copy(dragStartCardPos).add(_scratchDragOffset);
+                // Ray / Laser-guided arc dragging: Controller orientation steers Virtual Light along ray arc at grab distance
+                _scratchDragOffset.copy(dragOffset).applyQuaternion(_scratchDragQuat);
+                objectToMove.position.copy(_scratchDragPos).add(_scratchDragOffset);
                 objectToMove.hasBeenMoved = true;
                 
                 // Keep the panel upright and smoothly facing the user horizontally (no pitching into the floor, no roll)
@@ -198,6 +206,9 @@ class HUDInteraction extends xb.Script {
                 }
                 
                 if (objectToMove.updateMatrixWorld) objectToMove.updateMatrixWorld(true);
+                if (typeof objectToMove.syncGrabHandle === 'function') {
+                    objectToMove.syncGrabHandle();
+                }
             } else {
                 // Standard logic for Keypad panels
                 _scratchDragOffset.copy(dragOffset).applyQuaternion(_scratchDragQuat);
@@ -434,7 +445,7 @@ class HUDInteraction extends xb.Script {
                         if (!vl.isProximityExpanded) {
                             if (isGazeTriggered) {
                                 hud.log(`Gaze activated ${vl.labelText}`, '#FFFFFF');
-                                hud.speak(`${vl.labelText} expanded`);
+                                hud.speak(describeDeviceState(vl, { includeArea: true, includeControlsHint: true }));
                             }
                             if (typeof vl.setExpanded === 'function') {
                                 vl.setExpanded(true);
@@ -491,6 +502,7 @@ class HUDInteraction extends xb.Script {
 
 function onXRSelectStart(event) {
     const controller = event.target;
+    if (dragController === controller && isActivelyDragging) return;
     
     function isDescendant(obj, root) {
         let curr = obj;
@@ -506,6 +518,7 @@ function onXRSelectStart(event) {
         // Direct checks for HUD and Keypad interactive controls
         if (hud) {
             if (hud.scanButton && (obj === hud.scanButton || isDescendant(obj, hud.scanButton))) return true;
+            if (hud.audioToggleButton && (obj === hud.audioToggleButton || isDescendant(obj, hud.audioToggleButton))) return true;
             if (hud.clearPairingsButton && (obj === hud.clearPairingsButton || isDescendant(obj, hud.clearPairingsButton))) return true;
             if (hud.toggleBtn && (obj === hud.toggleBtn || isDescendant(obj, hud.toggleBtn))) return true;
             if (hud.roomMenuBtn && (obj === hud.roomMenuBtn || isDescendant(obj, hud.roomMenuBtn))) return true;
@@ -520,11 +533,17 @@ function onXRSelectStart(event) {
         try {
             if (typeof xb !== 'undefined' && xb.core && xb.core.interaction && xb.core.interaction.registry) {
                 const resolved = xb.core.interaction.registry.resolve(obj);
-                if (resolved && resolved.logical) {
-                    const el = resolved.logical;
-                    if (el.onClick || el.onInput || el.onChange || el.name === 'UIButton' || el.name === 'UISlider' || el.isButton || (el.userData && el.userData.interactive)) {
+                let cur = resolved?.logical;
+                while (cur && cur !== root) {
+                    if (
+                        cur.onClick || cur.onInput || cur.onChange ||
+                        cur.name === 'UIButton' || cur.name === 'UISlider' || cur.isButton ||
+                        (typeof xb !== 'undefined' && ((xb.UIButton && cur instanceof xb.UIButton) || (xb.UISlider && cur instanceof xb.UISlider))) ||
+                        (cur.userData && cur.userData.interactive)
+                    ) {
                         return true;
                     }
+                    cur = cur.parent;
                 }
             }
         } catch (e) {}
@@ -541,7 +560,7 @@ function onXRSelectStart(event) {
     }
 
     // Define draggables: HUD, Keypad, and any unlinked Virtual Light panels or Lighting Groups
-    // Strict Guard: Gaze should NEVER drag HUD or Keypad
+    // Strict Guard: Gaze should NEVER drag HUD, Keypad, or Virtual Lights
     const draggables = [];
     if (!isGazeSource(controller)) {
         if (hud && hud.panel) {
@@ -552,13 +571,15 @@ function onXRSelectStart(event) {
             draggables.push(keypad.panel);
             if (keypad.grabHandle) draggables.push(keypad.grabHandle);
         }
-    }
-    if (virtualLights && virtualLights.length > 0) {
-        for (const vl of virtualLights) {
-            const isPaired = !!(vl.realDevice || vl.linkedNodeId || vl.isLightingGroup);
-            const canDrag = (!isPaired || (vl.isLightingGroup && !vl.isPositionLocked)) && !vl.isSelectingDevice;
-            if (canDrag && vl.panel) {
-                draggables.push(vl.panel);
+        if (virtualLights && virtualLights.length > 0) {
+            for (const vl of virtualLights) {
+                const isPaired = !!(vl.realDevice || vl.linkedNodeId || vl.isLightingGroup);
+                const canDrag = (!isPaired || (vl.isLightingGroup && !vl.isPositionLocked)) && !vl.isSelectingDevice;
+                if (canDrag && vl.panel) {
+                    if (typeof vl.syncGrabHandle === 'function') vl.syncGrabHandle();
+                    draggables.push(vl.panel);
+                    if (vl.grabHandle) draggables.push(vl.grabHandle);
+                }
             }
         }
     }
@@ -611,7 +632,7 @@ function onXRSelectStart(event) {
     let hit = intersects.length > 0 ? intersects[0] : null;
 
     // Secondary check: examine intersections recorded by XRBlocks input engine this frame
-    if (!hit && typeof xb !== 'undefined' && xb.core?.input?.intersectionsForController) {
+    if (!hit && !isGazeSource(controller) && typeof xb !== 'undefined' && xb.core?.input?.intersectionsForController) {
         const inputIsects = xb.core.input.intersectionsForController.get(controller);
         if (inputIsects && inputIsects.length > 0) {
             for (const isect of inputIsects) {
@@ -623,21 +644,43 @@ function onXRSelectStart(event) {
                     hit = isect;
                     break;
                 }
+                if (virtualLights && virtualLights.length > 0) {
+                    let matchedVL = false;
+                    for (const vl of virtualLights) {
+                        if (!vl || !vl.panel) continue;
+                        const isPaired = !!(vl.realDevice || vl.linkedNodeId || vl.isLightingGroup);
+                        const canDrag = (!isPaired || (vl.isLightingGroup && !vl.isPositionLocked)) && !vl.isSelectingDevice;
+                        if (!canDrag) continue;
+                        const uiMount = getUIMountObject(vl.panel);
+                        if (
+                            isect.object === vl.panel ||
+                            isect.object === vl.grabHandle ||
+                            isDescendant(isect.object, vl) ||
+                            (uiMount && isDescendant(isect.object, uiMount))
+                        ) {
+                            hit = isect;
+                            matchedVL = true;
+                            break;
+                        }
+                    }
+                    if (matchedVL) break;
+                }
             }
         }
     }
 
-    // Tertiary check: Ergonomic proximity touch/pinch grab for direct hand interaction (< 0.70m)
+    // Tertiary check: Ergonomic proximity touch/pinch grab for direct hand interaction (< 0.55m)
+    // Strictly AFTER both primary and secondary checks (including virtualLights) so it never hijacks unpaired card grabs
     if (!hit && hud && hud.panel && !isGazeSource(controller)) {
         const cPos = new THREE.Vector3();
         controller.getWorldPosition(cPos);
         const hudWorldPos = new THREE.Vector3();
         hud.panel.getWorldPosition(hudWorldPos);
         const distToHUD = cPos.distanceTo(hudWorldPos);
-        if (distToHUD < 0.70) {
+        if (distToHUD < 0.55) {
             const forward = new THREE.Vector3(0, 0, -1).applyMatrix4(tempMatrix);
             const toHUD = new THREE.Vector3().subVectors(hudWorldPos, cPos).normalize();
-            if (distToHUD < 0.40 || forward.dot(toHUD) > 0.35) {
+            if (forward.dot(toHUD) > 0.65) {
                 hit = { object: hud.grabHandle || hud.panel, point: hudWorldPos };
             }
         }
@@ -653,10 +696,12 @@ function onXRSelectStart(event) {
             let isInteractiveClick = isInteractive(hit.object, hud.panel);
             if (!isInteractiveClick && hit.point) {
                 const localHit = hud.panel.worldToLocal(hit.point.clone());
-                const isOverToggleBtn = (localHit.x > 0.16 && localHit.y > 0.08);
+                const isOverToggleBtn = hud.isMenuExpanded
+                    ? (localHit.x > 0.16 && localHit.y > 0.08)
+                    : (localHit.x > 0.16 && localHit.y > 0.05);
                 const isOverActionButtons = hud.isMenuExpanded 
-                    ? (localHit.y < -0.02 && localHit.y > -0.22 && Math.abs(localHit.x) < 0.23)
-                    : (localHit.y < -0.02 && localHit.y > -0.10 && Math.abs(localHit.x) < 0.23);
+                    ? (localHit.y < -0.01 && localHit.y > -0.28 && Math.abs(localHit.x) < 0.24)
+                    : (localHit.y < -0.01 && localHit.y > -0.16 && Math.abs(localHit.x) < 0.24);
                 if (isOverToggleBtn || isOverActionButtons) {
                     isInteractiveClick = true;
                 }
@@ -722,16 +767,72 @@ function onXRSelectStart(event) {
 
         // 3. Virtual Light: Move the entire VirtualLight3D group directly so position is preserved!
         // Allow dragging initial unpaired cards and unlocked Lighting Group cards
-        if (virtualLights && virtualLights.length > 0) {
+        if (!isGazeSource(controller) && virtualLights && virtualLights.length > 0) {
             for (const vl of virtualLights) {
                 const isPaired = !!(vl.realDevice || vl.linkedNodeId || vl.isLightingGroup);
                 const canDrag = (!isPaired || (vl.isLightingGroup && !vl.isPositionLocked)) && !vl.isSelectingDevice;
-                if (canDrag && vl.panel && (hit.object === vl.panel || isDescendant(hit.object, vl.panel))) {
-                    if (!isInteractive(hit.object, vl.panel)) {
+                if (!canDrag || !vl.panel) continue;
+
+                const uiMount = getUIMountObject(vl.panel);
+                const isVLHit = (
+                    hit.object === vl.panel ||
+                    hit.object === vl.grabHandle ||
+                    isDescendant(hit.object, vl) ||
+                    (uiMount && isDescendant(hit.object, uiMount))
+                );
+                if (isVLHit) {
+                    let isInteractiveClick = isInteractive(hit.object, vl.panel) ||
+                        (vl.pairButton && (hit.object === vl.pairButton || isDescendant(hit.object, vl.pairButton)));
+
+                    // Also raycast rendered @pmndrs/uikit mount meshes so hitting an actual UIButton/UISlider is always detected
+                    if (!isInteractiveClick && uiMount) {
+                        try {
+                            uiMount.updateMatrixWorld(true);
+                            const uiHits = raycaster.intersectObject(uiMount, true);
+                            if (uiHits && uiHits.length > 0) {
+                                for (const uikitHit of uiHits) {
+                                    if (isInteractive(uikitHit.object, uiMount)) {
+                                        isInteractiveClick = true;
+                                        break;
+                                    }
+                                    if (typeof xb !== 'undefined' && xb.core?.interaction?.registry?.resolve) {
+                                        const resolved = xb.core.interaction.registry.resolve(uikitHit.object);
+                                        let cur = resolved?.logical;
+                                        while (cur && cur !== vl.panel) {
+                                            if (
+                                                cur === vl.pairButton ||
+                                                cur.onClick || cur.onInput || cur.onChange ||
+                                                cur.name === 'UIButton' || cur.name === 'UISlider' || cur.isButton ||
+                                                (typeof xb !== 'undefined' && ((xb.UIButton && cur instanceof xb.UIButton) || (xb.UISlider && cur instanceof xb.UISlider))) ||
+                                                (cur.userData && cur.userData.interactive)
+                                            ) {
+                                                isInteractiveClick = true;
+                                                break;
+                                            }
+                                            cur = cur.parent;
+                                        }
+                                        if (isInteractiveClick) break;
+                                    }
+                                }
+                            }
+                        } catch (_) {}
+                    }
+
+                    // Fallback local Y check when hitting grabHandle/panel on an unpaired card:
+                    // bottom button band clicks Pair Device; top grab bar, header, and outer margins drag
+                    if (!isInteractiveClick && hit.point && !isPaired && (hit.object === vl.grabHandle || hit.object === vl.panel)) {
+                        const localHit = vl.worldToLocal(hit.point.clone());
+                        if (localHit.y < -0.002 && localHit.y > -0.062 && Math.abs(localHit.x) < 0.16) {
+                            isInteractiveClick = true;
+                        }
+                    }
+
+                    if (!isInteractiveClick) {
                         if (vl.syncTransformFromPanel) vl.syncTransformFromPanel();
                         dragController = controller;
                         activeDraggedObject = vl; // Move group in world space
                         isActivelyDragging = true;
+                        vl.isDragging = true;
                         
                         controller.updateMatrixWorld(true);
                         const cPos = new THREE.Vector3();
@@ -746,6 +847,10 @@ function onXRSelectStart(event) {
                         
                         dragOffset.copy(vl.position).sub(cPos).applyQuaternion(cQuat.clone().invert());
                         dragQuaternion.copy(cQuat.clone().invert()).multiply(vl.quaternion);
+
+                        if (vl.grabBar && vl.grabBar.setStyle) {
+                            vl.grabBar.setStyle({ backgroundColor: 'rgba(255, 255, 255, 0.90)' });
+                        }
                         return;
                     }
                 }
@@ -764,6 +869,13 @@ function onXRSelectEnd(event) {
         dragController = null;
         activeDraggedObject = null;
         isActivelyDragging = false;
+
+        if (selected) {
+            selected.isDragging = false;
+            if (selected.grabBar && selected.grabBar.setStyle) {
+                selected.grabBar.setStyle({ backgroundColor: 'rgba(255, 255, 255, 0.45)' });
+            }
+        }
 
         if (selected && wasDragging) {
             if (hud && selected === hud.panel) {
@@ -788,7 +900,12 @@ function onXRSelectEnd(event) {
             }
 
             if (targetVL) {
+                targetVL.isDragging = false;
+                if (targetVL.grabBar && targetVL.grabBar.setStyle) {
+                    targetVL.grabBar.setStyle({ backgroundColor: 'rgba(255, 255, 255, 0.45)' });
+                }
                 if (targetVL.syncTransformFromPanel) targetVL.syncTransformFromPanel();
+                if (typeof targetVL.syncGrabHandle === 'function') targetVL.syncGrabHandle();
                 if (targetVL.isLightingGroup && targetVL.groupId) {
                     const grp = (typeof groupManager !== 'undefined' && groupManager) ? groupManager.getGroup(targetVL.groupId) : null;
                     if (grp) {
@@ -797,6 +914,7 @@ function onXRSelectEnd(event) {
                         groupManager.saveGroups(smartHome);
                         console.log(`[Persistence] Updated group position after drag for ${grp.id}:`, grp.position);
                         hud.log(`Saved position for ${grp.name}`, '#FFFFFF');
+                        hud.speak(`Saved new position for ${grp.name}.`);
                     }
                 } else if (targetVL.realDevice && smartHome && smartHome.saveDeviceAnchor) {
                     const dev = targetVL.realDevice;
@@ -810,7 +928,12 @@ function onXRSelectEnd(event) {
                         label: targetVL.label
                     }).then(() => {
                         console.log(`[Persistence] Updated anchor after drag for ${dev.id}`);
+                        hud.speak(`Saved new position for ${dev.name || targetVL.labelText || 'device'}.`);
                     }).catch(e => console.warn("Save anchor after drag error:", e));
+                } else if (targetVL.hasBeenMoved && !targetVL.realDevice && !targetVL.isLightingGroup) {
+                    if (hud && typeof hud.speak === 'function') {
+                        hud.speak('Moved ' + (targetVL.labelText || 'device') + '.');
+                    }
                 }
             }
         }
@@ -899,11 +1022,22 @@ import { FirebaseHAIntegration } from './services/firebase-ha-integration.js?v=6
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.10.0/firebase-app.js';
 import * as THREE from 'three';
 import RAPIER from '@dimforge/rapier3d-simd-compat';
-import { HUDManager } from './hud.js?v=35';
-import { VirtualKeypad } from './keypad.js?v=32';
+import { HUDManager } from './hud.js?v=36';
+import { VirtualKeypad } from './keypad.js?v=33';
 import { GroupManager } from './services/group-manager.js';
-import { OcclusionManager, applyDepthBypassToUIRoot } from './services/occlusion-manager.js?v=20';
-import { AuxiliaryRoomMenu } from './components/auxiliary-room-menu.js?v=36';
+import { OcclusionManager, applyDepthBypassToUIRoot, getUIMountObject } from './services/occlusion-manager.js?v=20';
+import { AuxiliaryRoomMenu } from './components/auxiliary-room-menu.js?v=37';
+import {
+    describeDeviceState,
+    describeSpatialLocation,
+    describeHueName,
+    describeColorTempName,
+    describeHomeSummary,
+    describeDetectedDevices,
+    formatSpokenTemperature,
+    describeHvacMode,
+    expandLitterRobotStatus
+} from './services/audio-guidance.js?v=1';
 
 // Globals
 const auth = new AuthManager();
@@ -932,25 +1066,44 @@ if (typeof window !== 'undefined') {
     });
 }
 
+function getActiveXRCamera() {
+    try {
+        if (xb.renderer && xb.renderer.xr && xb.renderer.xr.isPresenting) {
+            return xb.renderer.xr.getCamera();
+        }
+        if (xb.camera && xb.camera.isCamera) return xb.camera;
+        if (xb.core && xb.core.camera) return xb.core.camera;
+    } catch (_) {}
+    return null;
+}
+
 // Wire up HUD Scan Event
 hud.onScanToggle = () => toggleScan();
 hud.onOpenRoomMenu = () => {
-    let activeCam = null;
-    try {
-        if (xb.renderer && xb.renderer.xr && xb.renderer.xr.isPresenting) {
-            activeCam = xb.renderer.xr.getCamera();
-        } else {
-            activeCam = xb.camera || camera;
-        }
-    } catch (_) {}
+    const activeCam = getActiveXRCamera() || camera;
     if (!roomMenu) {
         roomMenu = new AuxiliaryRoomMenu({
             scene: (xb.scene || (typeof scene !== 'undefined' ? scene : null)),
             smartHome,
             virtualLights,
-            onLocate: (dev, targetVL) => {
-                hud.speak(`Locating ${dev.name || dev.id}`);
-                hud.log(`Tracer line pointing to ${dev.name || dev.id}`, '#FFFFFF');
+            onSpeak: (text, opts) => hud.speak(text, opts),
+            onLocate: (dev, targetVL, menuCam) => {
+                const cam = getActiveXRCamera() || menuCam;
+                const stateSummary = describeDeviceState(targetVL || dev, { includeArea: true });
+                if (targetVL) {
+                    const targetPos = new THREE.Vector3();
+                    targetVL.getWorldPosition(targetPos);
+                    const spatialDir = describeSpatialLocation(targetPos, cam, {
+                        isOccluded: targetVL.isOccluded,
+                        isPassThroughOccluded: targetVL.isPassThroughOccluded
+                    });
+                    const locationSentence = spatialDir ? ` It is ${spatialDir}.` : '';
+                    hud.speak(`Locating ${stateSummary}${locationSentence}`);
+                    hud.log(`Locating ${dev.name || dev.id}${spatialDir ? ` (${spatialDir})` : ''}`, '#FFFFFF');
+                } else {
+                    hud.speak(`${stateSummary} This device does not have a saved 3D location in this room yet.`);
+                    hud.log(`${dev.name || dev.id} is not anchored in 3D space`, '#FFFFFF');
+                }
             }
         });
     } else {
@@ -960,15 +1113,21 @@ hud.onOpenRoomMenu = () => {
 };
 
 occlusionManager.onSummonStateChanged = (card, isSummoned) => {
+    const devName = card.labelText || 'device';
     if (isSummoned) {
-        hud.speak(`Summoned ${card.labelText || 'device'} to view.`);
-        hud.log(`Summoned ${card.labelText || 'device'}`, '#FFFFFF');
+        const stateSummary = describeDeviceState(card, { includeArea: true });
+        hud.speak(`${stateSummary} Brought directly in front of you. You can interact now or select Return to Anchor.`);
+        hud.log(`Summoned ${devName}`, '#FFFFFF');
     } else {
-        hud.log(`Returned ${card.labelText || 'device'} to anchor`, '#FFFFFF');
+        const area = card.realDevice?.area;
+        const areaText = (area && area !== 'Other') ? ` in ${area}` : '';
+        hud.speak(`Returned ${devName} to its saved location${areaText}.`);
+        hud.log(`Returned ${devName} to anchor`, '#FFFFFF');
     }
 };
 hud.onResetPairings = async () => {
-    hud.speak("Clearing all saved pairings...");
+    const pairedCount = virtualLights.filter(vl => vl.realDevice || vl.linkedNodeId).length;
+    hud.speak(pairedCount > 0 ? `Clearing ${pairedCount} saved device ${pairedCount === 1 ? 'pairing' : 'pairings'}.` : 'Clearing all saved device pairings.');
     hud.log("Clearing pairings...", '#FFFFFF');
     try {
         if (smartHome && smartHome.resetAllAnchors) {
@@ -991,10 +1150,13 @@ hud.onResetPairings = async () => {
             }
         }
         virtualLights = remaining;
-        hud.speak("All pairings cleared.");
+        hud.speak(pairedCount > 0
+            ? `All ${pairedCount} saved device ${pairedCount === 1 ? 'pairing' : 'pairings'} cleared. Select Start Scan to detect devices again.`
+            : 'All saved pairings cleared.');
         hud.log("All pairings cleared.", '#FFFFFF');
     } catch (err) {
         console.error("Reset pairings error:", err);
+        hud.speak('Error clearing device pairings. Please try again.');
         hud.log("Error clearing pairings", '#FF5555');
     }
 };
@@ -1539,6 +1701,11 @@ class VirtualLight3D extends THREE.Group {
       this.panelWidth = width;
       this.panelHeight = height;
       this.panel = null;
+      this.grabHandle = null;
+      this.grabBar = null;
+      this.pairButton = null;
+      this.isDragging = false;
+      this._canDrag = false;
       this._scaleAnimStartTime = null;
 
       this.rebuildPanel();
@@ -1616,6 +1783,14 @@ class VirtualLight3D extends THREE.Group {
       }
   }
   
+  syncGrabHandle() {
+      if (this.grabHandle) {
+          this.grabHandle.visible = (this.visible !== false && this.panel && this.panel.visible !== false && !!this._canDrag);
+          this.updateMatrixWorld(true);
+          this.grabHandle.updateMatrixWorld(true);
+      }
+  }
+
   rebuildPanel() {
       this.syncTransformFromPanel();
 
@@ -1635,13 +1810,19 @@ class VirtualLight3D extends THREE.Group {
       }
 
       const isPaired = !!(this.realDevice || this.linkedNodeId || this.isLightingGroup);
-      const canDrag = !isScanning && (!isPaired || (this.isLightingGroup && !this.isPositionLocked)) && !this.isSelectingDevice;
+      const canDrag = (!isPaired || (this.isLightingGroup && !this.isPositionLocked)) && !this.isSelectingDevice;
+      this._canDrag = canDrag;
       
-      this.draggable = canDrag;
-      this.draggingMode = 'TRANSLATING';
-      this.dragFacingCamera = false;
-      
-      // Synchronously remove any existing panel and extra UI card children without disposing shared resources
+      // Synchronously remove any existing panel, grab collider, and extra UI card children without disposing shared resources
+      if (this.grabHandle) {
+          this.remove(this.grabHandle);
+          this.grabHandle.geometry?.dispose();
+          this.grabHandle.material?.dispose();
+          this.grabHandle = null;
+      }
+      this.grabBar = null;
+      this.pairButton = null;
+
       if (this.panel) {
           const oldPanel = this.panel;
           this.remove(oldPanel);
@@ -1806,6 +1987,7 @@ class VirtualLight3D extends THREE.Group {
               },
               onClick: () => this.handleConfigClick()
           });
+          this.pairButton = btn;
           cardChildren.push(btn);
       } else if (domain === 'cover' || domain === 'garage_door' || cat === 'garage_door' || cat.includes('garage') || (this.realDevice && this.realDevice.id && this.realDevice.id.startsWith('cover.'))) {
           // --- GARAGE DOOR OPENER UI ---
@@ -3195,10 +3377,9 @@ class VirtualLight3D extends THREE.Group {
                               groupManager.saveGroups(smartHome);
                           }
                       }
-                      if (this.panel) {
-                          this.panel.manipulation = !this.isPositionLocked;
-                      }
-                      hud.speak(this.isPositionLocked ? 'Group position locked' : 'Group position unlocked');
+                      hud.speak(this.isPositionLocked
+                          ? `${this.labelText || 'Lighting group'} position locked in place.`
+                          : `${this.labelText || 'Lighting group'} position unlocked. You can now grab and move it.`);
                       hud.log(this.isPositionLocked ? 'Group position locked' : 'Group position unlocked', '#FFFFFF');
                       this.rebuildPanel();
                   }
@@ -3314,6 +3495,7 @@ class VirtualLight3D extends THREE.Group {
               });
               const brightnessSlider = new xb.UISlider({
                   ariaLabel: `${this.labelText} brightness`,
+                  userData: { interactive: true },
                   min: 1,
                   max: 100,
                   step: 1,
@@ -3373,6 +3555,7 @@ class VirtualLight3D extends THREE.Group {
 
               const rainbowSlider = new xb.UISlider({
                   ariaLabel: `${this.labelText} rainbow color`,
+                  userData: { interactive: true },
                   min: 0,
                   max: 360,
                   step: 1,
@@ -3440,6 +3623,7 @@ class VirtualLight3D extends THREE.Group {
               const tempButtons = tempPresets.map(preset => new xb.UIButton({
                   label: '',
                   ariaLabel: `${preset.kelvin}K`,
+                  userData: { interactive: true },
                   style: {
                       flexGrow: 1,
                       height: 26,
@@ -3473,7 +3657,21 @@ class VirtualLight3D extends THREE.Group {
           children: cardChildren
       });
 
-      const panelChildren = [this._headerRow];
+      const panelChildren = [];
+      if (canDrag) {
+          this.grabBar = new xb.UIPanel({
+              style: {
+                  width: 56,
+                  height: 5,
+                  borderRadius: 3,
+                  backgroundColor: 'rgba(255, 255, 255, 0.45)',
+                  alignSelf: 'center',
+                  marginBottom: 2
+              }
+          });
+          panelChildren.push(this.grabBar);
+      }
+      panelChildren.push(this._headerRow);
       if (returnBtn) {
           panelChildren.push(returnBtn);
       }
@@ -3505,7 +3703,7 @@ class VirtualLight3D extends THREE.Group {
           sizeX: this.panelWidth,
           anchorX: 'center',
           anchorY: (!isPaired || this.isLightingGroup) ? 'center' : 'top',
-          manipulation: canDrag,
+          manipulation: false,
           style: {
               flexDirection: 'column',
               gap: 12,
@@ -3529,10 +3727,40 @@ class VirtualLight3D extends THREE.Group {
       }
 
       this.add(this.panel);
+
+      // Physical invisible grab collider for WebXR raycasting & dragging (matches HUD / Keypad pattern)
+      if (canDrag) {
+          const grabGeom = new THREE.PlaneGeometry(this.panelWidth + 0.04, isPaired ? 0.46 : 0.16);
+          const grabMat = new THREE.MeshBasicMaterial({
+              transparent: true,
+              opacity: 0.0,
+              depthWrite: false,
+              side: THREE.DoubleSide
+          });
+          const grabMesh = new THREE.Mesh(grabGeom, grabMat);
+          grabMesh.name = 'CardGrabHandle';
+          grabMesh.position.set(0, 0, -0.005);
+          this.add(grabMesh);
+          this.grabHandle = grabMesh;
+
+          this.panel.raycast = (raycaster, intersects) => {
+              if (this.grabHandle) {
+                  this.syncGrabHandle();
+                  if (!this.grabHandle.visible) return;
+                  const prevLen = intersects.length;
+                  this.grabHandle.raycast(raycaster, intersects);
+                  for (let i = prevLen; i < intersects.length; i++) {
+                      intersects[i].object = this.panel;
+                  }
+              }
+          };
+      }
+
       this.visible = true;
       if (this.panel) {
           this.panel.visible = true;
       }
+      this.syncGrabHandle();
       if (isBypassed) {
           this.enforceDepth(true);
       }
@@ -3607,13 +3835,14 @@ class VirtualLight3D extends THREE.Group {
             if (vl.isViewingCamera && vl.stopCameraStream) {
                 vl.stopCameraStream();
             }
-            hud.speak("Unpairing device...");
+            const devName = vl.realDevice.name || vl.labelText || 'device';
+            hud.speak(`Unpairing ${devName}.`);
             const devId = vl.realDevice.id;
             hud.log(`Unpairing ${devId}...`, '#FFFFFF');
             
             smartHome.unpairDevice(devId).then(success => {
                 if (success) {
-                    hud.speak("Device Unpaired.");
+                    hud.speak(`${devName} unpaired and removed from its saved location.`);
                     hud.log("Unpaired & Removed.", '#FFFFFF');
                     
                     if (smartHome && smartHome.deleteDeviceAnchor) {
@@ -3639,7 +3868,7 @@ class VirtualLight3D extends THREE.Group {
                     vl.updateVisuals();
                     setTimeout(refreshRealDevices, 500);
                 } else {
-                    hud.speak("Unpair Failed.");
+                    hud.speak(`Failed to unpair ${devName}. Please try again.`);
                 }
             });
       } else {
@@ -3652,6 +3881,7 @@ class VirtualLight3D extends THREE.Group {
             const isLightOrSwitch = !cat || cat.includes('light') || cat.includes('lamp') || cat.includes('switch') || cat === 'device';
             this.deviceFilterMode = isLightOrSwitch ? 'room' : 'recommended';
             this.rebuildPanel();
+            hud.speak(`Opening device list to pair ${this.labelText}. Showing ${this.deviceFilterMode === 'recommended' ? 'recommended matches' : 'devices by room'}. Select a room or device to link.`);
       }
   }
 
@@ -3815,6 +4045,9 @@ class VirtualLight3D extends THREE.Group {
                               this.deviceFilterMode = isRecMode ? 'room' : 'recommended';
                               this.devicePage = 0;
                               this.rebuildPanel();
+                              hud.speak(this.deviceFilterMode === 'recommended'
+                                  ? `Switched to Recommended filter. ${recommended.length} ${recommended.length === 1 ? 'match' : 'matches'} found.`
+                                  : `Switched to By Room view. ${sortedAreas.length} ${sortedAreas.length === 1 ? 'room' : 'rooms'} available.`);
                           }
                       }),
                       new xb.UIButton({
@@ -3837,6 +4070,7 @@ class VirtualLight3D extends THREE.Group {
                           onClick: () => {
                               this.isSelectingDevice = false;
                               this.rebuildPanel();
+                              hud.speak(`Cancelled pairing for ${this.labelText}.`);
                           }
                       })
                   ]
@@ -3875,12 +4109,17 @@ class VirtualLight3D extends THREE.Group {
                           if (item.isRecommended) {
                               this.hasCollapsedRecommended = !this.hasCollapsedRecommended;
                               this.rebuildPanel();
+                              hud.speak(this.hasCollapsedRecommended
+                                  ? 'Collapsed recommended devices.'
+                                  : `Expanded recommended devices, ${item.count} ${item.count === 1 ? 'device' : 'devices'}.`);
                               return;
                           }
                           if (this.expandedAreas.has(item.area)) {
                               this.expandedAreas.delete(item.area);
+                              hud.speak(`Collapsed ${item.area}.`);
                           } else {
                               this.expandedAreas.add(item.area);
+                              hud.speak(`Expanded ${item.area}, ${item.count} ${item.count === 1 ? 'device' : 'devices'}.`);
                           }
                           this.rebuildPanel();
                       }
@@ -3932,7 +4171,13 @@ class VirtualLight3D extends THREE.Group {
                           borderColor: '#FFFFFF',
                       },
                   },
-                  onClick: () => { if (this.devicePage > 0) { this.devicePage--; this.rebuildPanel(); } }
+                  onClick: () => {
+                      if (this.devicePage > 0) {
+                          this.devicePage--;
+                          this.rebuildPanel();
+                          hud.speak(`Page ${this.devicePage + 1} of ${totalPages}.`);
+                      }
+                  }
               });
               const pageIndicator = new xb.UIText({
                   text: `${this.devicePage + 1} / ${totalPages}`,
@@ -3956,7 +4201,13 @@ class VirtualLight3D extends THREE.Group {
                           borderColor: '#FFFFFF',
                       },
                   },
-                  onClick: () => { if (this.devicePage < totalPages - 1) { this.devicePage++; this.rebuildPanel(); } }
+                  onClick: () => {
+                      if (this.devicePage < totalPages - 1) {
+                          this.devicePage++;
+                          this.rebuildPanel();
+                          hud.speak(`Page ${this.devicePage + 1} of ${totalPages}.`);
+                      }
+                  }
               });
               bodyChildren.push(new xb.UIPanel({
                   style: { width: '100%', flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
@@ -4005,7 +4256,9 @@ class VirtualLight3D extends THREE.Group {
   }
 
   async pairWithDevice(deviceId) {
-      hud.speak("Pairing device...");
+      const preDevice = (smartHome && smartHome.devices && smartHome.devices.get(deviceId)) || (realDevices && realDevices.find(d => d.id === deviceId));
+      const preName = preDevice?.name || deviceId;
+      hud.speak(`Pairing with ${preName}.`);
       hud.log(`Pairing to ${deviceId}...`, '#FFFFFF');
       console.log(`[HA-DEBUG:PAIR:START] Initiating pairing for deviceId: ${deviceId}`);
 
@@ -4028,6 +4281,7 @@ class VirtualLight3D extends THREE.Group {
           this.realDevice = device;
           this.labelText = device.name || deviceId;
           this.label = this.labelText;
+          this._justPairedAt = Date.now();
           this.isSelectingDevice = false;
           this.isCondensed = true;
           this.isProximityExpanded = true;
@@ -4060,7 +4314,10 @@ class VirtualLight3D extends THREE.Group {
           
           console.log(`[HA-DEBUG:PAIR:RENDER] Rendering UICard with realDevice.state='${this.realDevice.state}', isOn=${this.realDevice.isOn}`);
           this.updateVisuals();
+          hud.speak(`Paired with ${describeDeviceState(this, { includeArea: true })} Spatial location saved.`);
           refreshRealDevices();
+      } else {
+          hud.speak(`Could not find ${preName} in Home Assistant.`);
       }
   }
 
@@ -4148,7 +4405,10 @@ class VirtualLight3D extends THREE.Group {
               }
           }
           hud.log(`${this.labelText} turned ${nextOn ? "ON" : "OFF"}`, '#FFFFFF');
-          hud.speak(nextOn ? "Group On" : "Group Off");
+          const memberCount = memberIds.length;
+          hud.speak(nextOn
+              ? `${this.labelText} turned on, ${memberCount} ${memberCount === 1 ? 'device' : 'devices'}.`
+              : `${this.labelText} turned off.`);
           return;
       }
 
@@ -4168,6 +4428,7 @@ class VirtualLight3D extends THREE.Group {
 
       const nextOn = !this.isOn;
       this.isOn = nextOn;
+      this._lastCommandTime = Date.now();
       if (this.realDevice) {
           this.realDevice.isOn = nextOn;
       }
@@ -4183,17 +4444,22 @@ class VirtualLight3D extends THREE.Group {
           const togglePromise = (domain === 'switch') ? smartHome.toggleSwitch(this.realDevice.id, nextOn) : smartHome.toggleLight(this.realDevice.id, nextOn);
           togglePromise.then((success) => {
               if (success !== false) {
-                  hud.speak(nextOn ? "Turning On" : "Turning Off");
+                  if (nextOn && domain === 'light' && this.brightness) {
+                      hud.speak(`${this.labelText} turned on, ${this.brightness} percent brightness.`);
+                  } else {
+                      hud.speak(`${this.labelText} turned ${nextOn ? 'on' : 'off'}.`);
+                  }
               } else {
                   // Revert on failure
                   hud.log(`Failed to toggle ${this.labelText}`, '#FFFFFF');
-                  hud.speak("Device sync failed");
+                  hud.speak(`Failed to turn ${nextOn ? 'on' : 'off'} ${this.labelText}. Reverted to ${nextOn ? 'off' : 'on'}.`);
                   this.isOn = !nextOn;
                   if (this.realDevice) this.realDevice.isOn = !nextOn;
                   this.updateVisuals();
               }
           }).catch(() => {
               hud.log(`Network error syncing ${this.labelText}`, '#FFFFFF');
+              hud.speak(`Network error communicating with ${this.labelText}.`);
               this.isOn = !nextOn;
               if (this.realDevice) this.realDevice.isOn = !nextOn;
               this.updateVisuals();
@@ -4207,6 +4473,7 @@ class VirtualLight3D extends THREE.Group {
       }
       if (!this.realDevice) {
           hud.log("Pair a device first before adding to a group", '#FFFFFF');
+          hud.speak('Please pair this device before adding it to a lighting group.');
           return;
       }
       const devId = this.realDevice.id;
@@ -4250,7 +4517,10 @@ class VirtualLight3D extends THREE.Group {
           groupManager.saveGroups(smartHome);
 
           this.rebuildPanel();
-          hud.speak(`Removed from ${existingGroup.name}`);
+          const remCount = existingGroup.memberIds.length;
+          hud.speak(remCount === 0
+              ? `Removed ${this.labelText} and disbanded ${existingGroup.name}.`
+              : `Removed ${this.labelText} from ${existingGroup.name}. ${remCount} ${remCount === 1 ? 'device' : 'devices'} remaining.`);
           hud.log(`Removed ${this.labelText} from ${existingGroup.name}`, '#FFFFFF');
           return;
       }
@@ -4317,7 +4587,8 @@ class VirtualLight3D extends THREE.Group {
           groupManager.saveGroups(smartHome);
 
           this.rebuildPanel();
-          hud.speak(`Added to ${targetGroup.name}`);
+          const totalMembers = targetGroup.memberIds.length;
+          hud.speak(`Added ${this.labelText} to ${targetGroup.name}. Group now has ${totalMembers} ${totalMembers === 1 ? 'device' : 'devices'}.`);
           hud.log(`Added ${this.labelText} to ${targetGroup.name}`, '#FFFFFF');
       } else {
           // Create a new lighting group
@@ -4353,7 +4624,7 @@ class VirtualLight3D extends THREE.Group {
 
           groupManager.saveGroups(smartHome);
           this.rebuildPanel();
-          hud.speak(`Created ${grpName}`);
+          hud.speak(`Created ${grpName} with ${this.labelText}.`);
           hud.log(`Created ${grpName} with ${this.labelText}`, '#FFFFFF');
       }
   }
@@ -4386,7 +4657,7 @@ class VirtualLight3D extends THREE.Group {
           }
       }
 
-      hud.speak(`Disbanded ${grpName}`);
+      hud.speak(`Disbanded ${grpName}. Member devices remain individually controlled.`);
       hud.log(`Disbanded ${grpName}`, '#FFFFFF');
   }
 
@@ -4395,8 +4666,9 @@ class VirtualLight3D extends THREE.Group {
       const lockState = (this.realDevice.state || '').toLowerCase();
       const isLocked = (lockState === 'locked' || (lockState === '' && this.isOn));
       const nextAction = isLocked ? 'unlock' : 'lock';
+      this._lastCommandTime = Date.now();
       console.log(`[HA-DEBUG:toggleLock:CLICK] deviceId=${this.realDevice.id}, currentRawState='${this.realDevice.state}', this.isOn=${this.isOn}, isLocked=${isLocked} -> executing nextAction='${nextAction}'`);
-      hud.speak(isLocked ? "Unlocking Door" : "Locking Door");
+      hud.speak(`${isLocked ? 'Unlocking' : 'Locking'} ${this.labelText}.`);
       smartHome.controlLock(this.realDevice.id, nextAction).then(success => {
           console.log(`[HA-DEBUG:toggleLock:RESPONSE] success=${success}, nextAction='${nextAction}'`);
           if (success !== false) {
@@ -4407,18 +4679,28 @@ class VirtualLight3D extends THREE.Group {
               console.log(`[HA-DEBUG:toggleLock:APPLIED] Local state set: state='${this.realDevice.state}', isOn=${this.isOn}`);
               this.updateVisuals();
               hud.log(`${this.labelText} ${nextAction}ed`, nextAction === 'lock' ? '#00FF88' : '#FF5555');
+              const batt = this.realDevice.battery;
+              const lowBattNote = (batt !== null && batt !== undefined && Number(batt) <= 20) ? ` Low battery at ${Math.round(batt)} percent.` : '';
+              hud.speak(`${this.labelText} is now ${this.realDevice.state}.${lowBattNote}`, { interrupt: false });
           } else {
               console.error(`[HA-DEBUG:toggleLock:FAIL] controlLock returned false for ${this.realDevice.id}`);
               hud.log(`Failed to ${nextAction} ${this.labelText}`, '#FF0000');
+              hud.speak(`Warning: failed to ${nextAction} ${this.labelText}. Please check the door.`);
           }
-      }).catch(err => console.error("[HA-DEBUG:toggleLock:ERR]", err));
+      }).catch(err => {
+          console.error("[HA-DEBUG:toggleLock:ERR]", err);
+          hud.speak(`Error communicating with ${this.labelText}.`);
+      });
   }
 
   toggleVacuum() {
       if (!this.realDevice || !smartHome) return;
       const isCleaning = (this.realDevice.state === 'cleaning');
       const nextAction = isCleaning ? 'pause' : 'start';
-      hud.speak(isCleaning ? "Pausing Vacuum" : "Starting Vacuum");
+      this._lastCommandTime = Date.now();
+      const batt = this.realDevice.battery;
+      const battNote = (!isCleaning && batt !== null && batt !== undefined) ? ` Battery is ${Math.round(batt)} percent.` : '';
+      hud.speak(isCleaning ? `Pausing ${this.labelText}.` : `Starting ${this.labelText} cleaning.${battNote}`);
       smartHome.controlVacuum(this.realDevice.id, nextAction).then(success => {
           if (success !== false) {
               this.realDevice.state = isCleaning ? 'paused' : 'cleaning';
@@ -4428,57 +4710,82 @@ class VirtualLight3D extends THREE.Group {
               hud.log(`Vacuum ${nextAction === 'start' ? 'started' : 'paused'}`, '#00DDFF');
           } else {
               hud.log(`Failed to ${nextAction} Vacuum`, '#FF0000');
+              hud.speak(`Failed to ${nextAction} ${this.labelText}.`);
           }
-      }).catch(err => console.error(err));
+      }).catch(err => {
+          console.error(err);
+          hud.speak(`Error communicating with ${this.labelText}.`);
+      });
   }
 
   dockVacuum() {
       if (!this.realDevice || !smartHome) return;
-      hud.speak("Returning Vacuum to Dock");
+      this._lastCommandTime = Date.now();
+      hud.speak(`Sending ${this.labelText} back to dock.`);
       smartHome.controlVacuum(this.realDevice.id, 'return_to_base').then(success => {
           if (success !== false) {
               this.realDevice.state = 'returning';
               this.updateVisuals();
               hud.log("Vacuum returning to dock", '#00DDFF');
+          } else {
+              hud.speak(`Failed to send ${this.labelText} to dock.`);
           }
-      }).catch(err => console.warn("Vacuum dock error:", err));
+      }).catch(err => {
+          console.warn("Vacuum dock error:", err);
+          hud.speak(`Error sending ${this.labelText} to dock.`);
+      });
   }
 
   spotCleanVacuum() {
       if (!this.realDevice || !smartHome) return;
-      hud.speak("Spot Cleaning");
+      this._lastCommandTime = Date.now();
+      hud.speak(`Starting spot clean on ${this.labelText}.`);
       smartHome.controlVacuum(this.realDevice.id, 'clean_spot').then(success => {
           if (success !== false) {
               this.realDevice.state = 'cleaning';
               this.updateVisuals();
               hud.log("Vacuum spot cleaning", '#00FF88');
+          } else {
+              hud.speak(`Failed to start spot clean on ${this.labelText}.`);
           }
-      }).catch(err => console.warn("Vacuum spot clean error:", err));
+      }).catch(err => {
+          console.warn("Vacuum spot clean error:", err);
+          hud.speak(`Error starting spot clean on ${this.labelText}.`);
+      });
   }
 
   emptyVacuumDock() {
       if (!this.realDevice || !smartHome) return;
-      hud.speak("Emptying Dustbin");
+      hud.speak(`Emptying ${this.labelText} dustbin at the dock.`);
       smartHome.triggerVacuumDockEmpty(this.realDevice.id).then(() => {
           hud.log("Dock Auto-Empty Triggered", '#00FF88');
-      }).catch(err => console.warn("Dock empty error:", err));
+      }).catch(err => {
+          console.warn("Dock empty error:", err);
+          hud.speak(`Failed to empty ${this.labelText} dustbin.`);
+      });
   }
 
   setVacuumFanSpeed(speed) {
       if (!this.realDevice || !smartHome) return;
-      hud.speak(`Suction: ${speed}`);
+      hud.speak(`${this.labelText} suction set to ${speed}.`);
       smartHome.setVacuumFanSpeed(this.realDevice.id, speed.toLowerCase()).then(success => {
           if (success !== false) {
               this.realDevice.fanSpeed = speed.toLowerCase();
               this.updateVisuals();
               hud.log(`Vacuum suction set to ${speed}`, '#FFFFFF');
+          } else {
+              hud.speak(`Failed to set ${this.labelText} suction.`);
           }
-      }).catch(err => console.warn("Vacuum fan speed error:", err));
+      }).catch(err => {
+          console.warn("Vacuum fan speed error:", err);
+          hud.speak(`Error changing ${this.labelText} suction.`);
+      });
   }
 
   stopOven() {
       if (!this.realDevice || !smartHome) return;
-      hud.speak("Stopping Oven");
+      this._lastCommandTime = Date.now();
+      hud.speak(`Stopping ${this.labelText}.`);
       smartHome.stopAppliance(this.realDevice.id).then(() => {
           hud.log("Oven Stop Triggered", '#FF5555');
           this.realDevice.state = 'off';
@@ -4487,7 +4794,11 @@ class VirtualLight3D extends THREE.Group {
               this.realDevice.attributes.status = 'off';
           }
           this.updateVisuals();
-      }).catch(err => console.warn("Oven stop error:", err));
+          hud.speak(`${this.labelText} stopped.`, { interrupt: false });
+      }).catch(err => {
+          console.warn("Oven stop error:", err);
+          hud.speak(`Warning: failed to stop ${this.labelText}.`);
+      });
   }
 
   toggleOvenLamp() {
@@ -4495,7 +4806,7 @@ class VirtualLight3D extends THREE.Group {
       const currentLamp = String(this.realDevice.attributes?.lamp_state || 'off').toLowerCase().trim();
       const isCurrentlyOn = currentLamp && !['off', 'false', '0', 'unavailable', 'unknown'].includes(currentLamp);
       const nextLamp = isCurrentlyOn ? 'off' : 'on';
-      hud.speak(`Oven Lamp ${nextLamp}`);
+      hud.speak(`Turning ${this.labelText} lamp ${nextLamp}.`);
       const lampEnt = this.realDevice.attributes?.lamp_entity || null;
       smartHome.toggleOvenLamp(this.realDevice.id, nextLamp, lampEnt).then((res) => {
           if (res === false) {
@@ -4505,6 +4816,7 @@ class VirtualLight3D extends THREE.Group {
               }
               this.updateVisuals();
               hud.log('Oven lamp is read-only', '#FFAA00');
+              hud.speak(`${this.labelText} lamp is read-only and cannot be toggled remotely.`);
               return;
           }
           if (this.realDevice.attributes) this.realDevice.attributes.lamp_state = nextLamp;
@@ -4518,24 +4830,27 @@ class VirtualLight3D extends THREE.Group {
           }
           this.updateVisuals();
           hud.log('Oven lamp is read-only', '#FFAA00');
+          hud.speak(`${this.labelText} lamp is read-only and cannot be toggled remotely.`);
       });
   }
 
   resetLitterRobot() {
       if (!this.realDevice || !smartHome) return;
-      hud.speak("Resetting Litter-Robot");
+      hud.speak(`Resetting ${this.labelText}.`);
       hud.log("Resetting Litter-Robot...", '#FFFFFF');
       const resetBtnEntity = this.realDevice.attributes?.reset_button_entity || null;
       smartHome.resetLitterRobot(this.realDevice.id, resetBtnEntity).then(success => {
           if (success !== false) {
-              hud.speak("Litter-Robot Reset");
+              hud.speak(`${this.labelText} reset complete.`, { interrupt: false });
               hud.log("Litter-Robot Reset Successful", '#00FF88');
               this.updateVisuals();
           } else {
+              hud.speak(`Failed to reset ${this.labelText}.`);
               hud.log("Litter-Robot Reset Failed", '#FF5555');
           }
       }).catch(err => {
           console.warn("Litter-Robot reset error:", err);
+          hud.speak(`Error resetting ${this.labelText}.`);
           hud.log("Reset Error", '#FF5555');
       });
   }
@@ -4558,14 +4873,16 @@ class VirtualLight3D extends THREE.Group {
               keypad.panel.position.copy(cardWorldPos).add(offset);
               keypad.panel.quaternion.copy(this.quaternion);
           }
+          hud.speak(`Security PIN required for ${this.labelText}. Virtual keypad opened to the right of the card. Enter digits and select OK.`);
           keypad.open({
               title: 'ENTER GARAGE PIN',
               masked: true,
-              maxLength: 8
+              maxLength: 8,
+              silentOpen: true
           }, (enteredPin) => {
               onPinEntered(enteredPin);
           }, () => {
-              hud.speak("PIN entry cancelled");
+              hud.speak(`PIN entry cancelled for ${this.labelText}.`);
               hud.log("Garage Door: Action Cancelled", 'rgba(255, 255, 255, 0.7)');
           });
       } else {
@@ -4593,7 +4910,8 @@ class VirtualLight3D extends THREE.Group {
           return;
       }
 
-      hud.speak("Opening Garage Door");
+      this._lastCommandTime = Date.now();
+      hud.speak(`Opening ${this.labelText}.`);
       hud.log(`Opening ${this.labelText}...`, '#00DDFF');
 
       smartHome.openCover(this.realDevice.id, pin).then(success => {
@@ -4602,14 +4920,14 @@ class VirtualLight3D extends THREE.Group {
               this.realDevice.isOn = true;
               this.isOn = true;
               this.updateVisuals();
-              hud.speak("Garage Door Opening");
               hud.log(`${this.labelText} Opening`, '#00FF88');
           } else {
-              hud.speak("Failed to open garage door");
+              hud.speak(`Warning: failed to open ${this.labelText}.`);
               hud.log(`Failed to open ${this.labelText}`, '#FF0000');
           }
       }).catch(err => {
           console.error("Open garage door error:", err);
+          hud.speak(`Error opening ${this.labelText}.`);
           hud.log(`Error opening ${this.labelText}`, '#FF0000');
       });
   }
@@ -4625,7 +4943,9 @@ class VirtualLight3D extends THREE.Group {
           return;
       }
 
-      hud.speak("Closing Garage Door");
+      this._lastCommandTime = Date.now();
+      const obsWarning = this.realDevice.obstruction ? ' Warning: obstruction currently detected.' : '';
+      hud.speak(`Closing ${this.labelText}.${obsWarning}`);
       hud.log(`Closing ${this.labelText}...`, '#00DDFF');
 
       smartHome.closeCover(this.realDevice.id, pin).then(success => {
@@ -4634,31 +4954,35 @@ class VirtualLight3D extends THREE.Group {
               this.realDevice.isOn = false;
               this.isOn = false;
               this.updateVisuals();
-              hud.speak("Garage Door Closing");
               hud.log(`${this.labelText} Closing`, '#00DDFF');
           } else {
-              hud.speak("Failed to close garage door");
+              hud.speak(`Warning: failed to close ${this.labelText}.`);
               hud.log(`Failed to close ${this.labelText}`, '#FF0000');
           }
       }).catch(err => {
           console.error("Close garage door error:", err);
+          hud.speak(`Error closing ${this.labelText}.`);
           hud.log(`Error closing ${this.labelText}`, '#FF0000');
       });
   }
 
   stopGarageDoor() {
       if (!this.realDevice || !smartHome) return;
-      hud.speak("Stopping Garage Door");
+      this._lastCommandTime = Date.now();
+      hud.speak(`Stopping ${this.labelText}.`);
       smartHome.stopCover(this.realDevice.id).then(success => {
           if (success !== false) {
               this.realDevice.state = 'stopped';
               this.updateVisuals();
               hud.log(`${this.labelText} Stopped`, '#FFCC00');
+              hud.speak(`${this.labelText} stopped.`, { interrupt: false });
           } else {
+              hud.speak(`Warning: failed to stop ${this.labelText}.`);
               hud.log(`Failed to stop ${this.labelText}`, '#FF0000');
           }
       }).catch(err => {
           console.error("Stop garage door error:", err);
+          hud.speak(`Error stopping ${this.labelText}.`);
           hud.log(`Error stopping ${this.labelText}`, '#FF0000');
       });
   }
@@ -4684,9 +5008,17 @@ class VirtualLight3D extends THREE.Group {
               smartHome.setThermostatTemperature(this.realDevice.id, clamped).then(success => {
                   if (success !== false) {
                       hud.log(`Thermostat set to ${clamped.toFixed(isFahrenheit ? 0 : 1)} ${tempUnit}`, '#FFFFFF');
+                      const curTemp = this.realDevice.attributes?.current_temperature ?? this.realDevice.current_temperature;
+                      const curNote = (curTemp !== null && curTemp !== undefined && !isNaN(Number(curTemp)))
+                          ? ` Current temperature is ${formatSpokenTemperature(curTemp, tempUnit)}.`
+                          : '';
+                      hud.speak(`${this.labelText} target set to ${formatSpokenTemperature(clamped, tempUnit)}.${curNote}`);
+                  } else {
+                      hud.speak(`Failed to update ${this.labelText} temperature.`);
                   }
               }).catch(err => {
                   console.warn("[Thermostat] Set temperature error:", err);
+                  hud.speak(`Error setting ${this.labelText} temperature.`);
               });
           }, 350);
       }
@@ -4726,9 +5058,13 @@ class VirtualLight3D extends THREE.Group {
               }).then(success => {
                   if (success !== false) {
                       hud.log(`🔥 ${curLow.toFixed(isFahrenheit ? 0 : 1)} ${tempUnit} | ❄️ ${curHigh.toFixed(isFahrenheit ? 0 : 1)} ${tempUnit}`, '#FFFFFF');
+                      hud.speak(`${this.labelText} heat target set to ${formatSpokenTemperature(curLow, tempUnit)}, cool target set to ${formatSpokenTemperature(curHigh, tempUnit)}.`);
+                  } else {
+                      hud.speak(`Failed to update ${this.labelText} temperature range.`);
                   }
               }).catch(err => {
                   console.warn("[Thermostat] Set dual temperature error:", err);
+                  hud.speak(`Error setting ${this.labelText} temperature range.`);
               });
           }, 350);
       }
@@ -4758,13 +5094,18 @@ class VirtualLight3D extends THREE.Group {
       this.realDevice.attributes.hvac_mode = nextMode;
       this.isOn = (nextMode !== 'off');
 
+      const spokenMode = describeHvacMode(nextMode);
       if (this.realDevice.id && smartHome) {
           smartHome.setThermostatMode(this.realDevice.id, nextMode).then(success => {
               if (success !== false) {
                   hud.log(`Mode: ${formatHvacMode(nextMode)}`, '#FFFFFF');
+                  hud.speak(`${this.labelText} mode set to ${spokenMode}.`);
+              } else {
+                  hud.speak(`Failed to set ${this.labelText} mode to ${spokenMode}.`);
               }
           }).catch(err => {
               console.warn("[Thermostat] Set mode error:", err);
+              hud.speak(`Error changing ${this.labelText} mode.`);
           });
       }
       this.updateVisuals();
@@ -4803,18 +5144,22 @@ class VirtualLight3D extends THREE.Group {
                   vl.updateVisuals();
               }
           }
+          hud.speak(`${this.labelText} brightness set to ${this.brightness} percent.`);
           return;
       }
       if (this.realDevice && smartHome) {
           smartHome.setBrightness(this.realDevice.id, this.brightness).then((success) => {
               if (success !== false && this.realDevice) {
                   this.realDevice.brightness = this.brightness;
+                  hud.speak(`${this.labelText} brightness set to ${this.brightness} percent.`);
               } else if (success === false) {
                   this.brightness = prevBrightness;
                   hud.log(`Failed to set brightness for ${this.labelText}`, '#FFFFFF');
+                  hud.speak(`Failed to set brightness for ${this.labelText}.`);
               }
           }).catch(() => {
               this.brightness = prevBrightness;
+              hud.speak(`Error setting brightness for ${this.labelText}.`);
           });
       }
   }
@@ -4841,6 +5186,7 @@ class VirtualLight3D extends THREE.Group {
                   vl.updateVisuals();
               }
           }
+          hud.speak(`${this.labelText} color set to ${describeHueName(this.currentHue)}.`);
           return;
       }
       if (this.realDevice && smartHome) {
@@ -4860,17 +5206,22 @@ class VirtualLight3D extends THREE.Group {
 
           // Note: Do NOT call this.rebuildPanel() here!
           // Rebuilding the card while the slider interaction ends cancels capture and resets value to 0 (red).
+          const colorName = describeHueName(this.currentHue);
           smartHome.setColor(this.realDevice.id, r, g, b).then((success) => {
               if (success === false) {
                   this.stateColor = prevColor;
                   this.currentHue = prevHue;
                   this.rebuildPanel();
                   hud.log(`Failed to set color for ${this.labelText}`, '#FFFFFF');
+                  hud.speak(`Failed to set color for ${this.labelText}.`);
+              } else {
+                  hud.speak(`${this.labelText} color set to ${colorName}.`);
               }
           }).catch(() => {
               this.stateColor = prevColor;
               this.currentHue = prevHue;
               this.rebuildPanel();
+              hud.speak(`Error setting color for ${this.labelText}.`);
           });
       }
   }
@@ -4879,6 +5230,7 @@ class VirtualLight3D extends THREE.Group {
       this.colorTemp = Math.round(kelvin);
       this.stateColor = hexColor || kelvinToHex(this.colorTemp);
       this.currentHue = hexToHue(this.stateColor);
+      const warmthName = describeColorTempName(this.colorTemp);
       if (this.isLightingGroup) {
           this.rebuildPanel();
           if (typeof groupManager !== 'undefined' && groupManager) {
@@ -4899,6 +5251,7 @@ class VirtualLight3D extends THREE.Group {
                   vl.updateVisuals();
               }
           }
+          hud.speak(`${this.labelText} set to ${warmthName}, ${this.colorTemp} Kelvin.`);
           return;
       }
       if (this.realDevice && this.realDevice.attributes) {
@@ -4909,9 +5262,12 @@ class VirtualLight3D extends THREE.Group {
       this.rebuildPanel();
       if (this.realDevice && smartHome) {
           hud.log(`Warmth set to ${this.colorTemp}K`, this.stateColor);
+          hud.speak(`${this.labelText} set to ${warmthName}, ${this.colorTemp} Kelvin.`);
           smartHome.setColorTemp(this.realDevice.id, this.colorTemp).then((success) => {
               if (success !== false && this.realDevice) {
                   this.realDevice.color_temp_kelvin = this.colorTemp;
+              } else if (success === false) {
+                  hud.speak(`Failed to set color temperature for ${this.labelText}.`);
               }
           });
       }
@@ -4946,7 +5302,7 @@ class VirtualLight3D extends THREE.Group {
       this.cameraStreamError = null;
       this._firstCameraFrameLogged = false;
 
-      hud.speak("Starting Camera Stream");
+      hud.speak(`Connecting live video feed for ${this.labelText}.`);
       hud.log(`Connecting WebRTC for ${this.labelText}...`, '#00DDFF');
 
       if (!this._cameraCanvas) {
@@ -5009,6 +5365,7 @@ class VirtualLight3D extends THREE.Group {
               this.cameraStreamError = null;
               if (isFirstActivation) {
                   hud.log(`🟢 WebRTC live: ${this.labelText}`, '#00FF88');
+                  hud.speak(`${this.labelText} live feed connected.`, { interrupt: false });
               }
 
               if (this._cameraVideo.srcObject !== stream) {
@@ -5064,6 +5421,7 @@ class VirtualLight3D extends THREE.Group {
                   if (this._cameraTexture) this._cameraTexture.needsUpdate = true;
               }
               this.rebuildPanel();
+              hud.speak(`${this.labelText} live video stream is currently unavailable.`);
           });
       } catch (err) {
           console.error(`[VirtualLight3D:Camera] Error starting WebRTC for ${entityId}:`, err);
@@ -5080,6 +5438,7 @@ class VirtualLight3D extends THREE.Group {
               if (this._cameraTexture) this._cameraTexture.needsUpdate = true;
           }
           this.rebuildPanel();
+          hud.speak(`${this.labelText} live video stream is currently unavailable.`);
       }
   }
 
@@ -5107,7 +5466,7 @@ class VirtualLight3D extends THREE.Group {
           this._cameraVideo = null;
       }
 
-      hud.speak("Camera Stream Stopped");
+      hud.speak(`Stopped ${this.labelText} camera stream.`);
       hud.log(`Camera feed stopped`, '#FFFFFF');
       this.rebuildPanel();
   }
@@ -5193,6 +5552,18 @@ async function initApp(preloadedConfig = null) {
                     const isApplianceCard = (vl.realDevice.id.startsWith('appliance.') || vl.realDevice.domain === 'oven' || vl.realDevice.domain === 'dishwasher' || vl.realDevice.domain === 'litter_robot' || vl.realDevice.domain === 'climate');
                     const isLock = (vl.realDevice.domain === 'lock' || vl.category === 'lock' || vl.realDevice.id.startsWith('lock.'));
                     const isClimate = (vl.realDevice.domain === 'climate' || vl.category === 'climate' || vl.realDevice.id.startsWith('climate.'));
+                    const isCover = (vl.realDevice.domain === 'cover' || vl.category === 'garage_door' || vl.realDevice.id.startsWith('cover.'));
+                    const isOven = (vl.realDevice.domain === 'oven' || vl.category === 'oven' || vl.realDevice.id.includes('oven'));
+                    const isDishwasher = (vl.realDevice.domain === 'dishwasher' || vl.category === 'dishwasher' || vl.realDevice.id.includes('dishwasher'));
+                    const isLitterRobot = (vl.realDevice.domain === 'litter_robot' || vl.category === 'litter_robot' || vl.realDevice.id.includes('litter_robot'));
+
+                    // Snapshot critical previous states for proactive safety/completion audio alerts
+                    const prevPrimaryState = String(vl.realDevice.state || '').toLowerCase();
+                    const prevObstruction = !!vl.realDevice.obstruction;
+                    const prevDoorOpen = !!vl.realDevice.attributes?.door_open;
+                    const prevCleanComplete = !!vl.realDevice.attributes?.clean_complete;
+                    const prevRinseRefill = !!vl.realDevice.attributes?.rinse_refill_needed;
+                    const prevWasteDrawer = vl.realDevice.attributes?.waste_drawer ?? null;
 
                     if (isLock) {
                         console.log(`[HA-DEBUG:onEntityStateChanged:LOCK] entityId=${entityId}, isDirectMatch=${isDirectMatch}, isRelatedMatch=${isRelatedMatch}, incomingState='${newState?.state}', currentVlState='${vl.realDevice?.state}', currentVlIsOn=${vl.isOn}`);
@@ -5443,6 +5814,50 @@ async function initApp(preloadedConfig = null) {
                     } else {
                         vl.updateVisuals();
                     }
+
+                    // Proactive audible alerts for critical external state changes (security, safety, appliance completion)
+                    const wasRecentLocalCmd = vl._lastCommandTime && (Date.now() - vl._lastCommandTime < 3500);
+                    const nextPrimaryState = String(vl.realDevice.state || '').toLowerCase();
+                    const cardName = vl.labelText || vl.realDevice.name || 'Device';
+
+                    if (isLock && nextPrimaryState && nextPrimaryState !== prevPrimaryState) {
+                        if (nextPrimaryState === 'jammed') {
+                            hud.speak(`Warning: ${cardName} is jammed. Please check the door.`, { interrupt: false });
+                        } else if (!wasRecentLocalCmd && (nextPrimaryState === 'unlocked' || nextPrimaryState === 'locked')) {
+                            hud.speak(`Security alert: ${cardName} is now ${nextPrimaryState}.`, { interrupt: false });
+                        }
+                    } else if (isCover) {
+                        if (vl.realDevice.obstruction && !prevObstruction) {
+                            hud.speak(`Warning: obstruction detected on ${cardName}.`, { interrupt: false });
+                        } else if (nextPrimaryState && nextPrimaryState !== prevPrimaryState) {
+                            if (nextPrimaryState === 'open' || nextPrimaryState === 'closed') {
+                                hud.speak(`${cardName} is now ${nextPrimaryState}.`, { interrupt: false });
+                            } else if (!wasRecentLocalCmd && (nextPrimaryState === 'opening' || nextPrimaryState === 'closing')) {
+                                hud.speak(`Alert: ${cardName} is ${nextPrimaryState}.`, { interrupt: false });
+                            }
+                        }
+                    } else if (isOven) {
+                        const wasHeating = prevPrimaryState.includes('heat') || prevPrimaryState.includes('run') || prevPrimaryState.includes('bake');
+                        const isFinished = nextPrimaryState.includes('finish') || nextPrimaryState.includes('ready') || nextPrimaryState === 'off';
+                        if (wasHeating && isFinished && !wasRecentLocalCmd) {
+                            hud.speak(`${cardName} has finished.`, { interrupt: false });
+                        } else if (vl.realDevice.attributes?.door_open && !prevDoorOpen) {
+                            hud.speak(`Notice: ${cardName} door is open.`, { interrupt: false });
+                        }
+                    } else if (isDishwasher) {
+                        if (vl.realDevice.attributes?.clean_complete && !prevCleanComplete) {
+                            hud.speak(`${cardName} cycle is complete.`, { interrupt: false });
+                        } else if (vl.realDevice.attributes?.rinse_refill_needed && !prevRinseRefill) {
+                            hud.speak(`Notice: ${cardName} needs rinse aid refilled.`, { interrupt: false });
+                        }
+                    } else if (isLitterRobot) {
+                        const nextWaste = vl.realDevice.attributes?.waste_drawer ?? null;
+                        if (nextPrimaryState && nextPrimaryState !== prevPrimaryState && ['dfs', 'df1', 'df2', 'csf', 'pd', 'otf'].includes(nextPrimaryState)) {
+                            hud.speak(`Notice: ${cardName}, ${expandLitterRobotStatus(nextPrimaryState)}.`, { interrupt: false });
+                        } else if (nextWaste !== null && nextWaste >= 85 && (prevWasteDrawer === null || prevWasteDrawer < 85)) {
+                            hud.speak(`Notice: ${cardName} waste drawer is at ${nextWaste} percent.`, { interrupt: false });
+                        }
+                    }
                 }
             });
 
@@ -5690,15 +6105,15 @@ async function initApp(preloadedConfig = null) {
 function startVisionLoop() {
     // Handle specific status updates
     vision.onStatus = (msg) => {
-        // Only log "Found" or "Error" to keep HUD clean, or simple dots?
-        // Let's log everything for now to prove it works
         hud.log(msg, msg.includes("Found") ? '#00FFFF' : '#00FF00');
         
-        // Speak important updates
-        if (msg.includes("Found")) {
-            hud.speak(msg);
+        // Speak actionable vision warnings/errors without duplicating device-found speech from spawnVirtualLights
+        if (msg.includes("402")) {
+            hud.speak("Vision API error: Gemini credits depleted. Please check your Google AI Studio account.");
+        } else if (msg.includes("Black frame")) {
+            hud.speak("Camera frame is blank. Please check camera permissions.");
         } else if (msg.includes("Error")) {
-            hud.speak("Vision Error");
+            hud.speak(`Vision scanning error: ${msg}`);
         }
     };
 
@@ -5717,14 +6132,13 @@ function startVisionLoop() {
         lastProcessedScanTime = now;
 
         console.log(`[Vision] Processing ${lights.length} detected devices...`);
-        hud.speak(`Found ${lights.length} devices.`);
         hud.log(`Detected ${lights.length} devices`, '#00FF00');
         spawnVirtualLights(lights, cameraMatrix);
     };
 
     vision.onDevicesFound = handleDevicesFound;
 
-    hud.speak("Vision System Ready. Click button to scan.");
+    hud.speak("XR Home ready. Use the HUD in front of you to start scanning, open the Room and Device Menu, or toggle Audio Guidance.");
     
     // Decoupled Scanning Logic:
     // 1. Fast Capture Loop (300ms) - Keeps frame buffer fresh / "Live"
@@ -5799,6 +6213,7 @@ function startVisionLoop() {
                                         hud.speak("Camera feed is black. Please enable camera permissions in Meta Quest Browser settings.");
                                     } else {
                                         hud.log("⚠️ Camera feed is dark or warming up. Check physical camera permissions in browser settings.", '#FFCC00');
+                                        hud.speak("Camera feed is dark or warming up. Please check camera permissions or lighting.");
                                     }
                                 }
                                 blob = null;
@@ -6034,7 +6449,7 @@ async function loadSavedAnchors() {
         }
 
         if (restoredCount > 0) {
-            hud.speak(`Restored ${restoredCount} saved devices.`);
+            hud.speak(describeHomeSummary(virtualLights, smartHome), { interrupt: false });
             hud.log(`Restored ${restoredCount} saved devices`, '#FFFFFF');
         }
     } catch (e) {
@@ -6227,6 +6642,7 @@ async function toggleScan() {
                                 hud.speak("Virtual camera active. Please grant camera permission in Meta Quest Browser settings.");
                             } else {
                                 hud.log("⚠️ Camera frames timed out. Please check Camera permission in browser settings.", '#FFCC00');
+                                hud.speak("Camera timed out. Please check that camera permissions are granted.");
                             }
                         }
 
@@ -6276,8 +6692,9 @@ async function toggleScan() {
                 scanningWeb.show();
             }
             
-            // Update all visual lights to toggle draggability OFF
+            // Update all visual lights (skip any card actively being dragged)
             virtualLights.forEach(vl => {
+                if (vl.isDragging) return;
                 try {
                     vl.updateVisuals();
                 } catch (e) {
@@ -6285,7 +6702,7 @@ async function toggleScan() {
                 }
             });
             
-            hud.speak("Scanning started. Please pan around.");
+            hud.speak("Room scanning started. Slowly pan your head around the room to detect smart devices.");
             hud.log("Scanning Active...", '#00FF00');
 
         } else {
@@ -6336,7 +6753,7 @@ async function toggleScan() {
 
                 virtualLights.forEach(vl => {
                     const isPaired = !!(vl.realDevice || vl.linkedNodeId || vl.isLightingGroup);
-                    if (!isPaired) {
+                    if (!isPaired && !vl.hasBeenMoved) {
                         const cardPos = new THREE.Vector3();
                         vl.getWorldPosition(cardPos);
                         const distToCard = camPos.distanceTo(cardPos);
@@ -6359,6 +6776,7 @@ async function toggleScan() {
             
             // Update all visual lights to toggle draggability ON (if unpaired)
             virtualLights.forEach(vl => {
+                if (vl.isDragging) return;
                 try {
                     vl.updateVisuals();
                 } catch (e) {
@@ -6371,11 +6789,17 @@ async function toggleScan() {
                 occlusionManager.setScanningMode(false, virtualLights);
             }
             
-            hud.speak("Scanning paused. Configure lights.");
+            const unpairedCount = virtualLights.filter(vl => !vl.realDevice && !vl.linkedNodeId && !vl.isLightingGroup).length;
+            if (unpairedCount > 0) {
+                hud.speak(`Scanning paused. ${unpairedCount} detected ${unpairedCount === 1 ? 'device is' : 'devices are'} ready to pair. Point at a card and select Pair Device.`);
+            } else {
+                hud.speak("Scanning paused. No new unpaired devices detected.");
+            }
             hud.log("Scanning Paused", '#FFFF00');
         }
     } catch (err) {
         console.error("[toggleScan] Execution error:", err);
+        hud.speak("Scanning encountered an error. Please check camera permissions and try again.");
         hud.log("Scan error: " + (err.message || err), '#FF4444');
     } finally {
         isToggling = false;
@@ -6529,6 +6953,8 @@ async function spawnVirtualLights(lights, cameraMatrix) {
         cam = xb.camera;
     }
 
+    const newlySpawned = [];
+
     for (const l of lights) {
         const rawLabel = l.label || (l.category ? `Smart ${toTitleCase(l.category)}` : "Device");
         const label = toTitleCase(rawLabel);
@@ -6628,12 +7054,22 @@ async function spawnVirtualLights(lights, cameraMatrix) {
         vLight.updateMatrixWorld(true);
 
         virtualLights.push(vLight);
+        newlySpawned.push(vLight);
         xb.add(vLight);
         console.log(`[Spawn] Added new 3D Device '${label}' at ${vLight.position.x.toFixed(2)}, ${vLight.position.y.toFixed(2)}, ${vLight.position.z.toFixed(2)}`);
     }
 
-    // Refresh visuals for any existing lights
+    if (newlySpawned.length > 0) {
+        const activeCam = getActiveXRCamera() || cam;
+        const spokenSummary = describeDetectedDevices(newlySpawned, activeCam);
+        if (spokenSummary) {
+            hud.speak(spokenSummary);
+        }
+    }
+
+    // Refresh visuals for any existing lights (skip cards actively being dragged)
     for (const vl of virtualLights) {
+        if (vl.isDragging) continue;
         if (vl.updateVisuals) vl.updateVisuals();
     }
 
@@ -6677,7 +7113,9 @@ async function spawnVirtualLights(lights, cameraMatrix) {
                   
                   const devName = matchedDevice.traits?.["sdm.devices.traits.Info"]?.customName || matchedDevice.name || "Device";
                   console.log(`[Link] Linked '${vl.labelText}' <-> Device: ${devName} (ID: ${matchedDevice.id})`);
-                  hud.speak(`Linked to ${devName}`);
+                  if (!vl._justPairedAt || (Date.now() - vl._justPairedAt > 3000)) {
+                      hud.speak(`Linked to ${devName}.`, { interrupt: false });
+                  }
                   if (vl.mesh) vl.mesh.material.color.setHex(0x00FF00); // Green (Linked)
                   if (vl.updateVisuals) vl.updateVisuals();
               }
@@ -6760,8 +7198,8 @@ function createPassthrough() {
 // We register a global system to check hands against our virtual lights
 class GestureSystem {
     update(dt) {
-        // Access Hands
-        const hands = xb.get().hands?.hands || []; // Check XRBlocks API for Hand access
+        // Access Hands safely
+        const hands = (typeof xb.get === 'function' ? xb.get()?.hands?.hands : xb.core?.hands?.hands) || [];
         
         for (const hand of hands) {
             if (!hand || !hand.joints['index-finger-tip'] || !hand.joints['thumb-tip']) continue;
@@ -6777,6 +7215,7 @@ class GestureSystem {
 
             // B. Check against lights
             for (const vl of virtualLights) {
+                if (!vl || !vl.mesh) continue;
                 // Get world position of light mesh
                 const lightPos = new THREE.Vector3();
                 vl.mesh.getWorldPosition(lightPos);
@@ -6888,6 +7327,9 @@ window.addEventListener('pointerdown', (event) => {
         if (hudAction.type === 'SCAN') {
             console.log("HUD Scan Clicked");
             toggleScan();
+        } else if (hudAction.type === 'AUDIO_TOGGLE') {
+            console.log("HUD Audio Toggle Clicked");
+            hud.toggleAudio();
         } else if (hudAction.type === 'CONFIG') {
             const l = hudAction.light;
             const vl = virtualLights[hudAction.index];
@@ -6895,12 +7337,13 @@ window.addEventListener('pointerdown', (event) => {
             
             if (vl.realDevice) {
                 // --- UNPAIR FLOW ---
-                hud.speak("Unpairing device...");
+                const devName = vl.realDevice.name || vl.labelText || 'device';
+                hud.speak(`Unpairing ${devName}.`);
                 hud.log(`Unpairing ${vl.realDevice.id}...`, '#FFFF00');
                 
                 smartHome.unpairDevice(vl.realDevice.id).then(success => {
                     if (success) {
-                        hud.speak("Device Unpaired.");
+                        hud.speak(`${devName} unpaired and removed.`);
                         hud.log("Unpaired & Removed.", '#00FF00');
                         
                         // Reset State fully
@@ -6912,7 +7355,7 @@ window.addEventListener('pointerdown', (event) => {
                         if (hud && hud.drawLights) hud.drawLights(virtualLights);
                         setTimeout(refreshRealDevices, 500);
                     } else {
-                        hud.speak("Unpair Failed.");
+                        hud.speak(`Failed to unpair ${devName}.`);
                     }
                 });
             } else {
@@ -6997,7 +7440,6 @@ window.addEventListener('pointerdown', (event) => {
             }
             console.log("Clicked Light:", vl.labelText);
             vl.toggle();
-            hud.speak(vl.isOn ? "On" : "Off");
             
             if (vl.mesh) {
                 // Flash Highlight
