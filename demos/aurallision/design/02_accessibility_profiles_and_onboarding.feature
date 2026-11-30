@@ -53,7 +53,7 @@ Feature: Accessible Onboarding, Multi-Modal Profiles, and Sensor Consent
   Scenario: Persisting accessibility profiles strictly under the user's Firestore account
     Given User Alice with UID "uid_alice_001" customizes her profile settings and trigger words
     When Alice saves her profile
-    Then Aurallision should store the preferences at Firestore document "users/uid_alice_001/profile"
-    And Firestore security rules should restrict read/write access on "users/uid_alice_001/profile" exclusively to "uid_alice_001"
+    Then Aurallision should store the preferences at Firestore document "users/uid_alice_001/settings/profile"
+    And Firestore security rules should restrict read/write access on "users/uid_alice_001/settings/profile" exclusively to "uid_alice_001"
     When Alice signs in later on another device (e.g., switching from desktop browser to an XR headset)
     Then Aurallision should automatically restore Alice's exact accessibility profile and thresholds

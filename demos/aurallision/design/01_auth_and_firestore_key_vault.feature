@@ -40,7 +40,7 @@ Feature: Google Authentication and Per-User Firestore Gemini API Key Vault
 
   Scenario: Blocking all unauthenticated reads and writes to Firestore
     Given no user is currently signed in to Firebase Authentication
-    When any client attempts to read or write any document under "users/{anyUid}/secrets/gemini" or "users/{anyUid}/profile"
+    When any client attempts to read or write any document under "users/{anyUid}/secrets/gemini" or "users/{anyUid}/settings/profile"
     Then Firestore security rules should deny the request with "PERMISSION_DENIED"
     And the application should prevent starting a Gemini Live session until authentication and a valid API key are present
 

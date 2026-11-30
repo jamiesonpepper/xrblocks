@@ -48,7 +48,7 @@ Feature: Unified XR Blocks Spatial Experience, Peripheral HUD, Hands-Free Contro
     Given the user uses Aurallision throughout the day in public and private spaces
     When camera frames and audio chunks are streamed to Gemini Live
     Then Aurallision should NOT store raw video recordings, audio recordings, or full conversation transcripts in Firestore by default
-    And only the user's isolated API key ("users/{uid}/secrets/gemini") and accessibility preferences ("users/{uid}/profile") should persist in Firestore
+    And only the user's isolated API key ("users/{uid}/secrets/gemini") and accessibility preferences ("users/{uid}/settings/profile") should persist in Firestore
 
   Scenario: Safe motion and reduced-animation accessibility compliance
     Given a user has OS-level "prefers-reduced-motion" enabled or enables "Calm Visuals" in their Aurallision profile

@@ -1,0 +1,292 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — Aurallision (XR Blocks)
+// ===============================================================
+//
+// This security rules file enforces strict per-user isolation for
+// Google Sign-In authenticated users (`sign_in_provider == 'google.com'`).
+// All other paths and top-level `users/{uid}` documents are denied by default.
+//
+// Document Path: users/{uid}/secrets/gemini
+//   Purpose: Per-user Gemini API key vault (never listable, never readable cross-user).
+//   Fields:
+//     - geminiApiKey: string (required, 10..256 chars, non-blank) - user's Gemini API key
+//     - ownerUid:     string (required, must equal {uid} & request.auth.uid, IMMUTABLE)
+//     - updatedAt:    timestamp (required, must equal request.time / serverTimestamp)
+//     - createdAt:    timestamp (optional on create; if present must equal request.time, IMMUTABLE)
+//
+// Document Path: users/{uid}/settings/profile
+//   Purpose: Per-user accessibility profile & multi-modal preferences (never listable).
+//   Fields:
+//     - ownerUid:     string (required, must equal {uid} & request.auth.uid, IMMUTABLE)
+//     - presets:      list<string> (required, 0..5 items, each non-blank string <= 32 chars)
+//     - sensors:      map (required, exact keys: microphone: bool, camera: bool)
+//     - outputs:      map (required, exact keys: visualHud, liveCaptions, spokenAudio,
+//                          earcons, haptics — all bool)
+//     - verbosity:    string (required, enum: 'minimal' | 'concise' | 'detailed')
+//     - speechRate:   int|float (required, range: 0.5 .. 2.0)
+//     - voiceName:    string (required, 0..64 chars)
+//     - visualMode:   string (required, enum: 'standard' | 'high_contrast' |
+//                                             'large_text' | 'colorblind_safe')
+//     - calmVisuals:  bool (required)
+//     - quietShield:  bool (required)
+//     - triggerWords: list<string> (required, 0..20 items, each non-blank string <= 64 chars)
+//     - updatedAt:    timestamp (required, must equal request.time / serverTimestamp)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Require verified Firebase Authentication exclusively via Google Sign-In
+    // (rejects unauthenticated, anonymous, email/password, and custom providers).
+    function isAuthenticated() {
+      return request.auth != null
+        && request.auth.uid is string
+        && request.auth.uid.size() > 0
+        && 'firebase' in request.auth.token
+        && request.auth.token.firebase is map
+        && 'sign_in_provider' in request.auth.token.firebase
+        && request.auth.token.firebase.sign_in_provider == 'google.com';
+    }
+
+    // Check if the authenticated Google user matches the path's {uid}.
+    function isOwner(uid) {
+      return isAuthenticated() && request.auth.uid == uid;
+    }
+
+    // Check if the authenticated Google user matches the existing document's ownerUid.
+    function isDocOwner() {
+      return isAuthenticated()
+        && resource != null
+        && 'ownerUid' in resource.data
+        && resource.data.ownerUid is string
+        && resource.data.ownerUid == request.auth.uid;
+    }
+
+    // Verify ownerUid matches both the path {uid} and the authenticated caller.
+    function uidUnchanged(uid) {
+      return 'ownerUid' in request.resource.data
+        && request.resource.data.ownerUid is string
+        && request.resource.data.ownerUid == uid
+        && request.resource.data.ownerUid == request.auth.uid;
+    }
+
+    // Ensure ownerUid is not modified on update.
+    function uidNotModified() {
+      return 'ownerUid' in resource.data
+        && 'ownerUid' in request.resource.data
+        && request.resource.data.ownerUid == resource.data.ownerUid;
+    }
+
+    // Validate that the document contains only allowed keys (blocks schema pollution).
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    // Validate that all required keys exist on the document.
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    // Ensure none of the listed immutable fields were added, removed, or modified on update.
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate a single list element at index `idx` (no-op if list is shorter than idx + 1).
+    function isValidStringItem(listData, idx, maxLen) {
+      return listData.size() <= idx
+        || (listData[idx] is string
+            && listData[idx].size() <= maxLen
+            && listData[idx].trim().size() > 0);
+    }
+
+    // Deep-validate presets list (max 5 non-empty strings, each <= 32 chars).
+    function isValidPresetsList(presets) {
+      return presets is list
+        && presets.size() <= 5
+        && isValidStringItem(presets, 0, 32)
+        && isValidStringItem(presets, 1, 32)
+        && isValidStringItem(presets, 2, 32)
+        && isValidStringItem(presets, 3, 32)
+        && isValidStringItem(presets, 4, 32);
+    }
+
+    // Deep-validate triggerWords list (max 20 non-empty strings, each <= 64 chars).
+    function isValidTriggerWordsList(words) {
+      return words is list
+        && words.size() <= 20
+        && isValidStringItem(words, 0, 64)
+        && isValidStringItem(words, 1, 64)
+        && isValidStringItem(words, 2, 64)
+        && isValidStringItem(words, 3, 64)
+        && isValidStringItem(words, 4, 64)
+        && isValidStringItem(words, 5, 64)
+        && isValidStringItem(words, 6, 64)
+        && isValidStringItem(words, 7, 64)
+        && isValidStringItem(words, 8, 64)
+        && isValidStringItem(words, 9, 64)
+        && isValidStringItem(words, 10, 64)
+        && isValidStringItem(words, 11, 64)
+        && isValidStringItem(words, 12, 64)
+        && isValidStringItem(words, 13, 64)
+        && isValidStringItem(words, 14, 64)
+        && isValidStringItem(words, 15, 64)
+        && isValidStringItem(words, 16, 64)
+        && isValidStringItem(words, 17, 64)
+        && isValidStringItem(words, 18, 64)
+        && isValidStringItem(words, 19, 64);
+    }
+
+    // Validate sensors map with strict key allowlist and boolean types.
+    function isValidSensorsMap(sensors) {
+      return sensors is map
+        && sensors.keys().hasOnly(['microphone', 'camera'])
+        && sensors.keys().hasAll(['microphone', 'camera'])
+        && sensors.microphone is bool
+        && sensors.camera is bool;
+    }
+
+    // Validate outputs map with strict key allowlist and boolean types.
+    function isValidOutputsMap(outputs) {
+      return outputs is map
+        && outputs.keys().hasOnly([
+             'visualHud',
+             'liveCaptions',
+             'spokenAudio',
+             'earcons',
+             'haptics'
+           ])
+        && outputs.keys().hasAll([
+             'visualHud',
+             'liveCaptions',
+             'spokenAudio',
+             'earcons',
+             'haptics'
+           ])
+        && outputs.visualHud is bool
+        && outputs.liveCaptions is bool
+        && outputs.spokenAudio is bool
+        && outputs.earcons is bool
+        && outputs.haptics is bool;
+    }
+
+    // ===============================================================
+    // Domain Validators (Called in BOTH create and update rules)
+    // ===============================================================
+
+    // Validate users/{uid}/secrets/gemini document schema & constraints.
+    function isValidGeminiSecret(data, uid) {
+      return hasOnlyAllowedFields(data, ['geminiApiKey', 'ownerUid', 'updatedAt', 'createdAt'])
+        && hasRequiredFields(data, ['geminiApiKey', 'ownerUid', 'updatedAt'])
+        && data.geminiApiKey is string
+        && data.geminiApiKey.size() >= 10
+        && data.geminiApiKey.size() <= 256
+        && data.geminiApiKey.trim().size() >= 10
+        && uidUnchanged(uid)
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time
+        && (!('createdAt' in data) || data.createdAt is timestamp);
+    }
+
+    // Validate users/{uid}/settings/profile document schema & constraints.
+    function isValidAccessibilityProfile(data, uid) {
+      return hasOnlyAllowedFields(data, [
+           'ownerUid',
+           'presets',
+           'sensors',
+           'outputs',
+           'verbosity',
+           'speechRate',
+           'voiceName',
+           'visualMode',
+           'calmVisuals',
+           'quietShield',
+           'triggerWords',
+           'updatedAt'
+         ])
+        && hasRequiredFields(data, [
+           'ownerUid',
+           'presets',
+           'sensors',
+           'outputs',
+           'verbosity',
+           'speechRate',
+           'voiceName',
+           'visualMode',
+           'calmVisuals',
+           'quietShield',
+           'triggerWords',
+           'updatedAt'
+         ])
+        && uidUnchanged(uid)
+        && isValidPresetsList(data.presets)
+        && isValidSensorsMap(data.sensors)
+        && isValidOutputsMap(data.outputs)
+        && data.verbosity is string
+        && data.verbosity in ['minimal', 'concise', 'detailed']
+        && (data.speechRate is int || data.speechRate is float)
+        && data.speechRate >= 0.5
+        && data.speechRate <= 2.0
+        && data.voiceName is string
+        && data.voiceName.size() <= 64
+        && data.visualMode is string
+        && data.visualMode in ['standard', 'high_contrast', 'large_text', 'colorblind_safe']
+        && data.calmVisuals is bool
+        && data.quietShield is bool
+        && isValidTriggerWordsList(data.triggerWords)
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    // ===============================================================
+    // Collection & Document Rules
+    // ===============================================================
+
+    // Explicitly deny all read (get/list) and write operations on top-level users/{uid}.
+    match /users/{uid} {
+      allow read, write: if false;
+
+      // Per-user Gemini API key vault: users/{uid}/secrets/gemini
+      match /secrets/gemini {
+        allow get: if isOwner(uid) && (resource == null || isDocOwner());
+        allow list: if false;
+        allow create: if isOwner(uid)
+          && isValidGeminiSecret(request.resource.data, uid)
+          && (!('createdAt' in request.resource.data)
+              || request.resource.data.createdAt == request.time);
+        allow update: if isOwner(uid)
+          && isDocOwner()
+          && uidNotModified()
+          && isValidGeminiSecret(request.resource.data, uid)
+          && areImmutableFieldsUnchanged(['ownerUid', 'createdAt']);
+        allow delete: if isOwner(uid) && (resource == null || isDocOwner());
+      }
+
+      // Per-user accessibility profile & preferences: users/{uid}/settings/profile
+      match /settings/profile {
+        allow get: if isOwner(uid) && (resource == null || isDocOwner());
+        allow list: if false;
+        allow create: if isOwner(uid)
+          && isValidAccessibilityProfile(request.resource.data, uid);
+        allow update: if isOwner(uid)
+          && isDocOwner()
+          && uidNotModified()
+          && isValidAccessibilityProfile(request.resource.data, uid)
+          && areImmutableFieldsUnchanged(['ownerUid']);
+        allow delete: if isOwner(uid) && (resource == null || isDocOwner());
+      }
+    }
+
+    // Explicit default deny-all rule for every other path in Firestore.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

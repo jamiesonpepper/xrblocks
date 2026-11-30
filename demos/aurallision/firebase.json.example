@@ -1,0 +1,36 @@
+{
+  "auth": {
+    "providers": {
+      "googleSignIn": {
+        "oAuthBrandDisplayName": "Aurallision",
+        "supportEmail": "<your-support-email>",
+        "authorizedRedirectUris": [
+          "https://<your-firebase-project-id>.firebaseapp.com/__/auth/handler",
+          "http://localhost:8080",
+          "http://localhost:5000"
+        ]
+      }
+    }
+  },
+  "firestore": {
+    "database": "(default)",
+    "location": "us-central1",
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json"
+  },
+  "hosting": {
+    "public": ".",
+    "ignore": [
+      "firebase.json",
+      "firebase.json.example",
+      "firebase-config.example.js",
+      ".firebaserc.example",
+      ".gitignore",
+      "firestore.rules",
+      "firestore.indexes.json",
+      "design/**",
+      "**/.*",
+      "**/node_modules/**"
+    ]
+  }
+}
