@@ -34,7 +34,7 @@ demos/aurallision/
 ├── index.html                       # Unified entry page, importmap, accessible onboarding & peripheral HUD
 ├── styles.css                       # High-contrast, large-text, colorblind-safe & reduced-motion styling
 ├── main.js                          # Application controller wiring XR Blocks, Auth Vault, Guardian, and HUD
-├── firebase-config.example.js       # Template for local `firebase-config.js` (gitignored)
+├── firebase-config.js               # Runtime loader for Firebase Hosting `/__/firebase/init.json` (zero hardcoded keys)
 ├── firebase.json.example            # Template for local `firebase.json` (gitignored)
 ├── .firebaserc.example              # Template for local `.firebaserc` (gitignored)
 ├── firestore.rules                  # Strict per-UID Cloud Firestore Security Rules
@@ -51,7 +51,7 @@ demos/aurallision/
   - `users/{uid}/settings/profile` — stores the user's accessibility profile and preferences under the same strict per-UID rules.
   - Collection listing (`users`, `secrets`, `settings`) and all unmatched paths are explicitly denied (`allow read, write: if false;`).
 - **Zero-Retention Live Media:** Camera frames and microphone audio stream directly from the user's device to the Gemini Live API using the user's own key. Raw video, audio, and conversation transcripts are never written to Firestore.
-- **No Project IDs in Git:** Local Firebase configuration files (`.firebaserc`, `firebase.json`, `firebase-config.js`) are gitignored so your GCP/Firebase project ID and web config stay local while remaining ready for direct Firebase CLI deploys.
+- **No Project IDs or Keys in Source or Git:** Local Firebase CLI files (`.firebaserc`, `firebase.json`) are gitignored, and `firebase-config.js` loads project configuration dynamically at runtime from Firebase Hosting's reserved `/__/firebase/init.json` endpoint — zero hardcoded keys anywhere in the workspace.
 - **Instant Privacy Pause & Clean Sign-Out:** Triggering *Pause Guardian* (button, shortcut `P`, or voice `"Aurallision pause"`) immediately halts sensor transmission. Signing out immediately closes the Gemini Live WebSocket, stops all camera/mic tracks, and clears in-memory credentials.
 
 ---
@@ -70,13 +70,12 @@ demos/aurallision/
 
 ### 1. Configure Your Firebase Project Locally (Gitignored)
 
-Copy the three template files and fill in your Firebase project details (all three local files are ignored by `.gitignore`):
+Copy the two CLI template files and fill in your Firebase project ID (both local files are ignored by `.gitignore`; Firebase Web SDK configuration loads automatically via `/__/firebase/init.json`):
 
 ```bash
 cd demos/aurallision
 cp .firebaserc.example .firebaserc
 cp firebase.json.example firebase.json
-cp firebase-config.example.js firebase-config.js
 ```
 
 ### 2. Run Locally

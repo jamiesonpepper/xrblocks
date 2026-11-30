@@ -712,6 +712,14 @@ window.addEventListener('keydown', (e) => {
 });
 
 // Boot Firebase Auth & Firestore Vault on page load
-document.addEventListener('DOMContentLoaded', () => {
-  authVault.init();
+document.addEventListener('DOMContentLoaded', async () => {
+  try {
+    await authVault.init();
+  } catch (err) {
+    console.error('[Aurallision] Firebase initialization error:', err);
+    setSetupFeedback(
+      err?.message || 'Failed to initialize Firebase runtime configuration.',
+      true
+    );
+  }
 });

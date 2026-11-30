@@ -23,7 +23,7 @@ import {
   deleteDoc,
   serverTimestamp,
 } from 'firebase/firestore';
-import { FIREBASE_CONFIG } from '../firebase-config.js';
+import { loadFirebaseConfig } from '../firebase-config.js';
 import { createDefaultProfile, normalizeProfile } from './profile-config.js';
 
 export class AuthVaultService {
@@ -38,23 +38,30 @@ export class AuthVaultService {
     this.hasSavedProfile = false;
     this.listeners = new Set();
     this._unsubscribeAuth = null;
+    this._initPromise = null;
   }
 
-  init() {
+  async init() {
     if (this.app) return;
+    if (this._initPromise) return this._initPromise;
 
-    this.app = getApps().length ? getApp() : initializeApp(FIREBASE_CONFIG);
-    this.auth = getAuth(this.app);
-    this.db = getFirestore(this.app);
+    this._initPromise = (async () => {
+      const firebaseConfig = await loadFirebaseConfig();
+      this.app = getApps().length ? getApp() : initializeApp(firebaseConfig);
+      this.auth = getAuth(this.app);
+      this.db = getFirestore(this.app);
 
-    // Handle redirect fallback result (useful on mobile browsers / WebXR headsets)
-    getRedirectResult(this.auth).catch((err) => {
-      console.warn('[AuthVault] Redirect sign-in check warning:', err?.code || err);
-    });
+      // Handle redirect fallback result (useful on mobile browsers / WebXR headsets)
+      getRedirectResult(this.auth).catch((err) => {
+        console.warn('[AuthVault] Redirect sign-in check warning:', err?.code || err);
+      });
 
-    this._unsubscribeAuth = onAuthStateChanged(this.auth, async (user) => {
-      await this._handleAuthChange(user);
-    });
+      this._unsubscribeAuth = onAuthStateChanged(this.auth, async (user) => {
+        await this._handleAuthChange(user);
+      });
+    })();
+
+    return this._initPromise;
   }
 
   onChange(callback) {
@@ -106,7 +113,7 @@ export class AuthVaultService {
   }
 
   async signInWithGoogle() {
-    if (!this.auth) this.init();
+    if (!this.auth) await this.init();
     const provider = new GoogleAuthProvider();
     provider.setCustomParameters({ prompt: 'select_account' });
 
