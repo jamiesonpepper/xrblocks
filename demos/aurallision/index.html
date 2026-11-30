@@ -1,0 +1,421 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, user-scalable=no"
+    />
+    <title>Aurallision — XR Blocks Situational Awareness Guardian</title>
+    <link rel="stylesheet" href="styles.css" />
+    <script>
+      window.litDisableBundleWarning = true;
+    </script>
+    <script type="importmap">
+      {
+        "imports": {
+          "firebase/app": "https://www.gstatic.com/firebasejs/11.6.0/firebase-app.js",
+          "firebase/auth": "https://www.gstatic.com/firebasejs/11.6.0/firebase-auth.js",
+          "firebase/firestore": "https://www.gstatic.com/firebasejs/11.6.0/firebase-firestore.js",
+          "@google/genai": "https://cdn.jsdelivr.net/npm/@google/genai/+esm",
+          "three": "https://cdn.jsdelivr.net/npm/three@0.182.0/build/three.module.js",
+          "three/": "https://cdn.jsdelivr.net/npm/three@0.182.0/",
+          "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.182.0/examples/jsm/",
+          "troika-three-text": "https://cdn.jsdelivr.net/gh/protectwise/troika@028b81cf308f0f22e5aa8e78196be56ec1997af5/packages/troika-three-text/src/index.js",
+          "troika-three-utils": "https://cdn.jsdelivr.net/gh/protectwise/troika@v0.52.4/packages/troika-three-utils/src/index.js",
+          "troika-worker-utils": "https://cdn.jsdelivr.net/gh/protectwise/troika@v0.52.4/packages/troika-worker-utils/src/index.js",
+          "bidi-js": "https://esm.sh/bidi-js@%5E1.0.2?target=es2022",
+          "webgl-sdf-generator": "https://esm.sh/webgl-sdf-generator@1.1.1/es2022/webgl-sdf-generator.mjs",
+          "lit": "https://esm.sh/lit@3.3.1",
+          "lit/": "https://esm.sh/lit@3.3.1/",
+          "@dimforge/rapier3d-simd-compat": "https://cdn.skypack.dev/@dimforge/rapier3d-simd-compat@0.17.0",
+          "xrblocks": "https://cdn.jsdelivr.net/gh/google/xrblocks@build/xrblocks.js",
+          "xrblocks/addons/": "https://cdn.jsdelivr.net/gh/google/xrblocks@build/addons/",
+          "@pmndrs/uikit": "https://cdn.jsdelivr.net/npm/@pmndrs/uikit@1.0.64/dist/index.min.js",
+          "@pmndrs/uikit-pub-sub": "https://cdn.jsdelivr.net/npm/@pmndrs/uikit-pub-sub@1.0.64/dist/index.min.js",
+          "@pmndrs/msdfonts": "https://cdn.jsdelivr.net/npm/@pmndrs/msdfonts@1.0.64/dist/index.min.js",
+          "@preact/signals-core": "https://cdn.jsdelivr.net/npm/@preact/signals-core@1.14.0/dist/signals-core.mjs",
+          "yoga-layout/load": "https://cdn.jsdelivr.net/npm/yoga-layout@3.2.1/dist/src/load.js"
+        }
+      }
+    </script>
+  </head>
+
+  <body data-visual-mode="standard" data-calm-visuals="false">
+    <!-- Live Camera Viewport (transparent XR Blocks WebGL canvas renders on top) -->
+    <video id="camera-feed" autoplay playsinline muted aria-hidden="true"></video>
+
+    <!-- Peripheral Directional Edge Glows -->
+    <div id="glow-left" class="edge-glow left" aria-hidden="true"></div>
+    <div id="glow-right" class="edge-glow right" aria-hidden="true"></div>
+    <div id="glow-front" class="edge-glow front" aria-hidden="true"></div>
+    <div id="glow-behind" class="edge-glow behind" aria-hidden="true"></div>
+
+    <!-- Screen Reader Live Regions -->
+    <div id="sr-urgent" class="sr-only" aria-live="assertive" aria-atomic="true"></div>
+    <div id="sr-polite" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+
+    <!-- Unified Peripheral HUD (Outer Margins Only — Center 60% Unobstructed) -->
+    <main id="guardian-hud" hidden aria-label="Aurallision Guardian HUD">
+      <section class="hud-top-zone">
+        <div class="status-bar" role="status">
+          <div>
+            <span id="status-pill" class="status-pill" data-state="idle">
+              <span class="status-dot" aria-hidden="true"></span>
+              <span id="status-label">Guardian Standby</span>
+            </span>
+            <div id="hud-meta" class="hud-meta">Sensors: initializing</div>
+          </div>
+
+          <div class="hud-controls">
+            <button
+              id="pause-btn"
+              type="button"
+              class="hud-btn"
+              aria-pressed="false"
+              title="Pause Guardian sensors (Shortcut: P)"
+            >
+              Pause Guardian
+            </button>
+            <button
+              id="quiet-btn"
+              type="button"
+              class="hud-btn"
+              aria-pressed="false"
+              title="Toggle Quiet Shield — Tier 3 safety always overrides (Shortcut: Q)"
+            >
+              Quiet Shield
+            </button>
+            <button
+              id="log-btn"
+              type="button"
+              class="hud-btn"
+              aria-expanded="false"
+              aria-controls="alert-log-drawer"
+            >
+              Recent Alerts
+            </button>
+            <button
+              id="settings-btn"
+              type="button"
+              class="hud-btn"
+              title="Open Profile & Key Vault (Shortcut: ,)"
+            >
+              Setup
+            </button>
+          </div>
+        </div>
+
+        <div
+          id="alert-banner"
+          class="alert-banner"
+          role="alert"
+          data-tier="2"
+          hidden
+        >
+          <div>
+            <div id="alert-meta" class="alert-meta">HEADS-UP</div>
+            <div id="alert-headline" class="alert-headline"></div>
+            <div id="alert-detail" class="alert-detail"></div>
+          </div>
+          <button
+            id="dismiss-alert-btn"
+            type="button"
+            class="hud-btn"
+            aria-label="Dismiss alert"
+          >
+            Dismiss
+          </button>
+        </div>
+      </section>
+
+      <section class="hud-bottom-zone">
+        <div
+          id="alert-log-drawer"
+          class="alert-log-drawer"
+          hidden
+          aria-label="Recent alerts and announcements"
+        >
+          <div class="hint-text">No alerts recorded yet in this session.</div>
+        </div>
+
+        <div id="caption-strip" class="caption-strip" aria-label="Live captions">
+          <div id="caption-env" class="caption-line">
+            <span class="caption-tag">Live</span>
+            <span id="caption-env-text">Listening and watching quietly...</span>
+          </div>
+          <div id="caption-guardian" class="caption-line" hidden>
+            <span class="caption-tag">Aurallision</span>
+            <span id="caption-guardian-text"></span>
+          </div>
+        </div>
+
+        <div class="quick-actions" aria-label="Instant live reassurance and quick actions">
+          <button
+            type="button"
+            class="quick-chip"
+            data-prompt="Give me a quick, calm safety check of what is immediately around me right now."
+          >
+            Safety check
+          </button>
+          <button
+            type="button"
+            class="quick-chip"
+            data-prompt="What was that sound I just heard? Is it anything dangerous or normal?"
+          >
+            What was that noise?
+          </button>
+          <button
+            type="button"
+            class="quick-chip"
+            data-prompt="Check the stove, appliances, or items in front of me and reassure me calmly."
+          >
+            Stove / item check
+          </button>
+          <button
+            type="button"
+            class="quick-chip"
+            data-prompt="I feel overwhelmed. Calmly summarize only the 2 or 3 most important facts around me."
+          >
+            Help me orient
+          </button>
+          <form id="speak-form" class="speak-form">
+            <label for="speak-input" class="sr-only">Ask Aurallision or speak aloud</label>
+            <input
+              id="speak-input"
+              type="text"
+              placeholder="Ask Aurallision or type to speak aloud..."
+              autocomplete="off"
+            />
+            <button type="submit" class="hud-btn">Ask</button>
+            <button
+              id="speak-aloud-btn"
+              type="button"
+              class="hud-btn"
+              title="Speak typed text aloud for nearby people"
+            >
+              Speak Aloud
+            </button>
+          </form>
+        </div>
+      </section>
+    </main>
+
+    <!-- Accessible Onboarding, Google Auth, Firestore Key Vault & Profile Modal -->
+    <div
+      id="setup-overlay"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="setup-title"
+    >
+      <div class="setup-card">
+        <div class="setup-header">
+          <div>
+            <h1 id="setup-title">Aurallision Guardian Setup</h1>
+            <p class="setup-subtitle">
+              Real-time XR Blocks situational awareness powered by Gemini Live.
+            </p>
+          </div>
+          <button
+            id="voice-guide-btn"
+            type="button"
+            class="btn-secondary"
+            aria-label="Read setup instructions aloud"
+          >
+            Voice Guide
+          </button>
+        </div>
+
+        <!-- 1. Firebase Google Sign-In -->
+        <section class="section-block" aria-labelledby="auth-heading">
+          <h2 id="auth-heading">1. Sign in with Google</h2>
+          <div id="unauth-panel">
+            <button id="google-signin-btn" type="button" class="google-btn">
+              Sign in with Google
+            </button>
+            <p class="hint-text">
+              Your Gemini API key and accessibility profile are stored strictly under your own Google UID in Cloud Firestore and cannot be read by anyone else.
+            </p>
+          </div>
+
+          <div id="auth-panel" hidden>
+            <div class="user-badge">
+              <div class="user-badge-left">
+                <img id="user-avatar" src="" alt="" />
+                <div>
+                  <strong id="user-name">Signed in</strong>
+                  <div id="user-email" class="hint-text"></div>
+                </div>
+              </div>
+              <button id="signout-btn" type="button" class="btn-secondary">
+                Sign out
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <!-- 2. Per-User Firestore Gemini API Key Vault -->
+        <section
+          id="vault-section"
+          class="section-block"
+          aria-labelledby="vault-heading"
+          hidden
+        >
+          <h2 id="vault-heading">2. Gemini API Key Vault (Firestore)</h2>
+          <p id="saved-key-status" class="hint-text">
+            No API key saved yet. Enter your Google AI Studio Gemini API key below.
+          </p>
+          <div class="field-row" style="margin-top: 10px">
+            <label for="gemini-key-input" class="sr-only">Gemini API Key</label>
+            <input
+              id="gemini-key-input"
+              type="password"
+              placeholder="Paste Gemini API key (AIza...)"
+              autocomplete="off"
+            />
+            <button id="save-key-btn" type="button" class="btn-secondary">
+              Save Key
+            </button>
+            <button
+              id="delete-key-btn"
+              type="button"
+              class="btn-danger"
+              hidden
+            >
+              Delete Key
+            </button>
+          </div>
+          <p class="hint-text">
+            Audio and camera frames stream directly from your device to Gemini Live using your own API key. Raw media is never stored in Firestore.
+          </p>
+        </section>
+
+        <!-- 3. Accessibility Profile & Multi-Modal Customization -->
+        <section
+          id="profile-section"
+          class="section-block"
+          aria-labelledby="profile-heading"
+          hidden
+        >
+          <h2 id="profile-heading">3. Accessibility Profile (Select One or Blend)</h2>
+          <div class="preset-grid" role="group" aria-label="Accessibility presets">
+            <button
+              type="button"
+              class="preset-card"
+              data-preset="deaf_hoh"
+              aria-pressed="true"
+            >
+              <strong>Deaf / HoH</strong>
+              <span>Visual HUD, directional edge-glow, live captions, haptics.</span>
+            </button>
+            <button
+              type="button"
+              class="preset-card"
+              data-preset="blind_low_vision"
+              aria-pressed="false"
+            >
+              <strong>Blind / Low Vision</strong>
+              <span>Spatial spoken hazard callouts, earcons, sign & scene reading.</span>
+            </button>
+            <button
+              type="button"
+              class="preset-card"
+              data-preset="neurodivergent"
+              aria-pressed="false"
+            >
+              <strong>Neurodivergent</strong>
+              <span>Quiet background safety net & calm live reassurances on demand.</span>
+            </button>
+          </div>
+
+          <div class="toggle-grid">
+            <label class="toggle-item">
+              <input id="opt-mic" type="checkbox" checked /> Microphone
+            </label>
+            <label class="toggle-item">
+              <input id="opt-cam" type="checkbox" checked /> Camera
+            </label>
+            <label class="toggle-item">
+              <input id="opt-hud" type="checkbox" checked /> Visual HUD
+            </label>
+            <label class="toggle-item">
+              <input id="opt-captions" type="checkbox" checked /> Live Captions
+            </label>
+            <label class="toggle-item">
+              <input id="opt-audio" type="checkbox" /> Spoken Audio
+            </label>
+            <label class="toggle-item">
+              <input id="opt-earcons" type="checkbox" /> Earcons
+            </label>
+            <label class="toggle-item">
+              <input id="opt-haptics" type="checkbox" checked /> Haptics
+            </label>
+            <label class="toggle-item">
+              <input id="opt-calm" type="checkbox" /> Calm Visuals
+            </label>
+            <label class="toggle-item">
+              <input id="opt-quiet" type="checkbox" /> Quiet Shield
+            </label>
+          </div>
+
+          <div class="field-row" style="margin-top: 10px">
+            <label style="flex: 1 1 180px">
+              <span class="hint-text">Verbosity</span>
+              <select id="opt-verbosity">
+                <option value="minimal">Minimal (Hazards Only)</option>
+                <option value="concise" selected>Concise (Balanced)</option>
+                <option value="detailed">Detailed (Descriptive)</option>
+              </select>
+            </label>
+            <label style="flex: 1 1 180px">
+              <span class="hint-text">Visual Contrast / Palette</span>
+              <select id="opt-visual-mode">
+                <option value="standard">Standard</option>
+                <option value="high_contrast">High Contrast</option>
+                <option value="large_text">Large Text</option>
+                <option value="colorblind_safe">Colorblind-Safe</option>
+              </select>
+            </label>
+            <label style="flex: 1 1 160px">
+              <span class="hint-text">Speech Rate (<span id="rate-val">1.0</span>x)</span>
+              <input
+                id="opt-rate"
+                type="range"
+                min="0.7"
+                max="1.8"
+                step="0.05"
+                value="1.0"
+                style="width: 100%; margin-top: 10px"
+              />
+            </label>
+          </div>
+
+          <div class="field-row" style="margin-top: 10px">
+            <label for="opt-triggers" class="sr-only">Personal trigger words or names</label>
+            <input
+              id="opt-triggers"
+              type="text"
+              placeholder="Personal trigger names/words (comma-separated, e.g., Jamie, Mom)"
+            />
+          </div>
+        </section>
+
+        <div id="setup-feedback" class="feedback-msg" role="status" aria-live="polite"></div>
+
+        <div class="cta-row">
+          <button id="save-profile-btn" type="button" class="btn-secondary" hidden>
+            Save Profile
+          </button>
+          <button id="launch-btn" type="button" class="btn-primary" disabled>
+            Activate Aurallision Guardian
+          </button>
+          <button id="close-setup-btn" type="button" class="btn-secondary" hidden>
+            Return to Guardian
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="main.js"></script>
+  </body>
+</html>

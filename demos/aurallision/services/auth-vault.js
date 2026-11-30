@@ -1,0 +1,292 @@
+/**
+ * auth-vault.js
+ * Firebase Google Sign-In authentication + strict per-UID Cloud Firestore storage
+ * for Aurallision's Gemini API key (`users/{uid}/secrets/gemini`) and
+ * accessibility profile (`users/{uid}/settings/profile`).
+ */
+
+import { initializeApp, getApps, getApp } from 'firebase/app';
+import {
+  getAuth,
+  GoogleAuthProvider,
+  signInWithPopup,
+  signInWithRedirect,
+  getRedirectResult,
+  signOut,
+  onAuthStateChanged,
+} from 'firebase/auth';
+import {
+  getFirestore,
+  doc,
+  getDoc,
+  setDoc,
+  deleteDoc,
+  serverTimestamp,
+} from 'firebase/firestore';
+import { FIREBASE_CONFIG } from '../firebase-config.js';
+import { createDefaultProfile, normalizeProfile } from './profile-config.js';
+
+export class AuthVaultService {
+  constructor() {
+    this.app = null;
+    this.auth = null;
+    this.db = null;
+    this.currentUser = null;
+    this.geminiApiKey = '';
+    this.hasSavedKey = false;
+    this.profile = createDefaultProfile(['deaf_hoh']);
+    this.hasSavedProfile = false;
+    this.listeners = new Set();
+    this._unsubscribeAuth = null;
+  }
+
+  init() {
+    if (this.app) return;
+
+    this.app = getApps().length ? getApp() : initializeApp(FIREBASE_CONFIG);
+    this.auth = getAuth(this.app);
+    this.db = getFirestore(this.app);
+
+    // Handle redirect fallback result (useful on mobile browsers / WebXR headsets)
+    getRedirectResult(this.auth).catch((err) => {
+      console.warn('[AuthVault] Redirect sign-in check warning:', err?.code || err);
+    });
+
+    this._unsubscribeAuth = onAuthStateChanged(this.auth, async (user) => {
+      await this._handleAuthChange(user);
+    });
+  }
+
+  onChange(callback) {
+    this.listeners.add(callback);
+    return () => this.listeners.delete(callback);
+  }
+
+  _emit(eventType, extra = {}) {
+    const snapshot = {
+      eventType,
+      user: this.currentUser,
+      hasSavedKey: this.hasSavedKey,
+      hasSavedProfile: this.hasSavedProfile,
+      profile: this.profile,
+      ...extra,
+    };
+    for (const cb of this.listeners) {
+      try {
+        cb(snapshot);
+      } catch (err) {
+        console.error('[AuthVault] Listener error:', err);
+      }
+    }
+  }
+
+  async _handleAuthChange(user) {
+    // Always purge previous user's in-memory credentials before loading new state
+    this.geminiApiKey = '';
+    this.hasSavedKey = false;
+    this.hasSavedProfile = false;
+    this.profile = createDefaultProfile(['deaf_hoh']);
+    this.currentUser = user;
+
+    if (!user) {
+      this._emit('signed_out');
+      return;
+    }
+
+    try {
+      await Promise.all([
+        this.loadGeminiApiKey(user.uid),
+        this.loadProfile(user.uid),
+      ]);
+      this._emit('signed_in');
+    } catch (err) {
+      console.error('[AuthVault] Error hydrating user vault:', err);
+      this._emit('vault_error', { error: err });
+    }
+  }
+
+  async signInWithGoogle() {
+    if (!this.auth) this.init();
+    const provider = new GoogleAuthProvider();
+    provider.setCustomParameters({ prompt: 'select_account' });
+
+    try {
+      const result = await signInWithPopup(this.auth, provider);
+      return result.user;
+    } catch (err) {
+      // Fallback to redirect if popups are blocked (common in mobile/headset browsers)
+      if (
+        err?.code === 'auth/popup-blocked' ||
+        err?.code === 'auth/operation-not-supported-in-this-environment'
+      ) {
+        await signInWithRedirect(this.auth, provider);
+        return null;
+      }
+      throw err;
+    }
+  }
+
+  async signOutUser() {
+    if (!this.auth) return;
+    // Clear sensitive in-memory state immediately before Firebase signOut resolves
+    this.geminiApiKey = '';
+    this.hasSavedKey = false;
+    this.hasSavedProfile = false;
+    this.profile = createDefaultProfile(['deaf_hoh']);
+    this._emit('signing_out');
+    await signOut(this.auth);
+  }
+
+  getGeminiApiKey() {
+    return this.geminiApiKey;
+  }
+
+  getMaskedApiKey() {
+    if (!this.geminiApiKey) return '';
+    const key = this.geminiApiKey;
+    if (key.length <= 8) return '••••••••';
+    return `${key.slice(0, 6)}••••••••••••${key.slice(-4)}`;
+  }
+
+  _requireUid() {
+    if (!this.currentUser?.uid) {
+      throw new Error('Google Sign-In is required before accessing your Firestore vault.');
+    }
+    return this.currentUser.uid;
+  }
+
+  /**
+   * Lightweight validation against Gemini API to verify key format and live auth
+   * without leaking the raw key in any error message.
+   */
+  async validateGeminiApiKey(apiKey) {
+    const trimmed = String(apiKey || '').trim();
+    if (trimmed.length < 10 || trimmed.length > 256) {
+      return {
+        valid: false,
+        reason: 'API key must be between 10 and 256 characters.',
+      };
+    }
+
+    try {
+      const resp = await fetch(
+        'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1',
+        {
+          method: 'GET',
+          headers: { 'x-goog-api-key': trimmed },
+        }
+      );
+      if (resp.ok) {
+        return { valid: true };
+      }
+      if (resp.status === 400 || resp.status === 401 || resp.status === 403) {
+        return {
+          valid: false,
+          reason: 'Gemini API rejected this key. Please verify it in Google AI Studio.',
+        };
+      }
+      if (resp.status === 429) {
+        return {
+          valid: true,
+          warning: 'Key recognized, though quota limits may currently apply.',
+        };
+      }
+      return {
+        valid: false,
+        reason: `Gemini API validation returned HTTP ${resp.status}.`,
+      };
+    } catch {
+      // Allow saving if offline/network hiccup, while noting validation was skipped
+      return {
+        valid: true,
+        warning: 'Saved key (network verification skipped while offline).',
+      };
+    }
+  }
+
+  async loadGeminiApiKey(uid = this._requireUid()) {
+    const ref = doc(this.db, 'users', uid, 'secrets', 'gemini');
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      const data = snap.data();
+      this.geminiApiKey = typeof data.geminiApiKey === 'string' ? data.geminiApiKey : '';
+      this.hasSavedKey = this.geminiApiKey.length >= 10;
+    } else {
+      this.geminiApiKey = '';
+      this.hasSavedKey = false;
+    }
+    return this.hasSavedKey;
+  }
+
+  async saveGeminiApiKey(apiKey) {
+    const uid = this._requireUid();
+    const trimmed = String(apiKey || '').trim();
+    const check = await this.validateGeminiApiKey(trimmed);
+    if (!check.valid) {
+      throw new Error(check.reason);
+    }
+
+    const ref = doc(this.db, 'users', uid, 'secrets', 'gemini');
+    const existing = await getDoc(ref);
+
+    // Strictly match firestore.rules schema (`hasOnly` & immutable `createdAt`/`ownerUid`)
+    const payload = existing.exists()
+      ? {
+          geminiApiKey: trimmed,
+          ownerUid: uid,
+          updatedAt: serverTimestamp(),
+          ...(existing.data().createdAt ? { createdAt: existing.data().createdAt } : {}),
+        }
+      : {
+          geminiApiKey: trimmed,
+          ownerUid: uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        };
+
+    await setDoc(ref, payload);
+    this.geminiApiKey = trimmed;
+    this.hasSavedKey = true;
+    this._emit('key_updated', { warning: check.warning });
+    return check;
+  }
+
+  async deleteGeminiApiKey() {
+    const uid = this._requireUid();
+    const ref = doc(this.db, 'users', uid, 'secrets', 'gemini');
+    await deleteDoc(ref);
+    this.geminiApiKey = '';
+    this.hasSavedKey = false;
+    this._emit('key_deleted');
+  }
+
+  async loadProfile(uid = this._requireUid()) {
+    const ref = doc(this.db, 'users', uid, 'settings', 'profile');
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      this.profile = normalizeProfile(snap.data());
+      this.hasSavedProfile = true;
+    } else {
+      this.profile = createDefaultProfile(['deaf_hoh']);
+      this.hasSavedProfile = false;
+    }
+    return this.profile;
+  }
+
+  async saveProfile(nextProfile) {
+    const uid = this._requireUid();
+    const normalized = normalizeProfile(nextProfile);
+    const ref = doc(this.db, 'users', uid, 'settings', 'profile');
+
+    await setDoc(ref, {
+      ...normalized,
+      ownerUid: uid,
+      updatedAt: serverTimestamp(),
+    });
+
+    this.profile = normalized;
+    this.hasSavedProfile = true;
+    this._emit('profile_updated');
+    return this.profile;
+  }
+}

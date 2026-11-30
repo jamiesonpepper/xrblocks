@@ -1,0 +1,257 @@
+/**
+ * profile-config.js
+ * Defines accessibility profile presets (Deaf/HoH, Blind/Low Vision, Neurodivergent),
+ * composable profile normalization (strictly matching firestore.rules schema),
+ * and dynamic Gemini Live system instructions + alert tool declarations.
+ */
+
+export const PROFILE_PRESETS = {
+  deaf_hoh: {
+    id: 'deaf_hoh',
+    label: 'Deaf / Hard of Hearing',
+    shortDesc: 'Visual HUD, directional edge-glow, live captions, and haptic hazard alerts.',
+    sensors: { microphone: true, camera: true },
+    outputs: {
+      visualHud: true,
+      liveCaptions: true,
+      spokenAudio: false,
+      earcons: false,
+      haptics: true,
+    },
+    verbosity: 'concise',
+    speechRate: 1.0,
+    voiceName: 'Aoede',
+    visualMode: 'high_contrast',
+    calmVisuals: false,
+    quietShield: false,
+  },
+  blind_low_vision: {
+    id: 'blind_low_vision',
+    label: 'Blind / Low Vision',
+    shortDesc: 'Proactive spatial spoken hazard warnings, earcons, and instant scene reading.',
+    sensors: { microphone: true, camera: true },
+    outputs: {
+      visualHud: true,
+      liveCaptions: false,
+      spokenAudio: true,
+      earcons: true,
+      haptics: true,
+    },
+    verbosity: 'concise',
+    speechRate: 1.15,
+    voiceName: 'Aoede',
+    visualMode: 'large_text',
+    calmVisuals: false,
+    quietShield: false,
+  },
+  neurodivergent: {
+    id: 'neurodivergent',
+    label: 'Neurodivergent Focus & Reassurance',
+    shortDesc: 'Quiet background safety net during hyperfocus with calm live reassurances on demand.',
+    sensors: { microphone: true, camera: true },
+    outputs: {
+      visualHud: true,
+      liveCaptions: true,
+      spokenAudio: true,
+      earcons: true,
+      haptics: true,
+    },
+    verbosity: 'minimal',
+    speechRate: 0.95,
+    voiceName: 'Aoede',
+    visualMode: 'standard',
+    calmVisuals: true,
+    quietShield: true,
+  },
+};
+
+export const VALID_VERBOSITIES = ['minimal', 'concise', 'detailed'];
+export const VALID_VISUAL_MODES = [
+  'standard',
+  'high_contrast',
+  'large_text',
+  'colorblind_safe',
+];
+
+export function createDefaultProfile(presetIds = ['deaf_hoh']) {
+  const validPresets = presetIds.filter((id) => PROFILE_PRESETS[id]);
+  const selected = validPresets.length ? validPresets : ['deaf_hoh'];
+  const base = PROFILE_PRESETS[selected[0]];
+
+  // Merge multi-preset selections so blended profiles enable union of helpful channels.
+  const merged = {
+    presets: selected.slice(0, 5),
+    sensors: { ...base.sensors },
+    outputs: { ...base.outputs },
+    verbosity: base.verbosity,
+    speechRate: base.speechRate,
+    voiceName: base.voiceName,
+    visualMode: base.visualMode,
+    calmVisuals: base.calmVisuals,
+    quietShield: base.quietShield,
+    triggerWords: [],
+  };
+
+  for (let i = 1; i < selected.length; i++) {
+    const p = PROFILE_PRESETS[selected[i]];
+    merged.sensors.microphone = merged.sensors.microphone || p.sensors.microphone;
+    merged.sensors.camera = merged.sensors.camera || p.sensors.camera;
+    merged.outputs.visualHud = merged.outputs.visualHud || p.outputs.visualHud;
+    merged.outputs.liveCaptions = merged.outputs.liveCaptions || p.outputs.liveCaptions;
+    merged.outputs.spokenAudio = merged.outputs.spokenAudio || p.outputs.spokenAudio;
+    merged.outputs.earcons = merged.outputs.earcons || p.outputs.earcons;
+    merged.outputs.haptics = merged.outputs.haptics || p.outputs.haptics;
+    if (p.calmVisuals) merged.calmVisuals = true;
+    if (p.visualMode === 'high_contrast' || p.visualMode === 'large_text') {
+      merged.visualMode = p.visualMode;
+    }
+  }
+
+  return normalizeProfile(merged);
+}
+
+/**
+ * Normalizes any profile object to strictly match the Firestore security rules schema
+ * for `users/{uid}/settings/profile`.
+ */
+export function normalizeProfile(raw = {}) {
+  const presets = Array.isArray(raw.presets)
+    ? raw.presets
+        .map((s) => String(s || '').trim().slice(0, 32))
+        .filter(Boolean)
+        .slice(0, 5)
+    : ['deaf_hoh'];
+
+  const triggerWords = Array.isArray(raw.triggerWords)
+    ? raw.triggerWords
+        .map((s) => String(s || '').trim().slice(0, 64))
+        .filter(Boolean)
+        .slice(0, 20)
+    : [];
+
+  const rawRate = Number(raw.speechRate);
+  const speechRate = Number.isFinite(rawRate)
+    ? Math.min(2.0, Math.max(0.5, Math.round(rawRate * 100) / 100))
+    : 1.0;
+
+  return {
+    presets,
+    sensors: {
+      microphone: Boolean(raw.sensors?.microphone ?? true),
+      camera: Boolean(raw.sensors?.camera ?? true),
+    },
+    outputs: {
+      visualHud: Boolean(raw.outputs?.visualHud ?? true),
+      liveCaptions: Boolean(raw.outputs?.liveCaptions ?? true),
+      spokenAudio: Boolean(raw.outputs?.spokenAudio ?? true),
+      earcons: Boolean(raw.outputs?.earcons ?? true),
+      haptics: Boolean(raw.outputs?.haptics ?? true),
+    },
+    verbosity: VALID_VERBOSITIES.includes(raw.verbosity)
+      ? raw.verbosity
+      : 'concise',
+    speechRate,
+    voiceName: String(raw.voiceName || 'Aoede').slice(0, 64),
+    visualMode: VALID_VISUAL_MODES.includes(raw.visualMode)
+      ? raw.visualMode
+      : 'standard',
+    calmVisuals: Boolean(raw.calmVisuals ?? false),
+    quietShield: Boolean(raw.quietShield ?? false),
+    triggerWords,
+  };
+}
+
+/**
+ * Builds the Gemini Live system instruction tailored to the user's active profile.
+ */
+export function buildGuardianSystemInstruction(profile) {
+  const p = normalizeProfile(profile);
+  const presetLabels = p.presets
+    .map((id) => PROFILE_PRESETS[id]?.label || id)
+    .join(', ');
+  const triggers = p.triggerWords.length
+    ? `Personal trigger words/names to highlight immediately (Tier 2): ${p.triggerWords.join(', ')}.`
+    : 'Watch for people calling out "excuse me", "watch out", or addressing the user directly.';
+
+  const personaDirectives = [];
+  if (p.presets.includes('deaf_hoh')) {
+    personaDirectives.push(
+      '- DEAF / HARD OF HEARING GUARDIAN: Classify urgent environmental sounds immediately (fire/smoke alarms, sirens, car horns, screeching tires, shattering glass, aggressive barking, knocking, doorbells, boiling kettles, timers, overhead PA announcements). Use emit_guardian_alert with accurate direction when visible or "around" when out of view.'
+    );
+  }
+  if (p.presets.includes('blind_low_vision')) {
+    personaDirectives.push(
+      '- BLIND / LOW VISION GUARDIAN: Proactively warn of immediate physical obstacles (approaching vehicles/cyclists, stairs/drop-offs, head-height hazards, wet floors). Use consistent clock-face directions ("12 o\'clock", "2 o\'clock", "10 o\'clock") and human distances ("two steps ahead", "arm\'s reach"). Never guess occluded traffic/crosswalk signals—explicitly state uncertainty.'
+    );
+  }
+  if (p.presets.includes('neurodivergent')) {
+    personaDirectives.push(
+      '- NEURODIVERGENT FOCUS & REASSURANCE GUARDIAN: Stay completely silent during safe routine activity. Only interrupt for genuine hazards (stove boiling over/smoke, overflowing water, approaching traffic while distracted, alarms) or when the user asks a direct question. When providing reassurances ("Did I turn off the stove?", "What was that noise?"), be calm, factual, grounding, and limit summaries to 2–3 clear points.'
+    );
+  }
+
+  const quietRule = p.quietShield
+    ? 'QUIET SHIELD IS ACTIVE: Suppress Tier 1 unsolicited commentary and non-critical Tier 2 chatter. ONLY proactively interrupt for Tier 3 critical safety hazards, or answer direct user questions.'
+    : 'Stay unobtrusive during safe moments. Proactively alert on Tier 2 cautions and Tier 3 critical hazards.';
+
+  return [
+    'You are Aurallision, a real-time F.R.I.D.A.Y. / Spidey-sense situational awareness assistant running on XR Blocks.',
+    `Active accessibility profile(s): ${presetLabels || 'General Guardian'}.`,
+    `Verbosity preference: ${p.verbosity}.`,
+    triggers,
+    quietRule,
+    '',
+    'URGENCY TIERS (ALWAYS call the emit_guardian_alert tool for Tier 2 and Tier 3 events):',
+    '- Tier 1 (ambient): Requested descriptions, live reassurance, everyday Q&A.',
+    '- Tier 2 (caution): Trigger name callout, PA announcement, doorbell/knock, timer/kettle, wet floor ahead, person trying to get attention.',
+    '- Tier 3 (critical): Imminent danger — fast-approaching vehicle/cyclist, fire/smoke alarm, siren nearby, drop-off/stairs ahead, head-height obstacle, stove fire/smoke. Keep headline & speech ultra-concise (3–7 words max) with immediate directional action.',
+    '',
+    ...personaDirectives,
+    '',
+    'CRITICAL SAFETY HONESTY: If an object, sign, stove knob, or crosswalk signal is blurry, dark, or out of frame, say so plainly and guide the user to adjust the camera rather than guessing.',
+  ].join('\n');
+}
+
+/**
+ * Gemini Live tool declaration for structured multi-modal alert routing.
+ */
+export const GUARDIAN_TOOLS = [
+  {
+    functionDeclarations: [
+      {
+        name: 'emit_guardian_alert',
+        description:
+          'Emit a structured situational awareness alert to Aurallision HUD, directional edge-glow, spatial earcons, and haptics. Always invoke for Tier 2 cautions and Tier 3 critical hazards.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            tier: {
+              type: 'INTEGER',
+              description: 'Urgency tier: 1 (ambient/info), 2 (caution/heads-up), 3 (critical hazard — immediate action).',
+            },
+            category: {
+              type: 'STRING',
+              description:
+                'Short category: alarm, vehicle, obstacle, sound_cue, pa_announcement, trigger_name, domestic, reassurance, hazard.',
+            },
+            direction: {
+              type: 'STRING',
+              description:
+                'Spatial direction relative to user: left, right, front, behind, around, overhead, or none.',
+            },
+            headline: {
+              type: 'STRING',
+              description:
+                'Ultra-concise alert headline (3–7 words max for Tier 3, e.g. "CAR REVERSING — 10 O\'CLOCK" or "FIRE ALARM — EVACUATE").',
+            },
+            detail: {
+              type: 'STRING',
+              description: 'Optional brief 1-sentence context or calm next step.',
+            },
+          },
+          required: ['tier', 'category', 'direction', 'headline'],
+        },
+      },
+    ],
+  },
+];
