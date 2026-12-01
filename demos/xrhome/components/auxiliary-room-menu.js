@@ -7,7 +7,7 @@
 
 import * as THREE from 'three';
 import * as xb from 'xrblocks';
-import { applyDepthBypassToUIRoot } from '../services/occlusion-manager.js?v=20';
+import { applyDepthBypassToUIRoot } from '../services/occlusion-manager.js?v=22';
 
 export class AuxiliaryRoomMenu {
     constructor({ scene, smartHome, virtualLights = [], onLocate = null, onSpeak = null }) {

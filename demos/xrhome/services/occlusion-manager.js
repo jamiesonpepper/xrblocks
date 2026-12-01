@@ -1,7 +1,8 @@
 /**
  * services/occlusion-manager.js
- * Handles selective line-of-sight occlusion with security pass-through exemptions
- * and glance-to-summon (dwell > 2.0s) active FoV recall for door locks and garage doors/covers.
+ * Handles selective line-of-sight occlusion with security pass-through exemptions,
+ * proximity-based distant icon conversion (> 3m) for cameras, doorbells, locks, and covers,
+ * and fade-in PoV summon / 10s gaze-recession & post-stream auto-return.
  */
 
 import * as THREE from 'three';
@@ -14,6 +15,127 @@ const _scratchCardPos = new THREE.Vector3();
 const _scratchDir = new THREE.Vector3();
 const _scratchPointerRaycaster = new THREE.Raycaster();
 const _scratchPointerMatrix = new THREE.Matrix4();
+const _scratchClosestPt = new THREE.Vector3();
+const _scratchRayToCard = new THREE.Vector3();
+const _scratchTargetScale = new THREE.Vector3();
+
+/**
+ * Toggleable runtime debug helper for gaze/icon/fade diagnostics in Chrome DevTools.
+ * Set `window.XRHOME_DEBUG_GAZE = false` in DevTools to silence verbose periodic ticks.
+ */
+function isGazeDebugEnabled() {
+    if (typeof window === 'undefined') return false;
+    if (window.XRHOME_DEBUG_GAZE === undefined) window.XRHOME_DEBUG_GAZE = true;
+    return !!window.XRHOME_DEBUG_GAZE;
+}
+
+function gazeDebugLog(tag, message, extra = undefined) {
+    if (!isGazeDebugEnabled()) return;
+    if (extra !== undefined) {
+        console.log(`[GazeDiag:${tag}] ${message}`, extra);
+    } else {
+        console.log(`[GazeDiag:${tag}] ${message}`);
+    }
+}
+
+/**
+ * Resolves the full UIRenderer mount record for a semantic UI node.
+ */
+export function getUIMountRecord(target) {
+    if (!target) return null;
+    const uiRenderer = (typeof xb !== 'undefined' && xb.core) ? xb.core.uiRenderer : (typeof window !== 'undefined' ? window.xb?.core?.uiRenderer : null);
+    if (!uiRenderer || !uiRenderer.mounts) return null;
+
+    let record = uiRenderer.mounts.get(target);
+    if (!record && target.panel) {
+        record = uiRenderer.mounts.get(target.panel);
+    }
+    if (record) return record;
+
+    for (const [root, rec] of uiRenderer.mounts.entries()) {
+        if (root === target || root === target.panel || (target.panel && target.panel === root) || root.parent === target || (target.parent && root === target.parent)) {
+            if (rec) return rec;
+        }
+    }
+    return null;
+}
+
+/**
+ * Applies opacity across an XRBlocks UICard semantic node, its UIKit root mount,
+ * and any direct non-collider Three.js meshes so fade-in/fade-out transitions render smoothly.
+ */
+export function applyOpacityToUIRoot(card, alpha) {
+    if (!card) return;
+    const clamped = Math.max(0, Math.min(1, Number.isFinite(alpha) ? alpha : 1));
+    card._targetOpacity = clamped;
+
+    const panel = card.panel || card;
+    if (panel) {
+        if (typeof panel.setStyle === 'function') {
+            try {
+                panel.setStyle({ opacity: clamped });
+            } catch (_) {}
+        }
+        if (typeof panel.setProperties === 'function') {
+            try {
+                panel.setProperties({ opacity: clamped });
+            } catch (_) {}
+        }
+        if (panel.style && typeof panel.style === 'object') {
+            panel.style.opacity = clamped;
+        }
+    }
+
+    // Also update the underlying @pmndrs/uikit mount root if mounted
+    const rec = getUIMountRecord(card);
+    const mount = rec?.mount;
+    const mountObj = mount?.object || null;
+    let appliedViaUIKit = false;
+
+    if (mount?.root && typeof mount.root.setProperties === 'function') {
+        try {
+            mount.root.setProperties({ opacity: clamped });
+            appliedViaUIKit = true;
+        } catch (_) {}
+    }
+    if (!appliedViaUIKit && mount?.component && typeof mount.component.setProperties === 'function') {
+        try {
+            mount.component.setProperties({ opacity: clamped });
+            appliedViaUIKit = true;
+        } catch (_) {}
+    }
+    if (!appliedViaUIKit && mountObj && typeof mountObj.setProperties === 'function') {
+        try {
+            mountObj.setProperties({ opacity: clamped });
+            appliedViaUIKit = true;
+        } catch (_) {}
+    }
+    if (!appliedViaUIKit && mountObj) {
+        // Check top-level UIKit containers inside mountObj without double-multiplying nested children
+        let foundChildContainer = false;
+        for (const child of (mountObj.children || [])) {
+            if (child && typeof child.setProperties === 'function') {
+                try {
+                    child.setProperties({ opacity: clamped });
+                    foundChildContainer = true;
+                } catch (_) {}
+            }
+        }
+        if (!foundChildContainer) {
+            mountObj.traverse((child) => {
+                if (!child.isMesh || !child.material) return;
+                if (child === card.grabHandle || child === card.distantHitCollider || child === card.iconHitMesh) return;
+                const mats = Array.isArray(child.material) ? child.material : [child.material];
+                for (const mat of mats) {
+                    if (mat && mat.opacity !== undefined) {
+                        mat.transparent = true;
+                        mat.opacity = clamped;
+                    }
+                }
+            });
+        }
+    }
+}
 
 /**
  * Resolves the physical Three.js mount object created by @pmndrs/uikit for a given semantic UI root.
@@ -21,29 +143,8 @@ const _scratchPointerMatrix = new THREE.Matrix4();
  * materials reside inside xb.core.uiRenderer.mounts or xb.core.uiRenderer.privateRoot ("XR Blocks private UI").
  */
 export function getUIMountObject(target) {
-    if (!target) return null;
-    const uiRenderer = (typeof xb !== 'undefined' && xb.core) ? xb.core.uiRenderer : (typeof window !== 'undefined' ? window.xb?.core?.uiRenderer : null);
-    if (!uiRenderer || !uiRenderer.mounts) return null;
-
-    // 1. Direct lookup by target or target.panel
-    let record = uiRenderer.mounts.get(target);
-    if (!record && target.panel) {
-        record = uiRenderer.mounts.get(target.panel);
-    }
-    if (record && record.mount && record.mount.object) {
-        return record.mount.object;
-    }
-
-    // 2. Iterative search by reference, panel, or parent relationship
-    for (const [root, rec] of uiRenderer.mounts.entries()) {
-        if (root === target || root === target.panel || (target.panel && target.panel === root) || root.parent === target || (target.parent && root === target.parent)) {
-            if (rec && rec.mount && rec.mount.object) {
-                return rec.mount.object;
-            }
-        }
-    }
-
-    return null;
+    const rec = getUIMountRecord(target);
+    return (rec && rec.mount && rec.mount.object) ? rec.mount.object : null;
 }
 
 /**
@@ -132,6 +233,21 @@ export class OcclusionManager {
         this.onSummonStateChanged = null;
         this.blockAllCards = false; // When true, even security pass-through cards (locks, covers, cameras) will be hidden by physical obstacles
         this.isScanning = false; // When true, camera is actively scanning; occlusion is bypassed so all new cards on walls are 100% visible
+
+        // Distant icon & PoV fade-summon configuration
+        this.distantIconEnterDistance = 3.0; // > 3.0m converts security cards into a larger distant icon
+        this.distantIconExitDistance = 2.75; // < 2.75m restores regular UICard (hysteresis prevents flickering at 3.0m)
+        this.summonLookAwayDuration = 10.0;  // 10s gaze recession auto-dismissal
+        this.summonMinDistance = 0.60;       // Minimum distance from camera to summon into PoV
+        this.summonDistanceFromCam = 0.72;   // Comfortable ergonomic PoV distance
+        this.summonFadeOutMs = 180;          // Fade-out of distant icon at anchor
+        this.summonFadeInMs = 280;           // Fade-in of UICard in current PoV
+        this.returnFadeOutMs = 260;          // Fade-out of UICard from PoV
+        this.returnFadeInMs = 240;           // Fade-in of distant icon / anchor card at anchor
+        this._lastUpdateTime = 0;
+        this._activeCamera = null;
+        this._activeFades = new Map();       // Frame-driven fades (WebXR-safe; never relies on window.requestAnimationFrame)
+        this._lastGazeDiagLog = 0;
     }
 
     /**
@@ -167,11 +283,9 @@ export class OcclusionManager {
                     card.visible = true;
                     if (card.panel) {
                         card.panel.visible = true;
-                        card.panel.traverse(child => {
-                            if (child.material) {
-                                child.material.opacity = 1.0;
-                            }
-                        });
+                    }
+                    if (!card._isTransitioningSummon && !card._isTransitioningReturn) {
+                        applyOpacityToUIRoot(card, 1.0);
                     }
                     this.setCardDepthOcclusion(card, true);
                 }
@@ -181,12 +295,12 @@ export class OcclusionManager {
 
     /**
      * Determines whether a device domain or category is exempt from line-of-sight occlusion
-     * (critical perimeter and security fixtures: locks, covers/garage doors, and cameras).
+     * (critical perimeter and security fixtures: locks, covers/garage doors, doorbells, and cameras).
      */
     isSecurityPassThrough(device) {
         if (!device) return false;
 
-        // ONLY operate after a camera, lock, or cover is paired! Unpaired cards must remain in place for setup/pairing
+        // ONLY operate after a camera, doorbell, lock, or cover is paired! Unpaired cards must remain in place for setup/pairing
         const isPaired = !!(device.realDevice || device.linkedNodeId);
         if (!isPaired) return false;
 
@@ -197,8 +311,8 @@ export class OcclusionManager {
         const deviceClass = (device.realDevice?.attributes?.device_class || '').toLowerCase();
 
         // 1. Domain / Category exact checks
-        if (domain === 'lock' || domain === 'cover' || domain === 'garage_door' || domain === 'camera' ||
-            cat === 'lock' || cat === 'cover' || cat === 'garage_door' || cat === 'camera') {
+        if (domain === 'lock' || domain === 'cover' || domain === 'garage_door' || domain === 'camera' || domain === 'doorbell' ||
+            cat === 'lock' || cat === 'cover' || cat === 'garage_door' || cat === 'camera' || cat === 'doorbell') {
             return true;
         }
 
@@ -231,38 +345,111 @@ export class OcclusionManager {
     }
 
     /**
-     * Per-frame evaluation of occlusion, gaze dwell, and depth testing.
-     * Unpaired and unlocked cards bypass depth testing EVERY frame so they are never occluded.
-     * Paired, locked cards are evaluated for line-of-sight occlusion.
+     * Tests whether a ray (controller pointer or desktop mouse) hits or passes through
+     * the trigger area around a security card / distant icon.
+     */
+    isRayNearSecurityCard(ray, card) {
+        if (!ray || !card || !card.visible) return null;
+
+        card.getWorldPosition(_scratchCardPos);
+        _scratchRayToCard.copy(_scratchCardPos).sub(ray.origin);
+        const along = _scratchRayToCard.dot(ray.direction);
+        if (along <= 0.10 || along > 30.0) return null;
+
+        // 1. Direct raycast against enlarged distant hit collider, panel, or rendered UIKit mount
+        _scratchPointerRaycaster.ray.copy(ray);
+        _scratchPointerRaycaster.near = 0.05;
+        _scratchPointerRaycaster.far = 30.0;
+
+        if (card.distantHitCollider && card.distantHitCollider.visible) {
+            card.distantHitCollider.updateMatrixWorld(true);
+            const colliderHits = _scratchPointerRaycaster.intersectObject(card.distantHitCollider, false);
+            if (colliderHits && colliderHits.length > 0) {
+                return { hit: true, angleDeg: 0, perpDist: 0, dist: colliderHits[0].distance };
+            }
+        }
+
+        if (card.panel) {
+            const panelHits = _scratchPointerRaycaster.intersectObject(card.panel, true);
+            if (panelHits && panelHits.length > 0) {
+                return { hit: true, angleDeg: 0, perpDist: 0, dist: panelHits[0].distance };
+            }
+        }
+
+        const uiMount = getUIMountObject(card);
+        if (uiMount) {
+            const mountHits = _scratchPointerRaycaster.intersectObject(uiMount, true);
+            if (mountHits && mountHits.length > 0) {
+                return { hit: true, angleDeg: 0, perpDist: 0, dist: mountHits[0].distance };
+            }
+        }
+
+        // 2. Generous trigger halo around the icon / card ("the area around one of them")
+        ray.closestPointToPoint(_scratchCardPos, _scratchClosestPt);
+        const perpDist = _scratchClosestPt.distanceTo(_scratchCardPos);
+        const scaleFactor = Math.max(1.0, card.scale ? card.scale.x : 1.0);
+        const haloRadius = (card.isDistantIconMode ? 0.44 : 0.28) * scaleFactor;
+
+        const dirNorm = _scratchDir.copy(_scratchRayToCard).normalize();
+        const angleDeg = THREE.MathUtils.radToDeg(ray.direction.angleTo(dirNorm));
+        const maxAngleDeg = card.isDistantIconMode ? 8.5 : 5.5;
+
+        if (perpDist <= haloRadius || angleDeg <= maxAngleDeg) {
+            return { hit: true, angleDeg, perpDist, dist: along };
+        }
+
+        return null;
+    }
+
+    /**
+     * Per-frame evaluation of occlusion, proximity-based distant icon conversion,
+     * gaze/pointer area triggering, and 10s gaze-recession dismissal.
      */
     update(camera, cards = [], occludingMesh = null, delta = 0.016, controllers = []) {
         if (!this.enabled || !camera || !cards || cards.length === 0) return;
+
+        // Compute true wall-clock dt so 10s look-away & dwell timers are exact across 60/72/90/120Hz displays
+        const now = performance.now();
+        let dt = delta;
+        if (this._lastUpdateTime > 0) {
+            dt = Math.min(0.1, Math.max(0.001, (now - this._lastUpdateTime) / 1000));
+        }
+        this._lastUpdateTime = now;
+        this._activeCamera = camera;
+
+        // 0. Advance all active WebXR-safe fade animations on the XRSession frame loop
+        this._stepActiveFades(now);
 
         camera.getWorldPosition(_scratchCamPos);
         camera.getWorldDirection(_scratchCamDir);
 
         // Periodic DevConsole Diagnostic Heartbeat (every 5 seconds)
-        this._lastDiagLog = (this._lastDiagLog || 0) + delta;
+        this._lastDiagLog = (this._lastDiagLog || 0) + dt;
         if (this._lastDiagLog >= 5.0) {
             this._lastDiagLog = 0;
             const dm = (typeof xb !== 'undefined' && xb.core?.depth?.depthMesh) ? xb.core.depth.depthMesh : null;
             const dmActive = dm ? (dm.visible && dm.material?.depthWrite) : false;
             const mounts = (typeof xb !== 'undefined' && xb.core?.uiRenderer?.mounts) ? xb.core.uiRenderer.mounts.size : 0;
             const unpairedCards = cards.filter(c => !c.realDevice && !c.linkedNodeId && !c.isLightingGroup).length;
-            console.log(`[OcclusionDiag:Heartbeat] DepthMesh: ${dmActive ? 'ACTIVE (Hardware Z-buffer occluding)' : 'BYPASSED'} | UI Mounts: ${mounts} | Cards: ${cards.length} (${unpairedCards} unpaired) | Type window.dumpOcclusionState() in DevTools to inspect.`);
+            const distantIcons = cards.filter(c => c && c.isDistantIconMode).length;
+            console.log(`[OcclusionDiag:Heartbeat] DepthMesh: ${dmActive ? 'ACTIVE (Hardware Z-buffer occluding)' : 'BYPASSED'} | UI Mounts: ${mounts} | Cards: ${cards.length} (${unpairedCards} unpaired, ${distantIcons} distant icons, ${this._activeFades.size} active fades) | Helpers: window.dumpGazeState(), window.dumpScanState(), window.dumpOcclusionState()`);
         }
 
-        // 1. Every frame: separate cards into Unpaired/Unlocked (bypass depth test every frame) and Paired (evaluate occlusion)
+        // 1. Every frame: separate cards into Unpaired/Unlocked (bypass depth test every frame) and Paired
         const pairedCardsToTest = [];
+        const pairedSecurityCards = [];
 
         for (const card of cards) {
             if (!card) continue;
+            // Reset per-frame trigger hover flag before gaze/pointer checks
+            card._isTriggerAreaActive = false;
+
             const isPaired = !!(card.realDevice || card.linkedNodeId || card.isLightingGroup);
             const isLocked = isPaired && (!card.isLightingGroup || card.isPositionLocked);
             const isBypassed = this.isScanning || !isLocked || card.isSelectingDevice || card.isSummonedToFoV || card.isDragging;
 
             if (isBypassed) {
-                // UNPAIRED / UNLOCKED: NEVER occluded by depth mesh, ceilings, or walls
+                // UNPAIRED / UNLOCKED / SUMMONED: NEVER occluded by depth mesh, ceilings, or walls
                 card.isOccluded = false;
                 card.isPassThroughOccluded = false;
                 card.visible = true;
@@ -271,30 +458,94 @@ export class OcclusionManager {
             } else {
                 pairedCardsToTest.push(card);
             }
-        }
 
-        // 2. Check gaze dwell on distant pass-through cards (Locks, Covers, Cameras)
-        this._updateGazeSummon(camera, pairedCardsToTest, delta);
-
-        // 3. Check controller pointer aim on distant pass-through cards (Locks, Covers, Cameras)
-        this._updatePointerSummon(camera, pairedCardsToTest, controllers, delta);
-
-        // 4. Check summoned card look-away auto-dismissal
-        if (this.summonedCard) {
-            this.summonedCard.getWorldPosition(_scratchCardPos);
-            _scratchDir.copy(_scratchCardPos).sub(_scratchCamPos).normalize();
-            const angleDeg = THREE.MathUtils.radToDeg(_scratchCamDir.angleTo(_scratchDir));
-            if (angleDeg > 35) {
-                this.summonLookAwayTime += delta;
-                if (this.summonLookAwayTime >= 8.0) {
-                    this.returnSummonedCard(this.summonedCard);
-                }
-            } else {
-                this.summonLookAwayTime = 0;
+            // Always track paired, non-selecting, non-dragging security devices for distant-icon & gaze/pointer summon
+            // (even if scanning happens to be left enabled)
+            if (isLocked && !card.isSelectingDevice && !card.isDragging && this.isSecurityPassThrough(card)) {
+                pairedSecurityCards.push(card);
             }
         }
 
-        // 5. Staggered line-of-sight occlusion evaluation for PAIRED devices (bypassed during active scanning)
+        // 2. Check gaze trigger in the area around distant pass-through cards (Locks, Covers, Cameras, Doorbells)
+        this._updateGazeSummon(camera, pairedSecurityCards, dt);
+
+        // 3. Check controller/mouse pointer trigger in the area around distant pass-through cards
+        this._updatePointerSummon(camera, pairedSecurityCards, controllers, dt);
+
+        // 4. Update proximity-based distant icon conversion (> 3m -> larger icon, <= 2.75m -> normal card) & scaling
+        this._updateDistantIconMode(camera, pairedSecurityCards, dt);
+
+        // Periodic verbose gaze diagnostic tick (every 2 seconds when XRHOME_DEBUG_GAZE is enabled)
+        this._lastGazeDiagLog = (this._lastGazeDiagLog || 0) + dt;
+        if (this._lastGazeDiagLog >= 2.0 && isGazeDebugEnabled()) {
+            this._lastGazeDiagLog = 0;
+            const secSummary = pairedSecurityCards.map((c) => {
+                c.getWorldPosition(_scratchCardPos);
+                const d = _scratchCamPos.distanceTo(_scratchCardPos);
+                _scratchDir.copy(_scratchCardPos).sub(_scratchCamPos).normalize();
+                const ang = THREE.MathUtils.radToDeg(_scratchCamDir.angleTo(_scratchDir));
+                const cdLeft = c._summonCooldownUntil ? Math.max(0, Math.round(c._summonCooldownUntil - now)) : 0;
+                return `${c.labelText || c.realDevice?.id}: dist=${d.toFixed(2)}m ang=${ang.toFixed(1)}° icon=${!!c.isDistantIconMode} summoned=${!!c.isSummonedToFoV} dwell=${(c._gazeDwellTime || 0).toFixed(2)}s/${(c._pointerDwellTime || 0).toFixed(2)}s alpha=${(c._targetOpacity ?? 1).toFixed(2)} scale=${(c.scale?.x ?? 1).toFixed(2)} cd=${cdLeft}ms`;
+            });
+            const summonedInfo = this.summonedCard
+                ? `summoned='${this.summonedCard.labelText}' lookAway=${this.summonLookAwayTime.toFixed(1)}s/${this.summonLookAwayDuration}s`
+                : 'summoned=none';
+            console.log(
+                `[GazeDiag:Tick] xr=${!!(typeof xb !== 'undefined' && xb.renderer?.xr?.isPresenting)} scan=${this.isScanning} camPos=(${_scratchCamPos.x.toFixed(2)},${_scratchCamPos.y.toFixed(2)},${_scratchCamPos.z.toFixed(2)}) camDir=(${_scratchCamDir.x.toFixed(2)},${_scratchCamDir.y.toFixed(2)},${_scratchCamDir.z.toFixed(2)}) fades=${this._activeFades.size} ${summonedInfo} | securityCards(${pairedSecurityCards.length}/${cards.length}): ${secSummary.length ? secSummary.join(' || ') : 'NONE (pair a camera/doorbell/lock/cover first)'}`
+            );
+        }
+
+        // 5. Check summoned card 10-second gaze recession auto-dismissal
+        if (this.summonedCard) {
+            const summoned = this.summonedCard;
+            if (summoned._isTransitioningSummon || summoned._isTransitioningReturn) {
+                this.summonLookAwayTime = 0;
+            } else {
+                summoned.getWorldPosition(_scratchCardPos);
+                _scratchDir.copy(_scratchCardPos).sub(_scratchCamPos).normalize();
+                const angleDeg = THREE.MathUtils.radToDeg(_scratchCamDir.angleTo(_scratchDir));
+
+                // Pause recession while user is looking at card, pointing at it, or entering a PIN on the keypad
+                let isEngaged = (angleDeg <= 35.0);
+
+                if (!isEngaged && typeof window !== 'undefined' && window.keypad && window.keypad.visible) {
+                    isEngaged = true;
+                }
+
+                if (!isEngaged && controllers && controllers.length > 0) {
+                    for (const ctrl of controllers) {
+                        if (!ctrl) continue;
+                        _scratchPointerRaycaster.ray.origin.setFromMatrixPosition(ctrl.matrixWorld);
+                        _scratchPointerMatrix.identity().extractRotation(ctrl.matrixWorld);
+                        _scratchPointerRaycaster.ray.direction.set(0, 0, -1).applyMatrix4(_scratchPointerMatrix).normalize();
+                        if (this.isRayNearSecurityCard(_scratchPointerRaycaster.ray, summoned)) {
+                            isEngaged = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (!isEngaged && typeof xb !== 'undefined' && xb.user && typeof xb.user.isPointingAt === 'function') {
+                    try {
+                        if (xb.user.isPointingAt(summoned) || (summoned.panel && xb.user.isPointingAt(summoned.panel))) {
+                            isEngaged = true;
+                        }
+                    } catch (_) {}
+                }
+
+                if (isEngaged) {
+                    this.summonLookAwayTime = 0;
+                } else {
+                    this.summonLookAwayTime += dt;
+                    if (this.summonLookAwayTime >= this.summonLookAwayDuration) {
+                        this.summonLookAwayTime = 0;
+                        this.returnSummonedCard(summoned, camera);
+                    }
+                }
+            }
+        }
+
+        // 6. Staggered line-of-sight occlusion evaluation for PAIRED devices (bypassed during active scanning)
         if (!this.isScanning && pairedCardsToTest.length > 0) {
             const count = pairedCardsToTest.length;
             const meshes = [];
@@ -322,6 +573,111 @@ export class OcclusionManager {
     }
 
     /**
+     * Converts paired cameras, doorbells, locks, and covers into a larger, easier-to-identify icon
+     * when the user is more than 3 metres away, and restores the normal UICard when closer.
+     */
+    _updateDistantIconMode(camera, cards, dt) {
+        const scaleLerp = 1 - Math.exp(-10 * dt);
+
+        for (const card of cards) {
+            if (!card || card.isSummonedToFoV || card._isTransitioningSummon || card._isTransitioningReturn) continue;
+
+            const isSecurity = this.isSecurityPassThrough(card);
+            if (!isSecurity) {
+                if (card.isDistantIconMode) {
+                    card.isDistantIconMode = false;
+                    card.scale.set(1, 1, 1);
+                    if (card.rebuildPanel) card.rebuildPanel();
+                }
+                continue;
+            }
+
+            card.getWorldPosition(_scratchCardPos);
+            const dist = _scratchCamPos.distanceTo(_scratchCardPos);
+
+            if (!card.isDistantIconMode && dist > this.distantIconEnterDistance) {
+                this._transitionDistantIconMode(card, true, dist);
+            } else if (card.isDistantIconMode && dist < this.distantIconExitDistance) {
+                this._transitionDistantIconMode(card, false, dist);
+            } else {
+                card._hasInitializedDistantState = true;
+            }
+
+            // Smooth distance-compensated scaling so distant icons stay large & easy to spot/trigger from across the home
+            if (card.isDistantIconMode) {
+                const distScale = THREE.MathUtils.clamp(dist / this.distantIconEnterDistance, 1.0, 2.0);
+                const hoverBoost = card._isTriggerAreaActive ? 1.08 : 1.0;
+                const targetS = distScale * hoverBoost;
+                _scratchTargetScale.set(targetS, targetS, targetS);
+                card.scale.lerp(_scratchTargetScale, scaleLerp);
+
+                // Keep distant security icons clearly visible through walls/rooms unless blockAllCards is enabled
+                if (!this.blockAllCards) {
+                    this.setCardDepthOcclusion(card, true);
+                }
+            } else if (Math.abs(card.scale.x - 1.0) > 0.002) {
+                _scratchTargetScale.set(1, 1, 1);
+                card.scale.lerp(_scratchTargetScale, scaleLerp);
+                if (Math.abs(card.scale.x - 1.0) <= 0.002) {
+                    card.scale.set(1, 1, 1);
+                }
+            }
+        }
+    }
+
+    /**
+     * Smoothly fades between distant icon representation and standard anchor UICard when crossing 3m.
+     */
+    _transitionDistantIconMode(card, toDistantIcon, dist) {
+        if (!card || card.isSummonedToFoV || card._isTransitioningSummon || card._isTransitioningReturn || card._isTransitioningDistantMode) return;
+        if (card.isDistantIconMode === toDistantIcon) return;
+
+        gazeDebugLog('DistantIcon', `${card.labelText || card.realDevice?.id} -> ${toDistantIcon ? 'DISTANT_ICON' : 'ANCHOR_CARD'} (dist=${dist.toFixed(2)}m, init=${!!card._hasInitializedDistantState})`);
+
+        // If the card was never rendered yet or is far at startup, switch immediately and fade in
+        if (!card._hasInitializedDistantState) {
+            card._hasInitializedDistantState = true;
+            card.isDistantIconMode = toDistantIcon;
+            if (toDistantIcon) {
+                const s = THREE.MathUtils.clamp(dist / this.distantIconEnterDistance, 1.0, 2.0);
+                card.scale.set(s, s, s);
+                card.isProximityExpanded = false;
+                card.isCondensed = true;
+            } else {
+                card.scale.set(1, 1, 1);
+            }
+            card._targetOpacity = 1.0;
+            if (card.rebuildPanel) card.rebuildPanel();
+            return;
+        }
+
+        card._hasInitializedDistantState = true;
+        card._isTransitioningDistantMode = true;
+
+        this._fadeCard(card, card._targetOpacity ?? 1.0, 0.0, 140, {
+            hideOnComplete: false,
+            onComplete: () => {
+                card._isTransitioningDistantMode = false;
+                if (card.isSummonedToFoV || card._isTransitioningSummon || card._isTransitioningReturn) return;
+
+                card.isDistantIconMode = toDistantIcon;
+                if (toDistantIcon) {
+                    const s = THREE.MathUtils.clamp(dist / this.distantIconEnterDistance, 1.0, 2.0);
+                    card.scale.set(s, s, s);
+                    card.isProximityExpanded = false;
+                    card.isCondensed = true;
+                } else {
+                    card.scale.set(1, 1, 1);
+                }
+
+                card._targetOpacity = 0.0;
+                if (card.rebuildPanel) card.rebuildPanel();
+                this._fadeCard(card, 0.0, 1.0, 180);
+            }
+        });
+    }
+
+    /**
      * Evaluates line of sight between camera and a paired, locked card.
      */
     _evaluateCardOcclusion(camera, card, occludingMeshes) {
@@ -333,6 +689,15 @@ export class OcclusionManager {
 
         card.getWorldPosition(_scratchCardPos);
         const distToCard = _scratchCamPos.distanceTo(_scratchCardPos);
+
+        // Distant security icons (> 3m) remain unoccluded beacons unless blockAllCards is active
+        if (isSecurity && card.isDistantIconMode && !this.blockAllCards) {
+            card.isOccluded = false;
+            card.visible = true;
+            if (card.panel) card.panel.visible = true;
+            this.setCardDepthOcclusion(card, true);
+            return;
+        }
 
         // Skip LOS raycast if within arm's reach (< 0.80m) or no occluding meshes
         if (distToCard < 0.80 || occludingMeshes.length === 0) {
@@ -374,7 +739,7 @@ export class OcclusionManager {
         const isBlocked = hits.length > 0 && hits[0].distance < (distToCard - 0.15);
 
         if (isSecurity && !this.blockAllCards) {
-            // SECURITY PASS-THROUGH: Keep locks, covers, and cameras visible as beacons through walls
+            // SECURITY PASS-THROUGH: Keep locks, covers, doorbells, and cameras visible as beacons through walls
             card.isOccluded = false;
             card.isPassThroughOccluded = isBlocked;
             card.visible = true;
@@ -391,18 +756,19 @@ export class OcclusionManager {
     }
 
     /**
-     * Checks if the user is gazing at a distant security pass-through card (Lock, Cover, Camera).
-     * When gazed at for ~0.35s, redraws the card closer in physical space without any pulsing circle.
+     * Checks if the user is gazing at the area around a distant security pass-through icon/card
+     * (Camera, Doorbell, Lock, Cover). Picks the closest angular match and fades the UICard into PoV.
      */
     _updateGazeSummon(camera, cards, delta) {
-        let activeGazedCard = null;
+        const now = performance.now();
+        let bestCard = null;
+        let bestAngle = Infinity;
 
         for (const card of cards) {
-            if (!card || card.isSummonedToFoV || !card.visible) continue;
+            if (!card || card.isSummonedToFoV || card._isTransitioningSummon || card._isTransitioningReturn || !card.visible) continue;
             if (!this.isSecurityPassThrough(card)) continue;
 
-            // Block gaze dwell during post-return cooldown (1-2s)
-            const now = performance.now();
+            // Block gaze dwell during post-return cooldown
             if (card._summonCooldownUntil && now < card._summonCooldownUntil) {
                 card._gazeDwellTime = 0;
                 continue;
@@ -418,8 +784,8 @@ export class OcclusionManager {
 
             card.getWorldPosition(_scratchCardPos);
             const dist = _scratchCamPos.distanceTo(_scratchCardPos);
-            // If already at near touch distance (< 0.60m), no need to summon closer
-            if (dist <= 0.60) {
+            // If already at near touch distance (<= 0.60m), no need to summon closer
+            if (dist <= this.summonMinDistance) {
                 card._gazeDwellTime = 0;
                 continue;
             }
@@ -427,35 +793,51 @@ export class OcclusionManager {
             _scratchDir.copy(_scratchCardPos).sub(_scratchCamPos).normalize();
             const angleDeg = THREE.MathUtils.radToDeg(_scratchCamDir.angleTo(_scratchDir));
 
-            // Central gaze cone (within 10 degrees)
-            if (angleDeg < 10.0 && !activeGazedCard) {
-                activeGazedCard = card;
-                card._gazeDwellTime = (card._gazeDwellTime || 0) + delta;
+            // Generous trigger cone around distant icons (14°), tighter cone (10°) for closer cards
+            const coneDeg = card.isDistantIconMode ? 14.0 : 10.0;
+            if (angleDeg < coneDeg && angleDeg < bestAngle) {
+                bestAngle = angleDeg;
+                bestCard = card;
+            }
+        }
 
-                // Redraw closer to user position after ~0.35s sustained gaze (no pulsing circle)
-                if (card._gazeDwellTime >= 0.35) {
+        for (const card of cards) {
+            if (!card || card.isSummonedToFoV || !this.isSecurityPassThrough(card)) continue;
+
+            if (card === bestCard) {
+                card._isTriggerAreaActive = true;
+                const prevDwell = card._gazeDwellTime || 0;
+                card._gazeDwellTime = prevDwell + delta;
+                if (prevDwell === 0) {
+                    gazeDebugLog('GazeStart', `Gaze entered trigger area for '${card.labelText}' (angle=${bestAngle.toFixed(1)}°, icon=${!!card.isDistantIconMode})`);
+                }
+
+                // Fade UICard into current PoV after ~0.40s sustained gaze in the trigger area
+                if (card._gazeDwellTime >= 0.40) {
+                    gazeDebugLog('GazeTrigger', `Gaze dwell reached 0.40s -> summoning '${card.labelText}' (angle=${bestAngle.toFixed(1)}°)`);
                     card._gazeDwellTime = 0;
                     this.summonCardToFoV(card, camera);
                 }
-            } else {
-                if (card._gazeDwellTime > 0) {
-                    card._gazeDwellTime = Math.max(0, card._gazeDwellTime - delta * 2);
-                }
+            } else if (card._gazeDwellTime > 0) {
+                card._gazeDwellTime = Math.max(0, card._gazeDwellTime - delta * 2.5);
             }
         }
     }
 
     /**
-     * Checks if a controller pointer or mouse ray is aimed at a distant security pass-through card (Lock, Cover, Camera).
-     * When pointed at for ~0.25s, redraws the card closer in physical space without any pulsing circle.
+     * Checks if a controller pointer or mouse ray is aimed at the area around a distant security icon/card.
+     * When aimed in the trigger area for ~0.25s, fades the UICard into the user's current PoV.
      */
     _updatePointerSummon(camera, cards, controllers, delta) {
+        const now = performance.now();
+        let bestCard = null;
+        let bestScore = Infinity;
+
         for (const card of cards) {
-            if (!card || card.isSummonedToFoV || !card.visible || !card.panel) continue;
+            if (!card || card.isSummonedToFoV || card._isTransitioningSummon || card._isTransitioningReturn || !card.visible || !card.panel) continue;
             if (!this.isSecurityPassThrough(card)) continue;
 
-            // Block pointer dwell during post-return cooldown (1-2s)
-            const now = performance.now();
+            // Block pointer dwell during post-return cooldown
             if (card._summonCooldownUntil && now < card._summonCooldownUntil) {
                 card._pointerDwellTime = 0;
                 continue;
@@ -463,70 +845,90 @@ export class OcclusionManager {
 
             card.getWorldPosition(_scratchCardPos);
             const dist = _scratchCamPos.distanceTo(_scratchCardPos);
-            // If already at near touch distance (< 0.60m), no need to summon closer
-            if (dist <= 0.60) {
+            if (dist <= this.summonMinDistance) {
                 card._pointerDwellTime = 0;
                 continue;
             }
 
-            let isPointedAt = false;
+            let match = null;
 
-            // 1. Check WebXR controllers
+            // 1. Check WebXR controllers (direct hit + generous area halo around icon)
             if (controllers && controllers.length > 0) {
                 for (const ctrl of controllers) {
                     if (!ctrl) continue;
                     _scratchPointerRaycaster.ray.origin.setFromMatrixPosition(ctrl.matrixWorld);
                     _scratchPointerMatrix.identity().extractRotation(ctrl.matrixWorld);
-                    _scratchPointerRaycaster.ray.direction.set(0, 0, -1).applyMatrix4(_scratchPointerMatrix);
-                    _scratchPointerRaycaster.near = 0.05;
-                    _scratchPointerRaycaster.far = 15.0;
+                    _scratchPointerRaycaster.ray.direction.set(0, 0, -1).applyMatrix4(_scratchPointerMatrix).normalize();
 
-                    const hits = _scratchPointerRaycaster.intersectObject(card.panel, true);
-                    if (hits && hits.length > 0) {
-                        isPointedAt = true;
-                        break;
+                    const res = this.isRayNearSecurityCard(_scratchPointerRaycaster.ray, card);
+                    if (res && (!match || res.angleDeg < match.angleDeg)) {
+                        match = res;
                     }
                 }
             }
 
             // 2. Check desktop / mouse user pointing
-            if (!isPointedAt && typeof xb !== 'undefined' && xb.user && typeof xb.user.isPointingAt === 'function') {
+            if (!match && typeof xb !== 'undefined' && xb.user && typeof xb.user.isPointingAt === 'function') {
                 try {
                     if (xb.user.isPointingAt(card) || xb.user.isPointingAt(card.panel)) {
-                        isPointedAt = true;
+                        match = { hit: true, angleDeg: 0, perpDist: 0, dist };
                     }
                 } catch (_) {}
             }
 
-            if (isPointedAt) {
-                card._pointerDwellTime = (card._pointerDwellTime || 0) + delta;
-                if (card._pointerDwellTime >= 0.25) { // 250ms intentional aim
+            if (match && match.angleDeg < bestScore) {
+                bestScore = match.angleDeg;
+                bestCard = card;
+            }
+        }
+
+        for (const card of cards) {
+            if (!card || card.isSummonedToFoV || !this.isSecurityPassThrough(card)) continue;
+
+            if (card === bestCard) {
+                card._isTriggerAreaActive = true;
+                const prevDwell = card._pointerDwellTime || 0;
+                card._pointerDwellTime = prevDwell + delta;
+                if (prevDwell === 0) {
+                    gazeDebugLog('PointerStart', `Pointer entered trigger area for '${card.labelText}' (angle=${bestScore.toFixed(1)}°, icon=${!!card.isDistantIconMode})`);
+                }
+                if (card._pointerDwellTime >= 0.25) { // 250ms intentional pointer aim in trigger area
+                    gazeDebugLog('PointerTrigger', `Pointer dwell reached 0.25s -> summoning '${card.labelText}'`);
                     card._pointerDwellTime = 0;
                     this.summonCardToFoV(card, camera);
                 }
-            } else {
-                if (card._pointerDwellTime > 0) {
-                    card._pointerDwellTime = Math.max(0, card._pointerDwellTime - delta * 2);
-                }
+            } else if (card._pointerDwellTime > 0) {
+                card._pointerDwellTime = Math.max(0, card._pointerDwellTime - delta * 2.5);
             }
         }
     }
 
     /**
-     * Summons a distant security card (Lock, Cover, Camera) into active FoV directly in front of the user (0.65m chest height).
+     * Smoothly fades out a security icon/card at its physical anchor and fades the full UICard
+     * into view in the user's current PoV (no fly-in motion).
      */
     summonCardToFoV(card, camera) {
-        if (!card || card.isSummonedToFoV || !this.isSecurityPassThrough(card)) return;
-
-        // Block summon if within cooldown period after Return to Anchor (1-2 seconds)
-        const now = performance.now();
-        if (card._summonCooldownUntil && now < card._summonCooldownUntil) {
+        if (!card || card.isSummonedToFoV || card._isTransitioningSummon || !this.isSecurityPassThrough(card)) {
+            gazeDebugLog('SummonSkip', `Skipped summon for '${card?.labelText || 'unknown'}'`, {
+                isSummoned: !!card?.isSummonedToFoV,
+                isTransitioning: !!card?._isTransitioningSummon,
+                isSecurity: this.isSecurityPassThrough(card)
+            });
             return;
         }
 
-        // If another card was summoned, return it first
+        // Block summon if within cooldown period after Return to Anchor
+        const now = performance.now();
+        if (card._summonCooldownUntil && now < card._summonCooldownUntil) {
+            gazeDebugLog('SummonCooldown', `Blocked summon for '${card.labelText}' (${Math.round(card._summonCooldownUntil - now)}ms remaining)`);
+            return;
+        }
+
+        gazeDebugLog('SummonPhase1', `Starting anchor fade-out for '${card.labelText}' (fromIcon=${!!card.isDistantIconMode})`);
+
+        // If another card was summoned, smoothly return it first
         if (this.summonedCard && this.summonedCard !== card) {
-            this.returnSummonedCard(this.summonedCard);
+            this.returnSummonedCard(this.summonedCard, camera);
         }
 
         // Clean up any lingering ring or indicator
@@ -537,105 +939,260 @@ export class OcclusionManager {
             card._dwellIndicator = null;
         }
 
-        // Store original anchor pose if not already saved
+        // Store original physical anchor pose if not already saved
         if (!card._originalAnchorPos) {
             card._originalAnchorPos = card.position.clone();
             card._originalAnchorQuat = card.quaternion.clone();
         }
 
-        // Ensure active camera pose
-        if (camera && camera.getWorldPosition) {
-            camera.getWorldPosition(_scratchCamPos);
-            camera.getWorldDirection(_scratchCamDir);
-        }
+        card._isTransitioningSummon = true;
+        card._isTransitioningReturn = false;
+        card._isTransitioningDistantMode = false;
+        card._gazeDwellTime = 0;
+        card._pointerDwellTime = 0;
+        const activeCam = camera || this._activeCamera;
 
-        // Position 0.65m directly in front of camera at comfortable physical chest level
-        const targetPos = _scratchCamPos.clone().add(_scratchCamDir.clone().multiplyScalar(0.65));
-        targetPos.y = Math.max(0.85, _scratchCamPos.y - 0.12); // Natural chest level
+        const mountInCurrentPoV = () => {
+            // Re-sample the user's CURRENT PoV right before fading in
+            if (activeCam && activeCam.getWorldPosition) {
+                activeCam.getWorldPosition(_scratchCamPos);
+                activeCam.getWorldDirection(_scratchCamDir);
+            }
 
-        card.position.copy(targetPos);
-        card.lookAt(_scratchCamPos);
-        card.updateMatrixWorld(true);
+            const targetPos = _scratchCamPos.clone().add(_scratchCamDir.clone().multiplyScalar(this.summonDistanceFromCam));
+            // Keep centered comfortably in the user's current PoV within natural height bounds
+            targetPos.y = THREE.MathUtils.clamp(targetPos.y - 0.04, 0.85, _scratchCamPos.y + 0.35);
 
-        card.isSummonedToFoV = true;
-        card.isCondensed = false;
-        card.isProximityExpanded = true;
-        this.summonedCard = card;
-        this.summonLookAwayTime = 0;
+            gazeDebugLog('SummonPhase2', `Mounting '${card.labelText}' in current PoV at (${targetPos.x.toFixed(2)}, ${targetPos.y.toFixed(2)}, ${targetPos.z.toFixed(2)}) and fading in`);
 
-        if (card.rebuildPanel) card.rebuildPanel();
+            card.position.copy(targetPos);
+            card.scale.set(1, 1, 1);
+            card.lookAt(_scratchCamPos);
+            card.updateMatrixWorld(true);
 
-        // Smooth subtle entrance fade
-        this._fadeCard(card, true, 120);
+            card.isSummonedToFoV = true;
+            card.isDistantIconMode = false;
+            card.isCondensed = false;
+            card.isProximityExpanded = true;
+            this.summonedCard = card;
+            this.summonLookAwayTime = 0;
 
-        if (this.onSummonStateChanged) this.onSummonStateChanged(card, true);
+            // Spawn newly built UICard at opacity 0 so it fades smoothly into PoV with zero flash
+            card._targetOpacity = 0.0;
+            if (card.rebuildPanel) card.rebuildPanel();
+            this.setCardDepthOcclusion(card, true);
+
+            this._fadeCard(card, 0.0, 1.0, this.summonFadeInMs, {
+                scaleFrom: 0.94,
+                scaleTo: 1.0,
+                onComplete: () => {
+                    card._isTransitioningSummon = false;
+                    gazeDebugLog('SummonComplete', `'${card.labelText}' fully faded into PoV (alpha=1.0)`);
+                }
+            });
+
+            if (this.onSummonStateChanged) this.onSummonStateChanged(card, true);
+        };
+
+        // Phase 1: Fade out the distant icon / anchor card in place (no fly-in)
+        this._fadeCard(card, card._targetOpacity ?? 1.0, 0.0, this.summonFadeOutMs, {
+            scaleFrom: 1.0,
+            scaleTo: 0.92,
+            hideOnComplete: false,
+            onComplete: mountInCurrentPoV
+        });
     }
 
     /**
-     * Returns a summoned security card back to its physical 3D anchor position.
+     * Smoothly fades out a summoned security UICard from PoV and returns it to its physical 3D anchor,
+     * converting back to the larger distant icon when the user is more than 3 metres away.
      */
-    returnSummonedCard(card) {
-        if (!card || !card.isSummonedToFoV) return;
+    returnSummonedCard(card, camera = null, options = {}) {
+        if (!card || (!card.isSummonedToFoV && !card._isTransitioningSummon) || card._isTransitioningReturn) return;
 
-        // Enact a 2-second cooldown so gaze or pointer doesn't re-trigger summon immediately
-        card._summonCooldownUntil = performance.now() + 2000;
+        gazeDebugLog('ReturnPhase1', `Fading out summoned '${card.labelText}' from PoV (immediate=${!!options.immediate})`);
+
+        // Enact a 2.5-second cooldown so gaze or pointer doesn't re-trigger summon immediately
+        card._summonCooldownUntil = performance.now() + 2500;
         card._gazeDwellTime = 0;
         card._pointerDwellTime = 0;
         card._gazeFocusStartTime = null;
         card._lastGazeLostTime = null;
+        card._isTransitioningSummon = false;
+        card._isTransitioningReturn = true;
+        card._isTransitioningDistantMode = false;
 
-        if (card._originalAnchorPos) {
-            card.position.copy(card._originalAnchorPos);
-            card.quaternion.copy(card._originalAnchorQuat);
-            card.updateMatrixWorld(true);
+        // Stop any active camera stream cleanly without recursing back into returnSummonedCard
+        if (card.isViewingCamera && typeof card.stopCameraStream === 'function') {
+            card.stopCameraStream({ skipReturn: true });
         }
 
-        card.isSummonedToFoV = false;
-        card.isProximityExpanded = false;
-        card.isCondensed = true;
-        if (this.summonedCard === card) this.summonedCard = null;
-        this.summonLookAwayTime = 0;
+        const activeCam = camera || this._activeCamera;
 
-        if (card.rebuildPanel) card.rebuildPanel();
-        this._fadeCard(card, true, 120);
+        const restoreAtAnchor = () => {
+            if (card._originalAnchorPos) {
+                card.position.copy(card._originalAnchorPos);
+                card.quaternion.copy(card._originalAnchorQuat);
+                card.updateMatrixWorld(true);
+            }
 
-        if (this.onSummonStateChanged) this.onSummonStateChanged(card, false);
-    }
+            card.isSummonedToFoV = false;
+            card.isProximityExpanded = false;
+            card.isCondensed = true;
+            if (this.summonedCard === card) {
+                this.summonedCard = null;
+            }
+            this.summonLookAwayTime = 0;
 
-    /**
-     * Smoothly fades a card in or out using panel material opacity.
-     */
-    _fadeCard(card, show, duration = 150, onComplete = null) {
-        card.visible = true;
-        const targetOpacity = show ? 1.0 : 0.0;
-        const startTime = performance.now();
+            // Check distance to physical anchor: convert back to large distant icon when > 3m away
+            let distToAnchor = 0;
+            if (activeCam && activeCam.getWorldPosition) {
+                activeCam.getWorldPosition(_scratchCamPos);
+                card.getWorldPosition(_scratchCardPos);
+                distToAnchor = _scratchCamPos.distanceTo(_scratchCardPos);
+            }
 
-        const step = (now) => {
-            const elapsed = now - startTime;
-            const progress = Math.min(1.0, elapsed / duration);
-            
-            // Adjust opacity across panel meshes
-            if (card.panel) {
-                card.panel.traverse(child => {
-                    if (child.material) {
-                        child.material.transparent = true;
-                        child.material.opacity = show ? progress : (1.0 - progress);
+            const shouldBeDistantIcon = this.isSecurityPassThrough(card) && (distToAnchor > this.distantIconEnterDistance);
+            card.isDistantIconMode = shouldBeDistantIcon;
+            card._hasInitializedDistantState = true;
+
+            if (shouldBeDistantIcon) {
+                const iconScale = THREE.MathUtils.clamp(distToAnchor / this.distantIconEnterDistance, 1.0, 2.0);
+                card.scale.set(iconScale, iconScale, iconScale);
+            } else {
+                card.scale.set(1, 1, 1);
+            }
+
+            gazeDebugLog('ReturnPhase2', `Restored '${card.labelText}' at anchor (dist=${distToAnchor.toFixed(2)}m -> ${shouldBeDistantIcon ? 'DISTANT_ICON' : 'ANCHOR_CARD'})`);
+
+            // Build anchor icon / card at opacity 0 and smoothly fade it back in
+            card._targetOpacity = 0.0;
+            if (card.rebuildPanel) card.rebuildPanel();
+            if (shouldBeDistantIcon && !this.blockAllCards) {
+                this.setCardDepthOcclusion(card, true);
+            }
+
+            if (options.immediate) {
+                applyOpacityToUIRoot(card, 1.0);
+                if (card.panel) card.panel.scale.set(1, 1, 1);
+                card._isTransitioningReturn = false;
+            } else {
+                this._fadeCard(card, 0.0, 1.0, this.returnFadeInMs, {
+                    scaleFrom: 0.92,
+                    scaleTo: 1.0,
+                    onComplete: () => {
+                        card._isTransitioningReturn = false;
+                        gazeDebugLog('ReturnComplete', `'${card.labelText}' fade-in complete at anchor`);
                     }
                 });
             }
 
-            if (progress < 1.0) {
-                requestAnimationFrame(step);
-            } else {
-                card.visible = show;
-                if (card.panel) {
-                    card.panel.visible = show;
-                }
-                if (onComplete) onComplete();
-            }
+            if (this.onSummonStateChanged) this.onSummonStateChanged(card, false);
         };
 
-        requestAnimationFrame(step);
+        if (options.immediate) {
+            restoreAtAnchor();
+            return;
+        }
+
+        // Phase 1: Smoothly fade out the UICard from current PoV
+        this._fadeCard(card, card._targetOpacity ?? 1.0, 0.0, this.returnFadeOutMs, {
+            scaleFrom: 1.0,
+            scaleTo: 0.94,
+            hideOnComplete: false,
+            onComplete: restoreAtAnchor
+        });
+    }
+
+    /**
+     * Schedules a WebXR-safe fade animation driven by OcclusionManager.update() (the XRSession frame loop)
+     * rather than window.requestAnimationFrame (which browsers pause during immersive WebXR sessions).
+     */
+    _fadeCard(card, fromAlpha, toAlpha, duration = 220, options = {}) {
+        if (!card) return;
+        const {
+            scaleFrom = null,
+            scaleTo = null,
+            hideOnComplete = false,
+            onComplete = null
+        } = options;
+
+        const token = (card._fadeToken || 0) + 1;
+        card._fadeToken = token;
+
+        card.visible = true;
+        if (card.panel) {
+            card.panel.visible = true;
+            if (scaleFrom !== null) {
+                card.panel.scale.set(scaleFrom, scaleFrom, scaleFrom);
+            }
+        }
+        applyOpacityToUIRoot(card, fromAlpha);
+
+        this._activeFades.set(card, {
+            card,
+            token,
+            fromAlpha,
+            toAlpha,
+            startTime: performance.now(),
+            duration: Math.max(1, duration),
+            scaleFrom,
+            scaleTo,
+            hideOnComplete,
+            onComplete
+        });
+    }
+
+    /**
+     * Advances all active fade transitions on every WebXR / desktop animation frame.
+     */
+    _stepActiveFades(now) {
+        if (!this._activeFades || this._activeFades.size === 0) return;
+
+        // Snapshot entries so onComplete callbacks can safely schedule a Phase 2 fade for the same card
+        const entries = Array.from(this._activeFades.entries());
+        for (const [card, fade] of entries) {
+            if (!card || card._fadeToken !== fade.token) {
+                if (this._activeFades.get(card) === fade) {
+                    this._activeFades.delete(card);
+                }
+                continue;
+            }
+
+            const elapsed = now - fade.startTime;
+            const rawT = Math.min(1.0, Math.max(0.0, elapsed / fade.duration));
+            // Smooth cubic ease-out
+            const eased = 1 - Math.pow(1 - rawT, 3);
+            const alpha = fade.fromAlpha + (fade.toAlpha - fade.fromAlpha) * eased;
+
+            applyOpacityToUIRoot(card, alpha);
+
+            if (card.panel && fade.scaleFrom !== null && fade.scaleTo !== null) {
+                const s = fade.scaleFrom + (fade.scaleTo - fade.scaleFrom) * eased;
+                card.panel.scale.set(s, s, s);
+            }
+
+            if (rawT >= 1.0) {
+                if (this._activeFades.get(card) === fade) {
+                    this._activeFades.delete(card);
+                }
+                applyOpacityToUIRoot(card, fade.toAlpha);
+                if (card.panel && fade.scaleTo !== null) {
+                    card.panel.scale.set(fade.scaleTo, fade.scaleTo, fade.scaleTo);
+                }
+                if (fade.hideOnComplete && fade.toAlpha <= 0.001) {
+                    card.visible = false;
+                    if (card.panel) card.panel.visible = false;
+                }
+                if (fade.onComplete) {
+                    try {
+                        fade.onComplete();
+                    } catch (err) {
+                        console.error('[GazeDiag:FadeCallbackError]', err);
+                    }
+                }
+            }
+        }
     }
 
     /**
@@ -643,8 +1200,8 @@ export class OcclusionManager {
      */
     _applySecurityBeaconVisual(card, isPassThroughOccluded) {
         if (!card.panel) return;
-        if (isPassThroughOccluded) {
-            // Illuminated white glow for see-through pass-through state
+        if (isPassThroughOccluded || card.isDistantIconMode) {
+            // Illuminated white glow for see-through pass-through & distant icon states
             if (card.panel.setStyle) {
                 card.panel.setStyle({
                     borderColor: '#FFFFFF',
@@ -777,6 +1334,8 @@ if (typeof window !== 'undefined') {
                     isPaired,
                     isLocked,
                     isBypassed,
+                    isDistantIconMode: !!vl.isDistantIconMode,
+                    isSummonedToFoV: !!vl.isSummonedToFoV,
                     position: { x: +vl.position.x.toFixed(2), y: +vl.position.y.toFixed(2), z: +vl.position.z.toFixed(2) },
                     visible: vl.visible,
                     panelVisible: vl.panel?.visible,
@@ -846,6 +1405,133 @@ if (typeof window !== 'undefined') {
             });
         }
         console.log(`%c[Diagnostic] Force bypass complete! Updated ${totalMeshes} meshes across UI mounts.`, 'color: #00ff00;');
+    };
+
+    window.dumpGazeState = function() {
+        const occMgr = window.occlusionManager || null;
+        const vLights = window.virtualLights || [];
+        const cam = occMgr?._activeCamera || (typeof xb !== 'undefined' && xb.renderer?.xr?.isPresenting ? xb.renderer.xr.getCamera() : xb?.camera) || null;
+        const camPos = new THREE.Vector3();
+        const camDir = new THREE.Vector3();
+        if (cam && cam.getWorldPosition) {
+            cam.getWorldPosition(camPos);
+            cam.getWorldDirection(camDir);
+        }
+        const now = performance.now();
+
+        const cardsReport = vLights.map((vl, index) => {
+            const pos = new THREE.Vector3();
+            vl.getWorldPosition(pos);
+            const dist = cam ? camPos.distanceTo(pos) : null;
+            const toCard = pos.clone().sub(camPos).normalize();
+            const angleDeg = cam ? THREE.MathUtils.radToDeg(camDir.angleTo(toCard)) : null;
+            const rec = getUIMountRecord(vl);
+            const mountKeys = rec?.mount ? Object.keys(rec.mount) : [];
+            return {
+                index,
+                label: vl.labelText || vl.originalLabel,
+                category: vl.category,
+                domain: vl.realDevice?.domain || null,
+                entityId: vl.realDevice?.id || vl.linkedNodeId || null,
+                isPaired: !!(vl.realDevice || vl.linkedNodeId),
+                isSecurity: occMgr ? occMgr.isSecurityPassThrough(vl) : false,
+                distMeters: dist !== null ? +dist.toFixed(2) : null,
+                gazeAngleDeg: angleDeg !== null ? +angleDeg.toFixed(1) : null,
+                isDistantIconMode: !!vl.isDistantIconMode,
+                isSummonedToFoV: !!vl.isSummonedToFoV,
+                isTransitioning: !!(vl._isTransitioningSummon || vl._isTransitioningReturn || vl._isTransitioningDistantMode),
+                gazeDwellSec: +(vl._gazeDwellTime || 0).toFixed(2),
+                pointerDwellSec: +(vl._pointerDwellTime || 0).toFixed(2),
+                cooldownMs: vl._summonCooldownUntil ? Math.max(0, Math.round(vl._summonCooldownUntil - now)) : 0,
+                targetOpacity: vl._targetOpacity ?? 1,
+                panelStyleOpacity: vl.panel?.style?.opacity,
+                hasSetStyle: typeof vl.panel?.setStyle === 'function',
+                hasSetProperties: typeof vl.panel?.setProperties === 'function',
+                mountKeys,
+                scale: vl.scale ? +vl.scale.x.toFixed(2) : 1,
+                panelScale: vl.panel?.scale ? +vl.panel.scale.x.toFixed(2) : 1,
+                pos: { x: +pos.x.toFixed(2), y: +pos.y.toFixed(2), z: +pos.z.toFixed(2) }
+            };
+        });
+
+        const summary = {
+            xrPresenting: !!(typeof xb !== 'undefined' && xb.renderer?.xr?.isPresenting),
+            cameraType: cam?.constructor?.name || 'none',
+            camPos: { x: +camPos.x.toFixed(2), y: +camPos.y.toFixed(2), z: +camPos.z.toFixed(2) },
+            camDir: { x: +camDir.x.toFixed(2), y: +camDir.y.toFixed(2), z: +camDir.z.toFixed(2) },
+            isScanning: !!occMgr?.isScanning,
+            activeFades: occMgr?._activeFades?.size || 0,
+            summonedCard: occMgr?.summonedCard?.labelText || null,
+            summonLookAwayTime: +(occMgr?.summonLookAwayTime || 0).toFixed(2),
+            summonLookAwayDuration: occMgr?.summonLookAwayDuration || 10,
+            keypadVisible: !!window.keypad?.visible,
+            cards: cardsReport
+        };
+
+        console.group('%c=== [XRHome Gaze & Distant Icon Diagnostics] ===', 'color: #00ffaa; font-weight: bold;');
+        console.log('Camera & Session:', {
+            xrPresenting: summary.xrPresenting,
+            cameraType: summary.cameraType,
+            camPos: summary.camPos,
+            camDir: summary.camDir,
+            isScanning: summary.isScanning,
+            activeFades: summary.activeFades,
+            summonedCard: summary.summonedCard,
+            lookAway: `${summary.summonLookAwayTime}s / ${summary.summonLookAwayDuration}s`,
+            keypadVisible: summary.keypadVisible
+        });
+        console.table(cardsReport.map(c => ({
+            '#': c.index,
+            label: c.label,
+            domain: c.domain || c.category,
+            paired: c.isPaired,
+            security: c.isSecurity,
+            distM: c.distMeters,
+            gazeDeg: c.gazeAngleDeg,
+            icon: c.isDistantIconMode,
+            summoned: c.isSummonedToFoV,
+            alpha: c.targetOpacity,
+            scale: c.scale,
+            cdMs: c.cooldownMs
+        })));
+        console.groupEnd();
+        return summary;
+    };
+
+    window.testSummonCard = function(indexOrName = 0) {
+        const occMgr = window.occlusionManager;
+        const vLights = window.virtualLights || [];
+        if (!occMgr) return console.warn('occlusionManager not available');
+        const card = typeof indexOrName === 'number'
+            ? vLights[indexOrName]
+            : vLights.find(c => (c.labelText || '').toLowerCase().includes(String(indexOrName).toLowerCase()));
+        if (!card) return console.warn('Card not found:', indexOrName);
+        card._summonCooldownUntil = 0;
+        const cam = occMgr._activeCamera || xb?.camera;
+        console.log('[GazeDiag:ManualTest] Calling summonCardToFoV on:', card.labelText);
+        occMgr.summonCardToFoV(card, cam);
+        return card;
+    };
+
+    window.testReturnCard = function() {
+        const occMgr = window.occlusionManager;
+        if (!occMgr || !occMgr.summonedCard) return console.warn('No summoned card to return');
+        console.log('[GazeDiag:ManualTest] Calling returnSummonedCard on:', occMgr.summonedCard.labelText);
+        occMgr.returnSummonedCard(occMgr.summonedCard, occMgr._activeCamera || xb?.camera);
+    };
+
+    window.testDistantIcon = function(indexOrName = 0, enable = true) {
+        const vLights = window.virtualLights || [];
+        const card = typeof indexOrName === 'number'
+            ? vLights[indexOrName]
+            : vLights.find(c => (c.labelText || '').toLowerCase().includes(String(indexOrName).toLowerCase()));
+        if (!card) return console.warn('Card not found:', indexOrName);
+        card.isDistantIconMode = !!enable;
+        card._hasInitializedDistantState = true;
+        card.scale.setScalar(enable ? 1.3 : 1.0);
+        if (card.rebuildPanel) card.rebuildPanel();
+        console.log(`[GazeDiag:ManualTest] Forced isDistantIconMode=${!!enable} on '${card.labelText}'`);
+        return card;
     };
 }
 

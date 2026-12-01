@@ -93,9 +93,11 @@ class HUDInteraction extends xb.Script {
         try {
             if (xb.renderer && xb.renderer.xr && xb.renderer.xr.isPresenting) {
                 activeCam = xb.renderer.xr.getCamera();
-            } else if (xb.camera) {
+            } else if (xb.camera && typeof xb.camera.getWorldPosition === 'function') {
                 activeCam = xb.camera;
-            } else if (typeof camera !== 'undefined' && camera) {
+            } else if (xb.core && xb.core.camera && typeof xb.core.camera.getWorldPosition === 'function') {
+                activeCam = xb.core.camera;
+            } else if (typeof camera !== 'undefined' && camera && typeof camera.getWorldPosition === 'function') {
                 activeCam = camera;
             }
         } catch (e) {}
@@ -327,8 +329,11 @@ class HUDInteraction extends xb.Script {
                 }
 
                 // --- Pointer Reticle Hover, 2-Second Gaze Dwell, and Direct Reach Detection ---
-                // Note: Group UICards and unpaired cards ALWAYS remain in full display mode
-                if (vl._summonCooldownUntil && performance.now() < vl._summonCooldownUntil) {
+                // Note: Group UICards, unpaired cards, and distant security icons (> 3m) do not expand in place
+                if (vl.isDistantIconMode || vl._isTransitioningSummon || vl._isTransitioningReturn || vl._isTransitioningDistantMode) {
+                    vl._gazeFocusStartTime = null;
+                    vl._lastGazeLostTime = null;
+                } else if (vl._summonCooldownUntil && performance.now() < vl._summonCooldownUntil) {
                     vl._gazeFocusStartTime = null;
                     vl._lastGazeLostTime = null;
                     vl._gazeDwellTime = 0;
@@ -455,8 +460,8 @@ class HUDInteraction extends xb.Script {
                             }
                         }
                     } else if (vl.isProximityExpanded) {
-                        // Keep card active while user is still gazing at it, hovering pointer, directly reaching, or using controls
-                        const isStillFocused = isGazeInFocus || isPointerHovering || isDirectReach || vl.isDraggingSlider || vl.isSelectingDevice;
+                        // Keep card active while user is still gazing at it, hovering pointer, directly reaching, watching camera, or using controls
+                        const isStillFocused = isGazeInFocus || isPointerHovering || isDirectReach || vl.isDraggingSlider || vl.isSelectingDevice || vl.isViewingCamera;
                         if (isStillFocused) {
                             vl.lastProximityTime = now;
                         } else {
@@ -475,7 +480,13 @@ class HUDInteraction extends xb.Script {
                     }
                 }
 
-                _scratchTargetPos.set(_scratchCamPos.x, _scratchCardPos.y, _scratchCamPos.z);
+                // Distant icons (> 3m) face the user directly so floor-to-floor icons remain easy to read;
+                // standard cards pivot upright horizontally
+                if (vl.isDistantIconMode) {
+                    _scratchTargetPos.copy(_scratchCamPos);
+                } else {
+                    _scratchTargetPos.set(_scratchCamPos.x, _scratchCardPos.y, _scratchCamPos.z);
+                }
                 if (_scratchCardPos.distanceToSquared(_scratchTargetPos) > 0.005) {
                     _dummyLookObj.position.copy(_scratchCardPos);
                     _dummyLookObj.lookAt(_scratchTargetPos);
@@ -609,21 +620,28 @@ function onXRSelectStart(event) {
             const ctrlPos = new THREE.Vector3();
             controller.getWorldPosition(ctrlPos);
 
+            let bestSummonCard = null;
+            let bestSummonAngle = Infinity;
             for (const vl of virtualLights) {
-                if (!vl || vl.isSummonedToFoV) continue;
+                if (!vl || vl.isSummonedToFoV || vl._isTransitioningSummon || vl._isTransitioningReturn) continue;
                 if (vl._summonCooldownUntil && performance.now() < vl._summonCooldownUntil) continue;
                 if (occlusionManager.isSecurityPassThrough(vl)) {
                     const cardPos = new THREE.Vector3();
                     vl.getWorldPosition(cardPos);
                     if (ctrlPos.distanceTo(cardPos) > 0.50) {
-                        const targetObj = vl.panel || vl;
-                        const hits = raycaster.intersectObject(targetObj, true);
-                        if (hits && hits.length > 0) {
-                            occlusionManager.summonCardToFoV(vl, activeCam);
-                            return;
+                        const match = typeof occlusionManager.isRayNearSecurityCard === 'function'
+                            ? occlusionManager.isRayNearSecurityCard(raycaster.ray, vl)
+                            : null;
+                        if (match && match.angleDeg < bestSummonAngle) {
+                            bestSummonAngle = match.angleDeg;
+                            bestSummonCard = vl;
                         }
                     }
                 }
+            }
+            if (bestSummonCard) {
+                occlusionManager.summonCardToFoV(bestSummonCard, activeCam);
+                return;
             }
         }
     }
@@ -984,21 +1002,28 @@ function onXRSelect(event) {
             const ctrlPos = new THREE.Vector3();
             controller.getWorldPosition(ctrlPos);
 
+            let bestSummonCard = null;
+            let bestSummonAngle = Infinity;
             for (const vl of virtualLights) {
-                if (!vl || vl.isSummonedToFoV) continue;
+                if (!vl || vl.isSummonedToFoV || vl._isTransitioningSummon || vl._isTransitioningReturn) continue;
                 if (vl._summonCooldownUntil && performance.now() < vl._summonCooldownUntil) continue;
                 if (occlusionManager.isSecurityPassThrough(vl)) {
                     const cardPos = new THREE.Vector3();
                     vl.getWorldPosition(cardPos);
                     if (ctrlPos.distanceTo(cardPos) > 0.50) {
-                        const targetObj = vl.panel || vl;
-                        const hits = raycaster.intersectObject(targetObj, true);
-                        if (hits && hits.length > 0) {
-                            occlusionManager.summonCardToFoV(vl, activeCam);
-                            return;
+                        const match = typeof occlusionManager.isRayNearSecurityCard === 'function'
+                            ? occlusionManager.isRayNearSecurityCard(raycaster.ray, vl)
+                            : null;
+                        if (match && match.angleDeg < bestSummonAngle) {
+                            bestSummonAngle = match.angleDeg;
+                            bestSummonCard = vl;
                         }
                     }
                 }
+            }
+            if (bestSummonCard) {
+                occlusionManager.summonCardToFoV(bestSummonCard, activeCam);
+                return;
             }
         }
     }
@@ -1025,7 +1050,7 @@ import RAPIER from '@dimforge/rapier3d-simd-compat';
 import { HUDManager } from './hud.js?v=36';
 import { VirtualKeypad } from './keypad.js?v=33';
 import { GroupManager } from './services/group-manager.js';
-import { OcclusionManager, applyDepthBypassToUIRoot, getUIMountObject } from './services/occlusion-manager.js?v=20';
+import { OcclusionManager, applyDepthBypassToUIRoot, applyOpacityToUIRoot, getUIMountObject } from './services/occlusion-manager.js?v=22';
 import { AuxiliaryRoomMenu } from './components/auxiliary-room-menu.js?v=37';
 import {
     describeDeviceState,
@@ -1162,6 +1187,7 @@ hud.onResetPairings = async () => {
 };
 
 const keypad = new VirtualKeypad();
+if (typeof window !== 'undefined') window.keypad = keypad;
 let videoPlane = null;
 let selectedLight = null; 
 let isScanning = false;
@@ -1642,9 +1668,11 @@ class ScanningWebEffect {
 const scanningWeb = new ScanningWebEffect();
 
 // Category icon helper for smart appliances and devices
-function getCategoryIcon(cat, domain) {
+function getCategoryIcon(cat, domain, labelOrId = '') {
     const key = (domain || cat || '').toLowerCase();
-    if (key.includes('garage') || key.includes('cover') || key.includes('overhead')) return 'garage';
+    const extra = (labelOrId || '').toLowerCase();
+    if (key.includes('doorbell') || extra.includes('doorbell')) return 'doorbell';
+    if (key.includes('garage') || key.includes('cover') || key.includes('overhead') || extra.includes('garage')) return 'garage';
     if (key.includes('lock')) return 'lock';
     if (key.includes('vacuum') || key.includes('roborock') || key.includes('roomba')) return 'cleaning_services';
     if (key.includes('litter') || key.includes('pet')) return 'pets';
@@ -1652,7 +1680,7 @@ function getCategoryIcon(cat, domain) {
     if (key.includes('oven') || key.includes('stove') || key.includes('range')) return 'microwave';
     if (key.includes('washer') || key.includes('dryer') || key.includes('laundry')) return 'local_laundry_service';
     if (key.includes('climate') || key.includes('thermostat')) return 'thermostat';
-    if (key.includes('camera') || key.includes('doorbell') || key.includes('cam')) return 'videocam';
+    if (key.includes('camera') || key.includes('cam') || extra.includes('camera')) return 'videocam';
     if (key.includes('media') || key.includes('tv')) return 'tv';
     if (key.includes('switch') || key.includes('plug')) return 'toggle_on';
     return 'lightbulb';
@@ -1692,6 +1720,13 @@ class VirtualLight3D extends THREE.Group {
       this.isPassThrough = false;
       this.isPassThroughOccluded = false;
       this.isSummonedToFoV = false;
+      this.isDistantIconMode = false;
+      this.distantHitCollider = null;
+      this._targetOpacity = 1.0;
+      this._isTransitioningSummon = false;
+      this._isTransitioningReturn = false;
+      this._isTransitioningDistantMode = false;
+      this._hasInitializedDistantState = false;
 
       const cat = (this.category || '').toLowerCase();
       const isLightOrSwitch = !cat || cat.includes('light') || cat.includes('lamp') || cat.includes('switch') || cat === 'device';
@@ -1813,12 +1848,18 @@ class VirtualLight3D extends THREE.Group {
       const canDrag = (!isPaired || (this.isLightingGroup && !this.isPositionLocked)) && !this.isSelectingDevice;
       this._canDrag = canDrag;
       
-      // Synchronously remove any existing panel, grab collider, and extra UI card children without disposing shared resources
+      // Synchronously remove any existing panel, grab collider, distant icon collider, and extra UI card children without disposing shared resources
       if (this.grabHandle) {
           this.remove(this.grabHandle);
           this.grabHandle.geometry?.dispose();
           this.grabHandle.material?.dispose();
           this.grabHandle = null;
+      }
+      if (this.distantHitCollider) {
+          this.remove(this.distantHitCollider);
+          this.distantHitCollider.geometry?.dispose();
+          this.distantHitCollider.material?.dispose();
+          this.distantHitCollider = null;
       }
       this.grabBar = null;
       this.pairButton = null;
@@ -1848,7 +1889,14 @@ class VirtualLight3D extends THREE.Group {
       
       const domain = (this.realDevice && this.realDevice.domain) ? this.realDevice.domain : (this.realDevice && this.realDevice.id ? this.realDevice.id.split('.')[0] : (this.category || 'light'));
       const cat = (this.category || domain || 'light').toLowerCase();
-      const catIcon = getCategoryIcon(cat, domain);
+      const labelOrId = `${this.labelText || ''} ${this.realDevice?.id || ''}`;
+      const catIcon = getCategoryIcon(cat, domain, labelOrId);
+
+      // --- DISTANT SECURITY ICON MODE (> 3m away for Cameras, Doorbells, Locks, Covers) ---
+      if (isPaired && !this.isLightingGroup && this.isDistantIconMode && !this.isSummonedToFoV) {
+          this._buildDistantIconPanel(domain, cat, catIcon);
+          return;
+      }
 
       // --- OPTION C: SINGLE PERSISTENT CARD WITH DYNAMIC HEIGHT EXPANSION ---
       // Unpaired cards and lighting groups are ALWAYS in full display mode
@@ -3697,12 +3745,13 @@ class VirtualLight3D extends THREE.Group {
 
       const isLocked = isPaired && (!this.isLightingGroup || this.isPositionLocked);
       const isBypassed = (typeof isScanning !== 'undefined' && isScanning) || !isLocked || this.isSelectingDevice || this.isSummonedToFoV || this.isDragging;
+      const initialOpacity = this._targetOpacity !== undefined ? this._targetOpacity : 1.0;
 
       this.panel = new xb.UICard({
           size: { width: this.panelWidth, height: 'auto' },
           sizeX: this.panelWidth,
           anchorX: 'center',
-          anchorY: (!isPaired || this.isLightingGroup) ? 'center' : 'top',
+          anchorY: (!isPaired || this.isLightingGroup || this.isSummonedToFoV) ? 'center' : 'top',
           manipulation: false,
           style: {
               flexDirection: 'column',
@@ -3711,13 +3760,14 @@ class VirtualLight3D extends THREE.Group {
               backgroundColor: 'rgba(0, 0, 0, 0.20)',
               borderWidth: 1.5,
               borderColor: '#FFFFFF',
-              borderRadius: 20
+              borderRadius: 20,
+              opacity: initialOpacity
           },
           children: [this._mainContainer]
       });
 
       this.panel.position.set(0, 0, 0);
-      if (!isPaired || this.isLightingGroup) {
+      if (!isPaired || this.isLightingGroup || this.isSummonedToFoV || this._isTransitioningSummon || this._isTransitioningReturn || this._isTransitioningDistantMode) {
           this.panel.scale.set(1, 1, 1);
           this._scaleAnimStartTime = null;
       } else {
@@ -3762,6 +3812,157 @@ class VirtualLight3D extends THREE.Group {
       }
       this.syncGrabHandle();
       if (isBypassed) {
+          this.enforceDepth(true);
+      }
+  }
+
+  /**
+   * Renders a larger, unmistakable icon badge for distant (> 3m) cameras, doorbells, locks, and covers
+   * so they are easy to spot from across the house and trigger via gaze or pointer.
+   */
+  _buildDistantIconPanel(domain, cat, catIcon) {
+      const combined = `${domain || ''} ${cat || ''} ${this.labelText || ''} ${this.realDevice?.id || ''}`.toLowerCase();
+      const rawState = (this.realDevice?.state || '').toLowerCase();
+
+      let iconName = catIcon;
+      let statusLabel = '';
+      let statusColor = 'rgba(255, 255, 255, 0.85)';
+
+      if (domain === 'lock' || cat.includes('lock') || combined.startsWith('lock.')) {
+          const isJammed = rawState === 'jammed';
+          const isLocked = rawState === 'locked' || (rawState === '' && this.isOn);
+          iconName = isLocked ? 'lock' : 'lock_open';
+          statusLabel = isJammed ? 'JAMMED' : (isLocked ? 'LOCKED' : 'UNLOCKED');
+          statusColor = isJammed ? '#FF5555' : (isLocked ? 'rgba(255, 255, 255, 0.85)' : '#FFCC00');
+      } else if (domain === 'cover' || domain === 'garage_door' || cat.includes('garage') || cat.includes('cover') || combined.includes('garage')) {
+          iconName = 'garage';
+          const cState = (rawState || 'closed').toUpperCase();
+          statusLabel = cState;
+          if (cState === 'OPEN') statusColor = '#00FF88';
+          else if (cState === 'OPENING' || cState === 'CLOSING') statusColor = '#00DDFF';
+          else if (cState === 'STOPPED') statusColor = '#FFCC00';
+      } else if (combined.includes('doorbell')) {
+          iconName = 'doorbell';
+          statusLabel = this.isViewingCamera ? 'LIVE' : 'DOORBELL';
+          if (this.isViewingCamera) statusColor = '#00FF88';
+      } else if (domain === 'camera' || cat.includes('camera') || combined.includes('camera') || combined.includes('cam')) {
+          iconName = 'videocam';
+          statusLabel = this.isViewingCamera ? 'LIVE' : 'CAMERA';
+          if (this.isViewingCamera) statusColor = '#00FF88';
+      }
+
+      const initialOpacity = this._targetOpacity !== undefined ? this._targetOpacity : 1.0;
+
+      const iconNode = new xb.UIIcon({
+          icon: iconName,
+          variant: 'rounded',
+          weight: 700,
+          filled: true,
+          width: 88,
+          height: 88,
+          style: {
+              width: 88,
+              height: 88,
+              color: '#FFFFFF'
+          }
+      });
+
+      const titleNode = new xb.UIText({
+          text: this.labelText || 'Security Device',
+          style: {
+              fontSize: 14,
+              fontWeight: 'bold',
+              color: '#FFFFFF',
+              textAlign: 'center'
+          }
+      });
+
+      const badgeChildren = [iconNode, titleNode];
+      if (statusLabel) {
+          badgeChildren.push(new xb.UIText({
+              text: statusLabel,
+              style: {
+                  fontSize: 11,
+                  fontWeight: 'bold',
+                  color: statusColor,
+                  textAlign: 'center'
+              }
+          }));
+      }
+
+      this._mainContainer = new xb.UIPanel({
+          style: {
+              width: '100%',
+              flexDirection: 'column',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 6,
+              padding: 0,
+              backgroundColor: 'transparent',
+              borderWidth: 0
+          },
+          children: badgeChildren
+      });
+      this._headerRow = null;
+      this._telemetryRow = null;
+      this._telemetryText = null;
+      this._controlsContainer = null;
+
+      this.panel = new xb.UICard({
+          size: { width: 0.30, height: 'auto' },
+          sizeX: 0.30,
+          anchorX: 'center',
+          anchorY: 'center',
+          manipulation: false,
+          style: {
+              flexDirection: 'column',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 6,
+              padding: 16,
+              backgroundColor: 'rgba(10, 14, 22, 0.42)',
+              borderWidth: 2.5,
+              borderColor: '#FFFFFF',
+              borderRadius: 42,
+              opacity: initialOpacity
+          },
+          children: [this._mainContainer]
+      });
+
+      this.panel.position.set(0, 0, 0);
+      this.panel.scale.set(1, 1, 1);
+      this._scaleAnimStartTime = null;
+      this.add(this.panel);
+
+      // Generous invisible spherical trigger zone around the distant icon for easy gaze/pointer targeting
+      const hitGeom = new THREE.SphereGeometry(0.36, 12, 12);
+      const hitMat = new THREE.MeshBasicMaterial({
+          transparent: true,
+          opacity: 0.0,
+          depthWrite: false,
+          colorWrite: false,
+          side: THREE.DoubleSide
+      });
+      const hitMesh = new THREE.Mesh(hitGeom, hitMat);
+      hitMesh.name = 'DistantIconHitCollider';
+      hitMesh.position.set(0, 0, 0);
+      this.add(hitMesh);
+      this.distantHitCollider = hitMesh;
+
+      this.panel.raycast = (raycaster, intersects) => {
+          if (this.distantHitCollider && this.distantHitCollider.visible) {
+              this.distantHitCollider.updateMatrixWorld(true);
+              const prevLen = intersects.length;
+              this.distantHitCollider.raycast(raycaster, intersects);
+              for (let i = prevLen; i < intersects.length; i++) {
+                  intersects[i].object = this.panel;
+              }
+          }
+      };
+
+      this.visible = true;
+      this.panel.visible = true;
+      if (typeof occlusionManager === 'undefined' || !occlusionManager || !occlusionManager.blockAllCards) {
           this.enforceDepth(true);
       }
   }
@@ -3833,8 +4034,20 @@ class VirtualLight3D extends THREE.Group {
       if (vl.realDevice) {
             // UNPAIR
             if (vl.isViewingCamera && vl.stopCameraStream) {
-                vl.stopCameraStream();
+                vl.stopCameraStream({ skipReturn: true });
             }
+            // Cancel any active fade / summon state cleanly
+            vl._fadeToken = (vl._fadeToken || 0) + 1;
+            vl._isTransitioningSummon = false;
+            vl._isTransitioningReturn = false;
+            vl._isTransitioningDistantMode = false;
+            if (vl.isSummonedToFoV && typeof occlusionManager !== 'undefined' && occlusionManager && occlusionManager.summonedCard === vl) {
+                occlusionManager.summonedCard = null;
+                occlusionManager.summonLookAwayTime = 0;
+            }
+            vl.isSummonedToFoV = false;
+            vl.isDistantIconMode = false;
+            vl.scale.set(1, 1, 1);
             const devName = vl.realDevice.name || vl.labelText || 'device';
             hud.speak(`Unpairing ${devName}.`);
             const devId = vl.realDevice.id;
@@ -5442,7 +5655,7 @@ class VirtualLight3D extends THREE.Group {
       }
   }
 
-  stopCameraStream() {
+  stopCameraStream(options = {}) {
       this.isViewingCamera = false;
       this.isWebRtcConnected = false;
       this.cameraStreamError = null;
@@ -5468,6 +5681,14 @@ class VirtualLight3D extends THREE.Group {
 
       hud.speak(`Stopped ${this.labelText} camera stream.`);
       hud.log(`Camera feed stopped`, '#FFFFFF');
+
+      // When done watching a summoned camera/doorbell stream, fade out and return to anchor (or distant icon if > 3m away)
+      if (this.isSummonedToFoV && !options.skipReturn && typeof occlusionManager !== 'undefined' && occlusionManager) {
+          console.log(`[GazeDiag:StreamStop] Stopped stream for summoned '${this.labelText}' -> fading out & returning to anchor`);
+          occlusionManager.returnSummonedCard(this);
+          return;
+      }
+
       this.rebuildPanel();
   }
   
@@ -6933,14 +7154,28 @@ function configureNextLight() {
 // Removed Voice Command and Speech Recognition logic completely per user request
 
 
-// Updated spawnVirtualLights with spatial proximity gating & TitleCase normalization
+// Updated spawnVirtualLights with category-aware proximity gating, same-scan preservation,
+// side-by-side de-overlapping, and detailed DevTools diagnostics
 async function spawnVirtualLights(lights, cameraMatrix) {
     if (!lights || !Array.isArray(lights) || lights.length === 0) return;
-    
-    console.log("[Spawn] Update Virtual Lights", lights);
 
-    const PROXIMITY_THRESHOLD = 0.45; // 45cm proximity threshold for spatial stickiness
+    const scanDiag = {
+        timestamp: new Date().toISOString(),
+        detectedCount: lights.length,
+        hasCameraMatrix: !!cameraMatrix,
+        preExistingCount: virtualLights.length,
+        items: []
+    };
+    console.groupCollapsed(`[SpawnDiag] Processing ${lights.length} detected device(s) (existing=${virtualLights.length}, hasCamMatrix=${!!cameraMatrix})`);
+    console.log('[SpawnDiag] Raw detections:', JSON.parse(JSON.stringify(lights)));
+
+    const SAME_CATEGORY_THRESHOLD = 0.35; // 35cm dedupe against pre-existing card of same category
+    const DIFF_CATEGORY_THRESHOLD = 0.12; // 12cm only for different-category pre-existing cards (e.g. camera next to lamp)
+    const MIN_CARD_SEPARATION = 0.38;     // Nudge cards apart if two distinct devices project on top of each other
     const _checkPos = new THREE.Vector3();
+
+    // Snapshot pre-existing cards so two distinct devices detected in the SAME scan frame never block each other
+    const preExistingCards = [...virtualLights];
 
     // Get Camera for projection
     let cam = null;
@@ -6948,48 +7183,71 @@ async function spawnVirtualLights(lights, cameraMatrix) {
         if (xb.renderer && xb.renderer.xr && xb.renderer.xr.isPresenting) {
             cam = xb.renderer.xr.getCamera();
         }
-    } catch (err) { console.warn("[Spawn] XR Camera error:", err); }
+    } catch (err) { console.warn("[SpawnDiag] XR Camera error:", err); }
     if (!cam) {
-        cam = xb.camera;
+        cam = xb.camera || xb.core?.camera || null;
+    }
+
+    // Derive camera right & up axes for fallback projection and side-by-side de-overlapping
+    const camRight = new THREE.Vector3(1, 0, 0);
+    const camUp = new THREE.Vector3(0, 1, 0);
+    if (cameraMatrix) {
+        const rotMat = new THREE.Matrix4().extractRotation(cameraMatrix);
+        camRight.set(1, 0, 0).applyMatrix4(rotMat).normalize();
+        camUp.set(0, 1, 0).applyMatrix4(rotMat).normalize();
+    } else if (cam && typeof cam.getWorldQuaternion === 'function') {
+        const camQuat = new THREE.Quaternion();
+        cam.getWorldQuaternion(camQuat);
+        camRight.set(1, 0, 0).applyQuaternion(camQuat).normalize();
+        camUp.set(0, 1, 0).applyQuaternion(camQuat).normalize();
     }
 
     const newlySpawned = [];
 
-    for (const l of lights) {
+    for (let idx = 0; idx < lights.length; idx++) {
+        const l = lights[idx];
         const rawLabel = l.label || (l.category ? `Smart ${toTitleCase(l.category)}` : "Device");
         const label = toTitleCase(rawLabel);
+        const normCategory = (l.category || 'light').toLowerCase();
 
-        // Unproject Bounding Box Center
-        const cx = (l.xmin + l.xmax) / 2;
-        const cy = (l.ymin + l.ymax) / 2;
-        const boxSize = Math.max(l.xmax - l.xmin, l.ymax - l.ymin);
-        
-        let z = -1.15; 
+        // Safeguard: if Gemini returned 0..1000 coordinates instead of 0..1, normalize them
+        const maxCoord = Math.max(l.xmin || 0, l.xmax || 0, l.ymin || 0, l.ymax || 0);
+        const coordScale = maxCoord > 1.5 ? 1000.0 : 1.0;
+        const xmin = (l.xmin || 0) / coordScale;
+        const xmax = (l.xmax || 0) / coordScale;
+        const ymin = (l.ymin || 0) / coordScale;
+        const ymax = (l.ymax || 0) / coordScale;
+
+        const cx = (xmin + xmax) / 2;
+        const cy = (ymin + ymax) / 2;
+        const boxSize = Math.max(xmax - xmin, ymax - ymin);
+
+        let z = -1.15;
         if (boxSize > 0) {
-             const size = Math.max(0.05, boxSize);
-             z = -Math.max(0.75, Math.min(1.45, 0.15 / size)); 
+            const size = Math.max(0.05, boxSize);
+            z = -Math.max(0.75, Math.min(1.45, 0.15 / size));
         }
 
-        let vH = 1.8; 
-        let vW = 3.2; 
-        if (cam && cam.isPerspectiveCamera) {
+        let vH = 1.8;
+        let vW = 3.2;
+        if (cam && cam.isPerspectiveCamera && Number.isFinite(cam.fov) && cam.fov > 0 && Number.isFinite(cam.aspect) && cam.aspect > 0) {
             vH = 2 * Math.tan(THREE.MathUtils.degToRad(cam.fov / 2)) * Math.abs(z);
             vW = vH * cam.aspect;
         }
 
-        const x = (cx - 0.5) * vW; 
+        const x = (cx - 0.5) * vW;
         const y = -(cy - 0.5) * vH;
 
-        // Calculate world placement candidate
         const candidatePos = new THREE.Vector3();
         let lookTarget = null;
+        let surfaceDist = null;
+        let finalDist = Math.abs(z);
 
         if (cameraMatrix) {
             const camPos = new THREE.Vector3().setFromMatrixPosition(cameraMatrix);
             const rayDir = new THREE.Vector3(x, y, z).normalize().transformDirection(cameraMatrix);
 
             // Probe real physical wall/ceiling depth
-            let surfaceDist = null;
             if (typeof xb !== 'undefined' && xb.core && xb.core.depth && typeof xb.core.depth.getDepth === 'function') {
                 try {
                     const d = xb.core.depth.getDepth(cx, cy);
@@ -7007,8 +7265,7 @@ async function spawnVirtualLights(lights, cameraMatrix) {
                 } catch (_) {}
             }
 
-            // If surface detected, place 8cm in front of wall/ceiling plane; otherwise clamp to comfortable arm's reach (0.85m - 1.05m)
-            const finalDist = surfaceDist !== null ? Math.max(0.55, surfaceDist - 0.08) : Math.max(0.75, Math.min(1.05, Math.abs(z)));
+            finalDist = surfaceDist !== null ? Math.max(0.55, surfaceDist - 0.08) : Math.max(0.75, Math.min(1.05, Math.abs(z)));
             candidatePos.copy(camPos).add(rayDir.clone().multiplyScalar(finalDist));
 
             let currentCam = xb.camera;
@@ -7018,46 +7275,133 @@ async function spawnVirtualLights(lights, cameraMatrix) {
                 }
             } catch (_) {}
             lookTarget = currentCam ? currentCam.position : camPos;
-        } else if (cam) {
+        } else if (cam && typeof cam.getWorldPosition === 'function') {
             const camPos = new THREE.Vector3();
             const camDir = new THREE.Vector3();
             cam.getWorldPosition(camPos);
             cam.getWorldDirection(camDir);
-            const finalDist = Math.max(0.75, Math.min(1.05, Math.abs(z)));
-            candidatePos.copy(camPos).add(camDir.multiplyScalar(finalDist));
-            candidatePos.y = Math.max(0.8, camPos.y + y);
+            finalDist = Math.max(0.75, Math.min(1.05, Math.abs(z)));
+            candidatePos.copy(camPos)
+                .add(camDir.multiplyScalar(finalDist))
+                .addScaledVector(camRight, x * 0.65)
+                .addScaledVector(camUp, y * 0.65);
+            candidatePos.y = Math.max(0.8, candidatePos.y);
             lookTarget = camPos;
         } else {
             candidatePos.set(x, 1.4 + y, z);
         }
 
-        // Spatial Proximity Gating:
-        // Check if ANY existing card is already placed in this physical spot (< 45cm)
-        const isNearExisting = virtualLights.some(existing => {
+        // Category-aware Spatial Proximity Gating against PRE-EXISTING cards only
+        let blockedBy = null;
+        let nearestPreDist = Infinity;
+        let nearestPreLabel = null;
+        for (const existing of preExistingCards) {
+            if (!existing) continue;
             existing.getWorldPosition(_checkPos);
-            return _checkPos.distanceTo(candidatePos) < PROXIMITY_THRESHOLD;
-        });
+            const distToExisting = _checkPos.distanceTo(candidatePos);
+            if (distToExisting < nearestPreDist) {
+                nearestPreDist = distToExisting;
+                nearestPreLabel = `${existing.labelText || existing.category} (${existing.category})`;
+            }
+            const existingCat = (existing.category || existing.realDevice?.domain || '').toLowerCase();
+            const isSameCategory = (existingCat === normCategory) ||
+                ((existingCat.includes('light') || existingCat.includes('lamp')) && (normCategory.includes('light') || normCategory.includes('lamp'))) ||
+                ((existingCat.includes('camera') || existingCat.includes('doorbell')) && (normCategory.includes('camera') || normCategory.includes('doorbell')));
+            const threshold = isSameCategory ? SAME_CATEGORY_THRESHOLD : DIFF_CATEGORY_THRESHOLD;
 
-        if (isNearExisting) {
-            console.log(`[Spawn] Proximity match for '${label}' near existing card; preserving stationary position.`);
+            if (distToExisting < threshold) {
+                blockedBy = {
+                    label: existing.labelText || existing.originalLabel,
+                    category: existingCat,
+                    dist: +distToExisting.toFixed(2),
+                    threshold
+                };
+                break;
+            }
+        }
+
+        if (blockedBy) {
+            const entry = {
+                idx, label, category: normCategory,
+                bbox: { xmin: +xmin.toFixed(2), xmax: +xmax.toFixed(2), ymin: +ymin.toFixed(2), ymax: +ymax.toFixed(2), coordScale },
+                surfaceDist: surfaceDist !== null ? +surfaceDist.toFixed(2) : null,
+                finalDist: +finalDist.toFixed(2),
+                candidatePos: { x: +candidatePos.x.toFixed(2), y: +candidatePos.y.toFixed(2), z: +candidatePos.z.toFixed(2) },
+                decision: 'SKIPPED_PROXIMITY',
+                blockedBy
+            };
+            scanDiag.items.push(entry);
+            console.log(`[SpawnDiag] SKIPPED '${label}' (${normCategory}) — within ${blockedBy.dist}m (< ${blockedBy.threshold}m) of existing '${blockedBy.label}' (${blockedBy.category})`);
             continue;
         }
 
-        // Create new 3D panel with standardized title-cased label
-        const vLight = new VirtualLight3D(l, label, 0.36, 0.5);
-        const targetVisibleWidth = Math.max(0.36, (l.xmax - l.xmin) * vW * 1.2);
-        const uniformScale = Math.max(1.0, Math.min(1.25, targetVisibleWidth / 0.36));
-        vLight.scale.setScalar(uniformScale);
+        // Side-by-side de-overlap nudge: if another card (including one just spawned in this scan) is too close,
+        // nudge horizontally along camera right/left so BOTH UICards remain clearly separated and clickable
+        let nudged = false;
+        for (let attempt = 1; attempt <= 6; attempt++) {
+            const overlapsAny = virtualLights.some(existing => {
+                if (!existing) return false;
+                existing.getWorldPosition(_checkPos);
+                return _checkPos.distanceTo(candidatePos) < MIN_CARD_SEPARATION;
+            });
+            if (!overlapsAny) break;
+            const sign = (attempt % 2 === 1) ? 1 : -1;
+            const step = Math.ceil(attempt / 2) * MIN_CARD_SEPARATION;
+            candidatePos.addScaledVector(camRight, sign * step * 0.65);
+            nudged = true;
+        }
 
-        vLight.position.copy(candidatePos);
-        if (lookTarget) vLight.lookAt(lookTarget);
-        vLight.updateMatrixWorld(true);
+        try {
+            // Create new 3D panel with standardized title-cased label
+            const normItem = { ...l, xmin, xmax, ymin, ymax };
+            const vLight = new VirtualLight3D(normItem, label, 0.36, 0.5);
+            const targetVisibleWidth = Math.max(0.36, (xmax - xmin) * vW * 1.2);
+            const uniformScale = Math.max(1.0, Math.min(1.25, targetVisibleWidth / 0.36));
+            vLight.scale.setScalar(uniformScale);
 
-        virtualLights.push(vLight);
-        newlySpawned.push(vLight);
-        xb.add(vLight);
-        console.log(`[Spawn] Added new 3D Device '${label}' at ${vLight.position.x.toFixed(2)}, ${vLight.position.y.toFixed(2)}, ${vLight.position.z.toFixed(2)}`);
+            vLight.position.copy(candidatePos);
+            if (lookTarget) vLight.lookAt(lookTarget);
+            vLight.updateMatrixWorld(true);
+
+            virtualLights.push(vLight);
+            newlySpawned.push(vLight);
+            xb.add(vLight);
+
+            const entry = {
+                idx, label, category: normCategory,
+                bbox: { xmin: +xmin.toFixed(2), xmax: +xmax.toFixed(2), ymin: +ymin.toFixed(2), ymax: +ymax.toFixed(2), coordScale },
+                surfaceDist: surfaceDist !== null ? +surfaceDist.toFixed(2) : null,
+                finalDist: +finalDist.toFixed(2),
+                nearestPreDist: Number.isFinite(nearestPreDist) ? +nearestPreDist.toFixed(2) : null,
+                nearestPreLabel,
+                pos: { x: +vLight.position.x.toFixed(2), y: +vLight.position.y.toFixed(2), z: +vLight.position.z.toFixed(2) },
+                decision: nudged ? 'SPAWNED_NUDGED' : 'SPAWNED'
+            };
+            scanDiag.items.push(entry);
+            console.log(`[SpawnDiag] ${entry.decision} '${label}' (${normCategory}) at (${entry.pos.x}, ${entry.pos.y}, ${entry.pos.z}) [dist=${entry.finalDist}m, surface=${entry.surfaceDist ?? 'none'}]`);
+        } catch (spawnErr) {
+            const entry = { idx, label, category: normCategory, decision: 'ERROR', error: spawnErr?.message || String(spawnErr) };
+            scanDiag.items.push(entry);
+            console.error(`[SpawnDiag] ERROR spawning '${label}' (${normCategory}):`, spawnErr);
+        }
     }
+
+    scanDiag.spawnedCount = newlySpawned.length;
+    scanDiag.totalCardsAfter = virtualLights.length;
+    if (typeof window !== 'undefined') {
+        window._lastScanDebug = scanDiag;
+        if (!window.dumpScanState) {
+            window.dumpScanState = () => {
+                console.group('%c=== [XRHome Last Scan Diagnostic] ===', 'color: #00ddff; font-weight: bold;');
+                console.log(window._lastScanDebug);
+                if (window._lastScanDebug?.items) console.table(window._lastScanDebug.items);
+                console.groupEnd();
+                return window._lastScanDebug;
+            };
+        }
+    }
+    console.log(`[SpawnDiag] Summary: detected=${lights.length}, spawned=${newlySpawned.length}, totalCards=${virtualLights.length}`);
+    console.groupEnd();
 
     if (newlySpawned.length > 0) {
         const activeCam = getActiveXRCamera() || cam;
@@ -7391,21 +7735,28 @@ window.addEventListener('pointerdown', (event) => {
             const camPos = new THREE.Vector3();
             activeCam.getWorldPosition(camPos);
 
+            let bestSummonCard = null;
+            let bestSummonAngle = Infinity;
             for (const vl of virtualLights) {
-                if (!vl || vl.isSummonedToFoV) continue;
+                if (!vl || vl.isSummonedToFoV || vl._isTransitioningSummon || vl._isTransitioningReturn) continue;
                 if (vl._summonCooldownUntil && performance.now() < vl._summonCooldownUntil) continue;
                 if (occlusionManager.isSecurityPassThrough(vl)) {
                     const cardPos = new THREE.Vector3();
                     vl.getWorldPosition(cardPos);
                     if (camPos.distanceTo(cardPos) > 0.50) {
-                        const targetObj = vl.panel || vl;
-                        const hits = raycaster.intersectObject(targetObj, true);
-                        if (hits && hits.length > 0) {
-                            occlusionManager.summonCardToFoV(vl, activeCam);
-                            return;
+                        const match = typeof occlusionManager.isRayNearSecurityCard === 'function'
+                            ? occlusionManager.isRayNearSecurityCard(raycaster.ray, vl)
+                            : null;
+                        if (match && match.angleDeg < bestSummonAngle) {
+                            bestSummonAngle = match.angleDeg;
+                            bestSummonCard = vl;
                         }
                     }
                 }
+            }
+            if (bestSummonCard) {
+                occlusionManager.summonCardToFoV(bestSummonCard, activeCam);
+                return;
             }
         }
     }

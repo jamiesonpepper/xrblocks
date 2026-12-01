@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import * as xb from 'xrblocks';
-import { applyDepthBypassToUIRoot } from './services/occlusion-manager.js?v=20';
+import { applyDepthBypassToUIRoot } from './services/occlusion-manager.js?v=22';
 import { cleanSpeechText } from './services/audio-guidance.js?v=1';
 
 const AUDIO_GUIDANCE_STORAGE_KEY = 'xrhome_audio_guidance_enabled';
