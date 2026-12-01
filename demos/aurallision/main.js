@@ -14,7 +14,7 @@ import {
 } from './services/profile-config.js';
 import { FeedbackEngine } from './services/feedback-engine.js';
 import { GeminiLiveGuardian } from './services/gemini-live-guardian.js';
-import { AurallisionSpatialHud } from './xr/aurallision-hud.js';
+import { AurallisionSpatialHud } from './xr/aurallision-hud.js?v=3';
 
 let edgeGlowTimer = null;
 let xrInitialized = false;
