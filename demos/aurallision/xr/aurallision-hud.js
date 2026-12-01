@@ -2,12 +2,15 @@
  * aurallision-hud.js
  * Unified XR Blocks Script (`xb.Script`) implementing the Jetpack Glimmer aesthetic
  * (crisp white outlines, semi-opaque dark surfaces, all-white typography, focus border widening):
- * - Offset bottom-center Guardian status indicator (kept cleanly out of central vision)
- * - 3D interactive Glimmer buttons rendered directly in the XR scene (Pause, Quiet Shield,
- *   Recent Alerts, Setup, plus instant Live Reassurance chips & Alert Dismiss)
- * - Unified WebXR controller/hand pinch raycasting + desktop mouse / mobile touch raycasting
- * - Transient upper-peripheral Alert Banner, lower-peripheral Live Caption Ribbon,
- *   toggleable 3D Recent Alerts panel, and directional peripheral edge-glows
+ * - Offset bottom-center Guardian status pill + compact 3D `Menu ▴` toggle (collapsed by default)
+ * - Expandable 3D Jetpack Glimmer Menu panel collecting ALL controls in XR space:
+ *     Row 1: Pause/Resume, Quiet Shield, Alerts, Setup
+ *     Row 2: Safety Check, That Noise?, Stove / Items, Orient Me
+ *     Row 3: 3D Ask / Speak Aloud text input surface + Ask + Speak + Quick Phrases
+ * - Toggleable 3D Quick-Speak phrases panel (Deaf/HoH instant spoken replies)
+ * - Toggleable 3D Recent Alerts panel offset to the lower-right
+ * - Transient upper-peripheral Alert Banner with 3D Dismiss button
+ * - Lower-peripheral Live Caption Ribbon + peripheral directional edge-glows
  */
 
 import * as THREE from 'three';
@@ -26,21 +29,16 @@ const DIRECTION_ARROW = {
 // Jetpack Glimmer visual tokens (semi-opaque surfaces, crisp white outlines, all-white fonts)
 const GLIMMER = {
   surface: 'rgba(14, 16, 20, 0.62)',
-  surfaceHover: 'rgba(34, 38, 46, 0.78)',
-  surfaceActive: 'rgba(46, 52, 64, 0.84)',
+  surfacePanel: 'rgba(12, 14, 18, 0.68)',
+  surfaceHover: 'rgba(34, 38, 46, 0.80)',
+  surfaceActive: 'rgba(48, 54, 66, 0.86)',
   surfaceAlert: 'rgba(16, 18, 24, 0.78)',
-  surfaceAlertCritical: 'rgba(26, 16, 20, 0.84)',
+  surfaceAlertCritical: 'rgba(26, 16, 20, 0.86)',
   borderDefault: 'rgba(255, 255, 255, 0.78)',
   borderFocus: '#ffffff',
   borderInner: 'rgba(255, 255, 255, 0.22)',
   text: '#ffffff',
-  textSoft: 'rgba(255, 255, 255, 0.86)',
-  glowTint: {
-    1: 0xffffff,
-    2: 0xffffff,
-    3: 0xffffff,
-    offline: 0xffffff,
-  },
+  textSoft: 'rgba(255, 255, 255, 0.84)',
 };
 
 function drawRoundRect(ctx, x, y, w, h, r) {
@@ -55,31 +53,38 @@ function drawRoundRect(ctx, x, y, w, h, r) {
 }
 
 /**
- * Helper representing a single interactive 3D Jetpack Glimmer button mesh.
+ * Interactive 3D Jetpack Glimmer Button / Input Surface mesh.
  */
 class GlimmerButton3D {
   constructor({
     id,
     label,
-    width = 0.22,
-    height = 0.062,
+    width = 0.21,
+    height = 0.056,
     x = 0,
     y = 0,
     z = 0,
+    canvasW = 512,
+    canvasH = 144,
+    fontSize = 40,
+    align = 'center',
+    placeholder = '',
     onClick,
   }) {
     this.id = id;
     this.label = label;
+    this.placeholder = placeholder;
+    this.align = align;
+    this.fontSize = fontSize;
     this.width = width;
     this.height = height;
     this.onClick = onClick || (() => {});
     this.hovered = false;
     this.active = false;
-    this.pressedUntil = 0;
 
     this.canvas = document.createElement('canvas');
-    this.canvas.width = 512;
-    this.canvas.height = 144;
+    this.canvas.width = canvasW;
+    this.canvas.height = canvasH;
     this.ctx = this.canvas.getContext('2d');
     this.texture = new THREE.CanvasTexture(this.canvas);
     this.texture.colorSpace = THREE.SRGBColorSpace;
@@ -95,15 +100,16 @@ class GlimmerButton3D {
 
     this.mesh = new THREE.Mesh(geo, mat);
     this.mesh.position.set(x, y, z);
-    this.mesh.renderOrder = 1002;
+    this.mesh.renderOrder = 1003;
     this.mesh.userData.glimmerButton = this;
 
     this.render();
   }
 
   setLabel(label) {
-    if (this.label === label) return;
-    this.label = label;
+    const next = String(label ?? '');
+    if (this.label === next) return;
+    this.label = next;
     this.render();
   }
 
@@ -118,18 +124,17 @@ class GlimmerButton3D {
     const next = Boolean(hovered);
     if (this.hovered === next) return;
     this.hovered = next;
-    this.mesh.scale.setScalar(next ? 1.045 : 1.0);
+    this.mesh.scale.setScalar(next ? 1.04 : 1.0);
     this.render();
   }
 
   trigger() {
-    this.pressedUntil = performance.now() + 140;
     this.mesh.scale.setScalar(0.96);
     this.render();
     setTimeout(() => {
-      this.mesh.scale.setScalar(this.hovered ? 1.045 : 1.0);
+      this.mesh.scale.setScalar(this.hovered ? 1.04 : 1.0);
       this.render();
-    }, 140);
+    }, 130);
     this.onClick(this);
   }
 
@@ -144,7 +149,6 @@ class GlimmerButton3D {
     const bh = h - pad * 2;
     const radius = bh / 2;
 
-    // Semi-opaque Glimmer surface
     drawRoundRect(ctx, pad, pad, bw, bh, radius);
     ctx.fillStyle = this.active
       ? GLIMMER.surfaceActive
@@ -153,24 +157,32 @@ class GlimmerButton3D {
         : GLIMMER.surface;
     ctx.fill();
 
-    // Subtle inner optical border
     drawRoundRect(ctx, pad + 6, pad + 6, bw - 12, bh - 12, Math.max(8, radius - 6));
     ctx.lineWidth = 2;
     ctx.strokeStyle = GLIMMER.borderInner;
     ctx.stroke();
 
-    // Glimmer crisp white outline (widens on hover/focus or active toggle)
     drawRoundRect(ctx, pad, pad, bw, bh, radius);
     ctx.lineWidth = this.hovered || this.active ? 7 : 4;
-    ctx.strokeStyle = this.hovered || this.active ? GLIMMER.borderFocus : GLIMMER.borderDefault;
+    ctx.strokeStyle =
+      this.hovered || this.active ? GLIMMER.borderFocus : GLIMMER.borderDefault;
     ctx.stroke();
 
-    // All-white typography
-    ctx.fillStyle = GLIMMER.text;
-    ctx.font = '700 42px system-ui, -apple-system, sans-serif';
-    ctx.textAlign = 'center';
+    const showingPlaceholder = !this.label && this.placeholder;
+    const textToDraw = showingPlaceholder ? this.placeholder : this.label;
+
+    ctx.fillStyle = showingPlaceholder ? GLIMMER.textSoft : GLIMMER.text;
+    ctx.font = `${showingPlaceholder ? 500 : 700} ${this.fontSize}px system-ui, -apple-system, sans-serif`;
     ctx.textBaseline = 'middle';
-    ctx.fillText(this.label, w / 2, h / 2 + 2);
+
+    if (this.align === 'left') {
+      ctx.textAlign = 'left';
+      const clipped = textToDraw.length > 34 ? `…${textToDraw.slice(-33)}` : textToDraw;
+      ctx.fillText(clipped, pad + 34, h / 2 + 2);
+    } else {
+      ctx.textAlign = 'center';
+      ctx.fillText(textToDraw, w / 2, h / 2 + 2);
+    }
 
     this.texture.needsUpdate = true;
   }
@@ -183,6 +195,9 @@ export class AurallisionSpatialHud extends xb.Script {
     onToggleQuiet,
     onOpenSetup,
     onQuickPrompt,
+    onAskText,
+    onSpeakAloud,
+    onFocusTextInput,
   } = {}) {
     super();
     this.onQuickDismiss = onQuickDismiss || (() => {});
@@ -190,6 +205,9 @@ export class AurallisionSpatialHud extends xb.Script {
     this.onToggleQuiet = onToggleQuiet || (() => {});
     this.onOpenSetup = onOpenSetup || (() => {});
     this.onQuickPrompt = onQuickPrompt || (() => {});
+    this.onAskText = onAskText || (() => {});
+    this.onSpeakAloud = onSpeakAloud || (() => {});
+    this.onFocusTextInput = onFocusTextInput || (() => {});
 
     this.hudRoot = new THREE.Group();
     this.add(this.hudRoot);
@@ -202,7 +220,14 @@ export class AurallisionSpatialHud extends xb.Script {
     this.statusDetail = 'Standby';
     this.sensorSummary = 'Mic + Cam';
     this.alertHistory = [];
+
+    // Expandable 3D menu & drawer states (all collapsed by default!)
+    this.menuExpanded = false;
     this.showHistoryPanel = false;
+    this.showPhrasesPanel = false;
+    this.draftText = '';
+    this.inputFocused = false;
+
     this.reducedMotion =
       typeof window !== 'undefined' &&
       window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
@@ -222,149 +247,129 @@ export class AurallisionSpatialHud extends xb.Script {
     this._rayDir = new THREE.Vector3();
     this._pointerAttached = false;
 
-    this._buildStatusIndicator();
+    this._buildBottomAnchorBar();
+    this._buildExpandableMenu();
+    this._buildPhrasesPanel();
+    this._buildHistoryPanel();
     this._buildAlertBanner();
     this._buildCaptionRibbon();
-    this._build3DButtonDock();
-    this._buildHistoryPanel();
     this._buildEdgeGlows();
 
     this.hudRoot.visible = false;
   }
 
   /**
-   * Bottom-center offset Guardian status indicator (kept out of central vision).
+   * Offset bottom-center status pill + single compact `Menu ▴` button.
+   * When collapsed, this is the ONLY persistent element in view (well below eye level).
    */
-  _buildStatusIndicator() {
-    this.statusCanvas = document.createElement('canvas');
-    this.statusCanvas.width = 960;
-    this.statusCanvas.height = 120;
-    this.statusCtx = this.statusCanvas.getContext('2d');
-    this.statusTexture = new THREE.CanvasTexture(this.statusCanvas);
-    this.statusTexture.colorSpace = THREE.SRGBColorSpace;
+  _buildBottomAnchorBar() {
+    this.anchorGroup = new THREE.Group();
+    this.anchorGroup.position.set(0, -0.455, -1.4);
+    this.anchorGroup.rotation.x = -0.14;
+    this.hudRoot.add(this.anchorGroup);
 
-    const geo = new THREE.PlaneGeometry(0.62, 0.078);
-    const mat = new THREE.MeshBasicMaterial({
-      map: this.statusTexture,
-      transparent: true,
-      depthTest: false,
-      depthWrite: false,
+    // Offset bottom-center status indicator (clicking it also toggles the menu!)
+    this.statusButton = this._registerButton({
+      id: 'status_pill',
+      label: '○ STANDBY',
+      width: 0.56,
+      height: 0.064,
+      x: -0.095,
+      y: 0,
+      z: 0,
+      canvasW: 920,
+      canvasH: 120,
+      fontSize: 32,
+      parent: this.anchorGroup,
+      onClick: () => this.toggleMenu(),
     });
-    this.statusMesh = new THREE.Mesh(geo, mat);
-    // Offset bottom-center: completely outside central eye-level vision
-    this.statusMesh.position.set(0, -0.455, -1.4);
-    this.statusMesh.rotation.x = -0.14;
-    this.statusMesh.renderOrder = 1000;
-    this.hudRoot.add(this.statusMesh);
-  }
 
-  /**
-   * Upper-peripheral transient Alert Banner (hidden while calm so center & top stay open).
-   */
-  _buildAlertBanner() {
-    this.alertGroup = new THREE.Group();
-    this.alertGroup.position.set(0, 0.35, -1.36);
-    this.alertGroup.rotation.x = 0.08;
-    this.alertGroup.visible = false;
-    this.hudRoot.add(this.alertGroup);
-
-    this.alertCanvas = document.createElement('canvas');
-    this.alertCanvas.width = 1024;
-    this.alertCanvas.height = 190;
-    this.alertCtx = this.alertCanvas.getContext('2d');
-    this.alertTexture = new THREE.CanvasTexture(this.alertCanvas);
-    this.alertTexture.colorSpace = THREE.SRGBColorSpace;
-
-    const geo = new THREE.PlaneGeometry(0.88, 0.165);
-    const mat = new THREE.MeshBasicMaterial({
-      map: this.alertTexture,
-      transparent: true,
-      depthTest: false,
-      depthWrite: false,
-    });
-    this.alertMesh = new THREE.Mesh(geo, mat);
-    this.alertMesh.renderOrder = 1001;
-    this.alertGroup.add(this.alertMesh);
-
-    // 3D Dismiss button docked to right side of active Alert Banner
-    this.dismissButton = this._registerButton({
-      id: 'dismiss',
-      label: 'Dismiss',
-      width: 0.17,
-      height: 0.056,
-      x: 0.33,
-      y: 0.0,
-      z: 0.012,
-      parent: this.alertGroup,
-      onClick: () => {
-        this.dismissAlert();
-        this.onQuickDismiss();
-      },
+    // Compact `Menu ▴` / `Close ▾` expandable toggle button right beside status pill
+    this.menuToggleButton = this._registerButton({
+      id: 'menu_toggle',
+      label: 'Menu ▴',
+      width: 0.175,
+      height: 0.064,
+      x: 0.29,
+      y: 0,
+      z: 0,
+      canvasW: 360,
+      canvasH: 120,
+      fontSize: 36,
+      parent: this.anchorGroup,
+      onClick: () => this.toggleMenu(),
     });
   }
 
   /**
-   * Lower-peripheral Live Caption Ribbon (visible only while captions are active).
+   * Expandable 3D Jetpack Glimmer Menu panel holding ALL controls + 3D Ask / Speak Aloud bar.
+   * Hidden by default until the user expands `Menu ▴`.
    */
-  _buildCaptionRibbon() {
-    this.capCanvas = document.createElement('canvas');
-    this.capCanvas.width = 1024;
-    this.capCanvas.height = 136;
-    this.capCtx = this.capCanvas.getContext('2d');
-    this.capTexture = new THREE.CanvasTexture(this.capCanvas);
-    this.capTexture.colorSpace = THREE.SRGBColorSpace;
+  _buildExpandableMenu() {
+    this.menuGroup = new THREE.Group();
+    this.menuGroup.position.set(0, -0.275, -1.38);
+    this.menuGroup.rotation.x = -0.09;
+    this.menuGroup.visible = false;
+    this.hudRoot.add(this.menuGroup);
 
-    const geo = new THREE.PlaneGeometry(0.88, 0.118);
-    const mat = new THREE.MeshBasicMaterial({
-      map: this.capTexture,
-      transparent: true,
-      depthTest: false,
-      depthWrite: false,
-    });
-    this.capMesh = new THREE.Mesh(geo, mat);
-    this.capMesh.position.set(0, -0.215, -1.39);
-    this.capMesh.rotation.x = -0.06;
-    this.capMesh.renderOrder = 1000;
-    this.capMesh.visible = false;
-    this.hudRoot.add(this.capMesh);
-  }
+    // Semi-opaque Glimmer backdrop card with crisp white outline
+    const bgCanvas = document.createElement('canvas');
+    bgCanvas.width = 1024;
+    bgCanvas.height = 380;
+    const ctx = bgCanvas.getContext('2d');
+    const pad = 12;
+    drawRoundRect(ctx, pad, pad, bgCanvas.width - pad * 2, bgCanvas.height - pad * 2, 34);
+    ctx.fillStyle = GLIMMER.surfacePanel;
+    ctx.fill();
+    drawRoundRect(
+      ctx,
+      pad + 7,
+      pad + 7,
+      bgCanvas.width - (pad + 7) * 2,
+      bgCanvas.height - (pad + 7) * 2,
+      28
+    );
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = GLIMMER.borderInner;
+    ctx.stroke();
+    drawRoundRect(ctx, pad, pad, bgCanvas.width - pad * 2, bgCanvas.height - pad * 2, 34);
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = GLIMMER.borderDefault;
+    ctx.stroke();
 
-  /**
-   * 3D Interactive Jetpack Glimmer Button Dock positioned cleanly in the lower field of view.
-   */
-  _build3DButtonDock() {
-    this.dockGroup = new THREE.Group();
-    this.dockGroup.position.set(0, -0.34, -1.38);
-    this.dockGroup.rotation.x = -0.11;
-    this.hudRoot.add(this.dockGroup);
+    const bgTex = new THREE.CanvasTexture(bgCanvas);
+    bgTex.colorSpace = THREE.SRGBColorSpace;
+    const bgMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.95, 0.255),
+      new THREE.MeshBasicMaterial({
+        map: bgTex,
+        transparent: true,
+        depthTest: false,
+        depthWrite: false,
+      })
+    );
+    bgMesh.position.set(0, 0, -0.006);
+    bgMesh.renderOrder = 1001;
+    this.menuGroup.add(bgMesh);
 
-    // Row 1: Core Guardian Controls (Pause, Quiet Shield, Alerts, Setup)
+    const btnW = 0.21;
+    const gap = 0.016;
+    const startX = -((4 - 1) * (btnW + gap)) / 2;
+
+    // Row 1: Core Guardian Controls
     const primaryRow = [
-      {
-        id: 'pause',
-        label: 'Pause',
-        onClick: () => this.onTogglePause(),
-      },
-      {
-        id: 'quiet',
-        label: 'Quiet Shield',
-        onClick: () => this.onToggleQuiet(),
-      },
-      {
-        id: 'alerts',
-        label: 'Alerts',
-        onClick: () => this.toggleHistoryPanel(),
-      },
+      { id: 'pause', label: 'Pause', onClick: () => this.onTogglePause() },
+      { id: 'quiet', label: 'Quiet Shield', onClick: () => this.onToggleQuiet() },
+      { id: 'alerts', label: 'Alerts', onClick: () => this.toggleHistoryPanel() },
       {
         id: 'setup',
         label: 'Setup',
-        onClick: () => this.onOpenSetup(),
+        onClick: () => {
+          this.setMenuExpanded(false);
+          this.onOpenSetup();
+        },
       },
     ];
-
-    const btnW = 0.21;
-    const gap = 0.018;
-    const startX = -((primaryRow.length - 1) * (btnW + gap)) / 2;
     primaryRow.forEach((cfg, idx) => {
       this._registerButton({
         id: cfg.id,
@@ -372,14 +377,14 @@ export class AurallisionSpatialHud extends xb.Script {
         width: btnW,
         height: 0.056,
         x: startX + idx * (btnW + gap),
-        y: 0.034,
-        z: 0,
-        parent: this.dockGroup,
+        y: 0.072,
+        z: 0.004,
+        parent: this.menuGroup,
         onClick: cfg.onClick,
       });
     });
 
-    // Row 2: Instant Live Reassurance Chips (3D Glimmer Buttons)
+    // Row 2: Live Reassurance Triggers
     const quickRow = [
       {
         id: 'quick_safety',
@@ -406,18 +411,173 @@ export class AurallisionSpatialHud extends xb.Script {
           'I feel overwhelmed. Calmly summarize only the 2 or 3 most important facts around me.',
       },
     ];
-
     quickRow.forEach((cfg, idx) => {
       this._registerButton({
         id: cfg.id,
         label: cfg.label,
         width: btnW,
-        height: 0.05,
+        height: 0.052,
         x: startX + idx * (btnW + gap),
-        y: -0.032,
-        z: 0,
-        parent: this.dockGroup,
-        onClick: () => this.onQuickPrompt(cfg.prompt),
+        y: 0.004,
+        z: 0.004,
+        parent: this.menuGroup,
+        onClick: () => {
+          this.onQuickPrompt(cfg.prompt);
+          this.setMenuExpanded(false);
+        },
+      });
+    });
+
+    // Row 3: 3D Ask / Speak Aloud Bar (moved completely out of 2D bottom-right DOM into XR!)
+    this.textInputButton = this._registerButton({
+      id: 'ask_input',
+      label: '',
+      placeholder: 'Type to Ask or Speak Aloud...',
+      width: 0.48,
+      height: 0.054,
+      x: -0.205,
+      y: -0.068,
+      z: 0.004,
+      canvasW: 920,
+      canvasH: 120,
+      fontSize: 34,
+      align: 'left',
+      parent: this.menuGroup,
+      onClick: () => {
+        this.setInputFocused(true);
+        this.onFocusTextInput();
+      },
+    });
+
+    this._registerButton({
+      id: 'ask_send',
+      label: 'Ask',
+      width: 0.125,
+      height: 0.054,
+      x: 0.112,
+      y: -0.068,
+      z: 0.004,
+      canvasW: 280,
+      canvasH: 120,
+      fontSize: 36,
+      parent: this.menuGroup,
+      onClick: () => {
+        if (this.draftText.trim()) {
+          this.onAskText(this.draftText.trim());
+          this.setDraftText('');
+          this.setMenuExpanded(false);
+        } else {
+          this.setInputFocused(true);
+          this.onFocusTextInput();
+        }
+      },
+    });
+
+    this._registerButton({
+      id: 'speak_aloud',
+      label: 'Speak',
+      width: 0.135,
+      height: 0.054,
+      x: 0.252,
+      y: -0.068,
+      z: 0.004,
+      canvasW: 300,
+      canvasH: 120,
+      fontSize: 36,
+      parent: this.menuGroup,
+      onClick: () => {
+        if (this.draftText.trim()) {
+          this.onSpeakAloud(this.draftText.trim());
+          this.setDraftText('');
+        } else {
+          this.togglePhrasesPanel();
+        }
+      },
+    });
+
+    this._registerButton({
+      id: 'phrases_toggle',
+      label: 'Phrases',
+      width: 0.145,
+      height: 0.054,
+      x: 0.402,
+      y: -0.068,
+      z: 0.004,
+      canvasW: 320,
+      canvasH: 120,
+      fontSize: 34,
+      parent: this.menuGroup,
+      onClick: () => this.togglePhrasesPanel(),
+    });
+  }
+
+  /**
+   * 3D Quick-Speak Phrases Panel (for instant Deaf/HoH spoken replies without typing).
+   */
+  _buildPhrasesPanel() {
+    this.phrasesGroup = new THREE.Group();
+    this.phrasesGroup.position.set(-0.56, -0.08, -1.34);
+    this.phrasesGroup.rotation.y = 0.22;
+    this.phrasesGroup.visible = false;
+    this.hudRoot.add(this.phrasesGroup);
+
+    const bgCanvas = document.createElement('canvas');
+    bgCanvas.width = 512;
+    bgCanvas.height = 512;
+    const ctx = bgCanvas.getContext('2d');
+    const pad = 12;
+    drawRoundRect(ctx, pad, pad, 512 - pad * 2, 512 - pad * 2, 32);
+    ctx.fillStyle = GLIMMER.surfacePanel;
+    ctx.fill();
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = GLIMMER.borderDefault;
+    ctx.stroke();
+
+    ctx.fillStyle = GLIMMER.text;
+    ctx.font = '800 30px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.fillText('SPEAK ALOUD', 256, 30);
+
+    const bgTex = new THREE.CanvasTexture(bgCanvas);
+    bgTex.colorSpace = THREE.SRGBColorSpace;
+    const bgMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.34, 0.34),
+      new THREE.MeshBasicMaterial({
+        map: bgTex,
+        transparent: true,
+        depthTest: false,
+        depthWrite: false,
+      })
+    );
+    bgMesh.position.set(0, 0, -0.005);
+    bgMesh.renderOrder = 1001;
+    this.phrasesGroup.add(bgMesh);
+
+    const phrases = [
+      { id: 'phr_excuse', label: 'Excuse me', spoken: 'Excuse me.' },
+      { id: 'phr_repeat', label: 'Please repeat', spoken: 'Could you please repeat that?' },
+      { id: 'phr_deaf', label: 'I am Deaf / HoH', spoken: 'Hi, I am Deaf or hard of hearing.' },
+      { id: 'phr_moment', label: 'One moment', spoken: 'Please give me just one moment.' },
+    ];
+
+    phrases.forEach((p, idx) => {
+      this._registerButton({
+        id: p.id,
+        label: p.label,
+        width: 0.28,
+        height: 0.052,
+        x: 0,
+        y: 0.088 - idx * 0.066,
+        z: 0.005,
+        canvasW: 520,
+        canvasH: 120,
+        fontSize: 34,
+        parent: this.phrasesGroup,
+        onClick: () => {
+          this.onSpeakAloud(p.spoken);
+          this.togglePhrasesPanel(false);
+        },
       });
     });
   }
@@ -441,11 +601,82 @@ export class AurallisionSpatialHud extends xb.Script {
       depthWrite: false,
     });
     this.historyMesh = new THREE.Mesh(geo, mat);
-    this.historyMesh.position.set(0.48, -0.02, -1.34);
+    this.historyMesh.position.set(0.56, -0.06, -1.34);
     this.historyMesh.rotation.y = -0.22;
     this.historyMesh.renderOrder = 1001;
     this.historyMesh.visible = false;
     this.hudRoot.add(this.historyMesh);
+  }
+
+  /**
+   * Upper-peripheral transient Alert Banner (hidden while calm so center & top stay open).
+   */
+  _buildAlertBanner() {
+    this.alertGroup = new THREE.Group();
+    this.alertGroup.position.set(0, 0.36, -1.36);
+    this.alertGroup.rotation.x = 0.08;
+    this.alertGroup.visible = false;
+    this.hudRoot.add(this.alertGroup);
+
+    this.alertCanvas = document.createElement('canvas');
+    this.alertCanvas.width = 1024;
+    this.alertCanvas.height = 190;
+    this.alertCtx = this.alertCanvas.getContext('2d');
+    this.alertTexture = new THREE.CanvasTexture(this.alertCanvas);
+    this.alertTexture.colorSpace = THREE.SRGBColorSpace;
+
+    const geo = new THREE.PlaneGeometry(0.88, 0.165);
+    const mat = new THREE.MeshBasicMaterial({
+      map: this.alertTexture,
+      transparent: true,
+      depthTest: false,
+      depthWrite: false,
+    });
+    this.alertMesh = new THREE.Mesh(geo, mat);
+    this.alertMesh.renderOrder = 1001;
+    this.alertGroup.add(this.alertMesh);
+
+    this.dismissButton = this._registerButton({
+      id: 'dismiss',
+      label: 'Dismiss',
+      width: 0.17,
+      height: 0.056,
+      x: 0.33,
+      y: 0.0,
+      z: 0.012,
+      parent: this.alertGroup,
+      onClick: () => {
+        this.dismissAlert();
+        this.onQuickDismiss();
+      },
+    });
+  }
+
+  /**
+   * Lower-peripheral Live Caption Ribbon (sits comfortably above the bottom status pill
+   * and shifts slightly up when the 3D menu is expanded so nothing ever overlaps!).
+   */
+  _buildCaptionRibbon() {
+    this.capCanvas = document.createElement('canvas');
+    this.capCanvas.width = 1024;
+    this.capCanvas.height = 136;
+    this.capCtx = this.capCanvas.getContext('2d');
+    this.capTexture = new THREE.CanvasTexture(this.capCanvas);
+    this.capTexture.colorSpace = THREE.SRGBColorSpace;
+
+    const geo = new THREE.PlaneGeometry(0.86, 0.112);
+    const mat = new THREE.MeshBasicMaterial({
+      map: this.capTexture,
+      transparent: true,
+      depthTest: false,
+      depthWrite: false,
+    });
+    this.capMesh = new THREE.Mesh(geo, mat);
+    this.capMesh.position.set(0, -0.34, -1.4);
+    this.capMesh.rotation.x = -0.1;
+    this.capMesh.renderOrder = 1000;
+    this.capMesh.visible = false;
+    this.hudRoot.add(this.capMesh);
   }
 
   _buildEdgeGlows() {
@@ -472,18 +703,16 @@ export class AurallisionSpatialHud extends xb.Script {
     this.edgeMeshes.behind = makeGlow(0.98, 0.026, 0, -0.52);
   }
 
-  _registerButton({ id, label, width, height, x, y, z, parent, onClick }) {
-    const btn = new GlimmerButton3D({ id, label, width, height, x, y, z, onClick });
-    parent.add(btn.mesh);
+  _registerButton(opts) {
+    const btn = new GlimmerButton3D(opts);
+    opts.parent.add(btn.mesh);
     this.buttons.push(btn);
-    this.buttonMap.set(id, btn);
+    this.buttonMap.set(opts.id, btn);
     return btn;
   }
 
-  /**
-   * Attaches desktop/mobile pointer raycasting to the XR Blocks WebGL canvas so
-   * 3D Glimmer buttons work identically via click, touch, and WebXR pinch/trigger.
-   */
+  // ---------- Unified Pointer & WebXR Raycasting ----------
+
   attachPointerEvents() {
     if (this._pointerAttached) return;
     const domEl = xb.core?.renderer?.domElement;
@@ -503,6 +732,8 @@ export class AurallisionSpatialHud extends xb.Script {
       if (hitBtn) {
         ev.stopPropagation();
         hitBtn.trigger();
+      } else if (this.inputFocused) {
+        this.setInputFocused(false);
       }
     });
   }
@@ -550,7 +781,6 @@ export class AurallisionSpatialHud extends xb.Script {
     if (btn) btn.setHovered(true);
   }
 
-  // WebXR controller / hand pinch interaction
   onSelectStart(event) {
     if (!this.hudRoot.visible) return;
     const hitBtn = this._raycastFromController(event?.target);
@@ -564,7 +794,60 @@ export class AurallisionSpatialHud extends xb.Script {
     }
   }
 
-  // ---------- State Updates ----------
+  // ---------- Expandable Menu & State Controls ----------
+
+  setMenuExpanded(expanded) {
+    this.menuExpanded = Boolean(expanded);
+    this.menuGroup.visible = this.menuExpanded;
+    this.menuToggleButton.setActive(this.menuExpanded);
+    this.menuToggleButton.setLabel(this.menuExpanded ? 'Close ▾' : 'Menu ▴');
+
+    if (!this.menuExpanded) {
+      this.setInputFocused(false);
+      this.togglePhrasesPanel(false);
+      this.showHistoryPanel = false;
+      this.historyMesh.visible = false;
+      const alertsBtn = this.buttonMap.get('alerts');
+      if (alertsBtn) alertsBtn.setActive(false);
+    }
+
+    // Shift live captions cleanly above the menu when expanded, or down low when collapsed
+    this.capMesh.position.y = this.menuExpanded ? -0.075 : -0.34;
+  }
+
+  toggleMenu() {
+    this.setMenuExpanded(!this.menuExpanded);
+  }
+
+  toggleHistoryPanel(forceState = null) {
+    this.showHistoryPanel =
+      forceState !== null ? Boolean(forceState) : !this.showHistoryPanel;
+    this.historyMesh.visible = this.showHistoryPanel;
+    const alertsBtn = this.buttonMap.get('alerts');
+    if (alertsBtn) alertsBtn.setActive(this.showHistoryPanel);
+    if (this.showHistoryPanel) this._renderHistoryPanel();
+  }
+
+  togglePhrasesPanel(forceState = null) {
+    this.showPhrasesPanel =
+      forceState !== null ? Boolean(forceState) : !this.showPhrasesPanel;
+    this.phrasesGroup.visible = this.showPhrasesPanel;
+    const btn = this.buttonMap.get('phrases_toggle');
+    if (btn) btn.setActive(this.showPhrasesPanel);
+  }
+
+  setDraftText(text) {
+    this.draftText = String(text || '');
+    const display = this.inputFocused ? `${this.draftText}|` : this.draftText;
+    this.textInputButton.setLabel(display);
+  }
+
+  setInputFocused(focused) {
+    this.inputFocused = Boolean(focused);
+    this.textInputButton.setActive(this.inputFocused);
+    const display = this.inputFocused ? `${this.draftText}|` : this.draftText;
+    this.textInputButton.setLabel(display);
+  }
 
   setProfile(profile) {
     this.profile = profile;
@@ -574,7 +857,7 @@ export class AurallisionSpatialHud extends xb.Script {
       quietBtn.setActive(on);
       quietBtn.setLabel(on ? 'Quiet: ON' : 'Quiet Shield');
     }
-    this._renderStatusIndicator();
+    this._updateStatusPillLabel();
     this._renderAlertBanner();
     this._renderCaptionRibbon();
   }
@@ -583,10 +866,9 @@ export class AurallisionSpatialHud extends xb.Script {
     this.hudRoot.visible = Boolean(visible);
     if (visible) {
       this.attachPointerEvents();
-      this._renderStatusIndicator();
+      this._updateStatusPillLabel();
       this._renderAlertBanner();
       this._renderCaptionRibbon();
-      if (this.showHistoryPanel) this._renderHistoryPanel();
     }
   }
 
@@ -609,7 +891,26 @@ export class AurallisionSpatialHud extends xb.Script {
       this.alertGroup.visible = false;
     }
 
-    this._renderStatusIndicator();
+    this._updateStatusPillLabel();
+  }
+
+  _updateStatusPillLabel() {
+    const stateLabel =
+      this.statusState === 'active'
+        ? '● GUARDIAN ACTIVE'
+        : this.statusState === 'paused'
+          ? '◐ PRIVACY PAUSED'
+          : this.statusState === 'offline'
+            ? '⚠ OFFLINE'
+            : this.statusState === 'connecting'
+              ? '◌ CONNECTING'
+              : '○ STANDBY';
+
+    const label = this.sensorSummary
+      ? `${stateLabel}  |  ${this.sensorSummary}`
+      : stateLabel;
+    this.statusButton.setLabel(label);
+    this.statusButton.setActive(this.statusState === 'offline');
   }
 
   showAlert(alert) {
@@ -633,14 +934,6 @@ export class AurallisionSpatialHud extends xb.Script {
     this._renderAlertBanner();
   }
 
-  toggleHistoryPanel() {
-    this.showHistoryPanel = !this.showHistoryPanel;
-    this.historyMesh.visible = this.showHistoryPanel;
-    const alertsBtn = this.buttonMap.get('alerts');
-    if (alertsBtn) alertsBtn.setActive(this.showHistoryPanel);
-    if (this.showHistoryPanel) this._renderHistoryPanel();
-  }
-
   setCaption(text) {
     this.currentCaption = String(text || '').trim();
     this.capMesh.visible = Boolean(
@@ -657,57 +950,7 @@ export class AurallisionSpatialHud extends xb.Script {
     }
   }
 
-  // ---------- Jetpack Glimmer Canvas Renderers ----------
-
-  _renderStatusIndicator() {
-    const ctx = this.statusCtx;
-    const w = this.statusCanvas.width;
-    const h = this.statusCanvas.height;
-    ctx.clearRect(0, 0, w, h);
-
-    const pad = 10;
-    const bw = w - pad * 2;
-    const bh = h - pad * 2;
-    const radius = bh / 2;
-
-    drawRoundRect(ctx, pad, pad, bw, bh, radius);
-    ctx.fillStyle = GLIMMER.surface;
-    ctx.fill();
-
-    drawRoundRect(ctx, pad + 5, pad + 5, bw - 10, bh - 10, Math.max(8, radius - 5));
-    ctx.lineWidth = 2;
-    ctx.strokeStyle = GLIMMER.borderInner;
-    ctx.stroke();
-
-    drawRoundRect(ctx, pad, pad, bw, bh, radius);
-    ctx.lineWidth = this.statusState === 'offline' ? 6 : 4;
-    ctx.strokeStyle =
-      this.statusState === 'offline' ? GLIMMER.borderFocus : GLIMMER.borderDefault;
-    ctx.stroke();
-
-    const stateLabel =
-      this.statusState === 'active'
-        ? '● GUARDIAN ACTIVE'
-        : this.statusState === 'paused'
-          ? '◐ PRIVACY PAUSED'
-          : this.statusState === 'offline'
-            ? '⚠ OFFLINE — RECONNECTING'
-            : this.statusState === 'connecting'
-              ? '◌ CONNECTING'
-              : '○ STANDBY';
-
-    const fullText = this.sensorSummary
-      ? `${stateLabel}   |   ${this.sensorSummary}`
-      : stateLabel;
-
-    ctx.fillStyle = GLIMMER.text;
-    ctx.font = '700 32px system-ui, -apple-system, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(fullText, w / 2, h / 2 + 2);
-
-    this.statusTexture.needsUpdate = true;
-  }
+  // ---------- Jetpack Glimmer Renderers ----------
 
   _renderAlertBanner() {
     const ctx = this.alertCtx;
@@ -731,7 +974,6 @@ export class AurallisionSpatialHud extends xb.Script {
     ctx.fillStyle = isCritical ? GLIMMER.surfaceAlertCritical : GLIMMER.surfaceAlert;
     ctx.fill();
 
-    // Double optical border for Tier 3 critical alerts
     if (isCritical) {
       drawRoundRect(ctx, pad + 10, pad + 10, bw - 20, bh - 20, 20);
       ctx.lineWidth = 3;
@@ -882,13 +1124,12 @@ export class AurallisionSpatialHud extends xb.Script {
     const cam = xb.core?.camera;
     if (!cam || !this.hudRoot.visible) return;
 
-    // Gentle head-locked follow so bottom-center indicator & 3D Glimmer dock stay comfortably anchored
     cam.getWorldPosition(this._targetPos);
     cam.getWorldQuaternion(this._targetQuat);
     this.hudRoot.position.lerp(this._targetPos, 0.22);
     this.hudRoot.quaternion.slerp(this._targetQuat, 0.18);
 
-    // WebXR controller hover highlight (Glimmer focus border widening)
+    // WebXR controller hover highlight
     const controllers = xb.core?.input?.controllers;
     if (Array.isArray(controllers) && controllers.length) {
       let hit = null;
@@ -899,14 +1140,12 @@ export class AurallisionSpatialHud extends xb.Script {
       if (hit) this._setHoveredButton(hit);
     }
 
-    // Expire active alert automatically
     const now = performance.now();
     if (this.currentAlert && now > this.alertExpiresAt) {
       this.dismissAlert();
       return;
     }
 
-    // Peripheral directional edge glows (pure white Glimmer light framing; steady when calmVisuals/reducedMotion)
     this._clearEdgeGlows();
     if (this.currentAlert && this.currentAlert.tier >= 2) {
       const calm = Boolean(this.profile?.calmVisuals || this.reducedMotion);
@@ -918,7 +1157,7 @@ export class AurallisionSpatialHud extends xb.Script {
       const dir = this.currentAlert.direction || 'front';
       const apply = (mesh) => {
         if (!mesh) return;
-        mesh.material.color.setHex(GLIMMER.glowTint[this.currentAlert.tier] || 0xffffff);
+        mesh.material.color.setHex(0xffffff);
         mesh.material.opacity = opacity;
       };
 

@@ -102,10 +102,12 @@ npx -y firebase-tools@latest deploy --only hosting,firestore,auth
 
 ## Controls & Shortcuts
 
-- **Pause / Resume Guardian:** `P` key, **Pause Guardian** button, or say `"Aurallision pause"`
-- **Toggle Quiet Shield:** `Q` key, **Quiet Shield** button, or say `"Quiet mode"`
-- **Dismiss Alert / Interrupt Speech:** `Space` or `Esc`, **Dismiss** button, XR pinch/select, or say `"Stop"`
-- **Open Setup & Key Vault:** `,` key or **Setup** button
+- **Expand / Collapse 3D Menu:** `M` key, or tap the offset bottom-center **Status Pill** / **`Menu ▴`** button in the XR scene
+- **Pause / Resume Guardian:** `P` key, **Pause** button inside 3D menu, or say `"Aurallision pause"`
+- **Toggle Quiet Shield:** `Q` key, **Quiet Shield** button inside 3D menu, or say `"Quiet mode"`
+- **Ask / Speak Aloud:** Tap the 3D **Ask / Speak** input or **Phrases** button inside the expandable 3D menu
+- **Dismiss Alert / Interrupt Speech:** `Space` or `Esc`, 3D **Dismiss** button, XR pinch/select, or say `"Stop"`
+- **Open Setup & Key Vault:** `,` key or **Setup** button inside the 3D menu
 
 ---
 

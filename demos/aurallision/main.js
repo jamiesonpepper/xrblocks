@@ -18,18 +18,17 @@ import { AurallisionSpatialHud } from './xr/aurallision-hud.js';
 
 let edgeGlowTimer = null;
 let xrInitialized = false;
-let inImmersiveXR = false;
 let currentProfile = createDefaultProfile(['deaf_hoh']);
 
 // Core Services
 const authVault = new AuthVaultService();
 const feedback = new FeedbackEngine();
 
-// DOM References (Setup Dialog + Minimal Corner Typing Pill + Screen Reader Live Regions)
+// DOM References (Setup Dialog + Offscreen Keyboard Bridge + Screen Reader Live Regions)
 const els = {
   video: document.getElementById('camera-feed'),
   setupOverlay: document.getElementById('setup-overlay'),
-  textCommandBar: document.getElementById('text-command-bar'),
+  xrKeyboardBridge: document.getElementById('xr-keyboard-bridge'),
   unauthPanel: document.getElementById('unauth-panel'),
   authPanel: document.getElementById('auth-panel'),
   vaultSection: document.getElementById('vault-section'),
@@ -63,8 +62,6 @@ const els = {
   launchBtn: document.getElementById('launch-btn'),
   closeSetupBtn: document.getElementById('close-setup-btn'),
   voiceGuideBtn: document.getElementById('voice-guide-btn'),
-  speakInput: document.getElementById('speak-input'),
-  speakAloudBtn: document.getElementById('speak-aloud-btn'),
   srUrgent: document.getElementById('sr-urgent'),
   srPolite: document.getElementById('sr-polite'),
   glowLeft: document.getElementById('glow-left'),
@@ -97,6 +94,20 @@ const spatialHud = new AurallisionSpatialHud({
   onQuickPrompt: (prompt) => {
     guardian.sendTextPrompt(prompt);
   },
+  onAskText: (text) => {
+    guardian.sendTextPrompt(text);
+    els.xrKeyboardBridge.value = '';
+    els.xrKeyboardBridge.blur();
+  },
+  onSpeakAloud: (text) => {
+    feedback.speakLocal(text, { force: true, interrupt: true });
+    els.xrKeyboardBridge.value = '';
+    els.xrKeyboardBridge.blur();
+  },
+  onFocusTextInput: () => {
+    els.xrKeyboardBridge.value = spatialHud.draftText || '';
+    els.xrKeyboardBridge.focus({ preventScroll: true });
+  },
 });
 
 // ---------- Unified XR Blocks Initialization ----------
@@ -110,25 +121,22 @@ async function initXRBlocks() {
     options.reticles.enabled = false;
     options.controllers.enabled = true;
     options.hands.enabled = true;
+    options.simulator.modeIndicator.enabled = false;
+    options.simulator.instructions.enabled = false;
+    options.simulator.handPosePanel.enabled = false;
     xb.add(spatialHud);
     await xb.init(options);
 
     spatialHud.attachPointerEvents();
 
-    // Sync WebXR session state for controller haptics & immersive HUD cleanliness
+    // Sync WebXR session state for controller haptics
     if (xb.core?.renderer?.xr) {
       xb.core.renderer.xr.addEventListener('sessionstart', () => {
-        inImmersiveXR = true;
         feedback.setXRSession(xb.core.renderer.xr.getSession());
-        els.textCommandBar.hidden = true;
         spatialHud.setActiveVisible(true);
       });
       xb.core.renderer.xr.addEventListener('sessionend', () => {
-        inImmersiveXR = false;
         feedback.setXRSession(null);
-        if (els.setupOverlay.hidden) {
-          els.textCommandBar.hidden = false;
-        }
       });
     }
   } catch (err) {
@@ -328,8 +336,8 @@ authVault.onChange(async (state) => {
   if (state.eventType === 'signing_out' || state.eventType === 'signed_out') {
     await guardian.stop();
     spatialHud.setActiveVisible(false);
+    spatialHud.setMenuExpanded(false);
     clearEdgeGlows();
-    els.textCommandBar.hidden = true;
     els.setupOverlay.hidden = false;
     els.unauthPanel.hidden = false;
     els.authPanel.hidden = true;
@@ -497,7 +505,7 @@ els.launchBtn.addEventListener('click', async () => {
     await initXRBlocks();
     els.setupOverlay.hidden = true;
     els.closeSetupBtn.hidden = false;
-    els.textCommandBar.hidden = inImmersiveXR;
+    spatialHud.setMenuExpanded(false);
     spatialHud.setActiveVisible(true);
 
     await guardian.start({
@@ -514,9 +522,6 @@ els.launchBtn.addEventListener('click', async () => {
 
 els.closeSetupBtn.addEventListener('click', () => {
   els.setupOverlay.hidden = true;
-  if (!inImmersiveXR) {
-    els.textCommandBar.hidden = false;
-  }
 });
 
 els.voiceGuideBtn.addEventListener('click', () => {
@@ -540,19 +545,31 @@ async function toggleQuietShield() {
   );
 }
 
-els.textCommandBar.addEventListener('submit', (e) => {
-  e.preventDefault();
-  const text = els.speakInput.value.trim();
-  if (!text) return;
-  guardian.sendTextPrompt(text);
-  els.speakInput.value = '';
+// Offscreen keyboard bridge -> mirrors keystrokes live into the 3D XR Glimmer input surface
+els.xrKeyboardBridge.addEventListener('input', () => {
+  spatialHud.setDraftText(els.xrKeyboardBridge.value);
 });
 
-els.speakAloudBtn.addEventListener('click', () => {
-  const text = els.speakInput.value.trim();
-  if (!text) return;
-  feedback.speakLocal(text, { force: true, interrupt: true });
-  els.speakInput.value = '';
+els.xrKeyboardBridge.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    const text = els.xrKeyboardBridge.value.trim();
+    if (text) {
+      guardian.sendTextPrompt(text);
+      els.xrKeyboardBridge.value = '';
+      spatialHud.setDraftText('');
+      spatialHud.setMenuExpanded(false);
+    }
+    els.xrKeyboardBridge.blur();
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    spatialHud.setInputFocused(false);
+    els.xrKeyboardBridge.blur();
+  }
+});
+
+els.xrKeyboardBridge.addEventListener('blur', () => {
+  spatialHud.setInputFocused(false);
 });
 
 // Keyboard shortcuts for desktop & assistive keyboards
@@ -567,6 +584,11 @@ window.addEventListener('keydown', (e) => {
     feedback.flushAudio();
     clearEdgeGlows();
     spatialHud.dismissAlert();
+    if (e.key === 'Escape' && spatialHud.menuExpanded) {
+      spatialHud.setMenuExpanded(false);
+    }
+  } else if (e.key.toLowerCase() === 'm' && els.setupOverlay.hidden) {
+    spatialHud.toggleMenu();
   } else if (e.key.toLowerCase() === 'p' && els.setupOverlay.hidden) {
     guardian.setPaused(!guardian.isPaused);
   } else if (e.key.toLowerCase() === 'q' && els.setupOverlay.hidden) {

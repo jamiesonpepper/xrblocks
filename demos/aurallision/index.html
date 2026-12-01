@@ -55,29 +55,14 @@
     <div id="sr-urgent" class="sr-only" aria-live="assertive" aria-atomic="true"></div>
     <div id="sr-polite" class="sr-only" aria-live="polite" aria-atomic="true"></div>
 
-    <!-- Minimal Corner Typing Pill (All Guardian controls & reassurance buttons render in 3D XR space) -->
-    <form
-      id="text-command-bar"
-      hidden
-      aria-label="Ask Aurallision or speak text aloud"
-    >
-      <label for="speak-input" class="sr-only">Ask Aurallision or type to speak aloud</label>
-      <input
-        id="speak-input"
-        type="text"
-        placeholder="Ask Aurallision or speak aloud..."
-        autocomplete="off"
-      />
-      <button type="submit" class="glimmer-btn compact">Ask</button>
-      <button
-        id="speak-aloud-btn"
-        type="button"
-        class="glimmer-btn compact"
-        title="Speak typed text aloud for nearby people"
-      >
-        Speak
-      </button>
-    </form>
+    <!-- Offscreen Keyboard Bridge (captures physical/mobile keyboard input for the 3D XR Ask/Speak field; zero visible 2D UI) -->
+    <input
+      id="xr-keyboard-bridge"
+      type="text"
+      class="sr-only"
+      autocomplete="off"
+      aria-label="Type to Ask Aurallision or Speak Aloud in 3D menu"
+    />
 
     <!-- Accessible Onboarding, Google Auth, Firestore Key Vault & Profile Modal (Jetpack Glimmer) -->
     <div
