@@ -1,8 +1,9 @@
 /**
  * main.js
  * Unified XR Blocks application entrypoint for Aurallision.
- * Runs the same XR Blocks scene, Gemini Live Guardian pipeline, and peripheral HUD
- * across WebXR passthrough headsets/AR glasses, desktop browsers, and mobile browsers.
+ * Renders Guardian controls, live reassurance chips, captions, alerts, and the
+ * offset bottom-center status indicator in 3D inside the XR scene using the
+ * Jetpack Glimmer aesthetic across WebXR headsets, desktop, and mobile browsers.
  */
 
 import * as xb from 'xrblocks';
@@ -15,33 +16,20 @@ import { FeedbackEngine } from './services/feedback-engine.js';
 import { GeminiLiveGuardian } from './services/gemini-live-guardian.js';
 import { AurallisionSpatialHud } from './xr/aurallision-hud.js';
 
-const DIRECTION_LABELS = {
-  left: '◀ LEFT',
-  right: 'RIGHT ▶',
-  front: '▲ AHEAD',
-  behind: '▼ BEHIND',
-  around: '◈ CHECK AROUND',
-  overhead: '▲ OVERHEAD',
-  none: '',
-};
-
-const alertLog = [];
-let alertHideTimer = null;
+let edgeGlowTimer = null;
 let xrInitialized = false;
+let inImmersiveXR = false;
 let currentProfile = createDefaultProfile(['deaf_hoh']);
 
 // Core Services
 const authVault = new AuthVaultService();
 const feedback = new FeedbackEngine();
-const spatialHud = new AurallisionSpatialHud({
-  onQuickDismiss: () => clearActiveAlertBanner(),
-});
 
-// DOM References
+// DOM References (Setup Dialog + Minimal Corner Typing Pill + Screen Reader Live Regions)
 const els = {
   video: document.getElementById('camera-feed'),
   setupOverlay: document.getElementById('setup-overlay'),
-  guardianHud: document.getElementById('guardian-hud'),
+  textCommandBar: document.getElementById('text-command-bar'),
   unauthPanel: document.getElementById('unauth-panel'),
   authPanel: document.getElementById('auth-panel'),
   vaultSection: document.getElementById('vault-section'),
@@ -75,24 +63,6 @@ const els = {
   launchBtn: document.getElementById('launch-btn'),
   closeSetupBtn: document.getElementById('close-setup-btn'),
   voiceGuideBtn: document.getElementById('voice-guide-btn'),
-  statusPill: document.getElementById('status-pill'),
-  statusLabel: document.getElementById('status-label'),
-  hudMeta: document.getElementById('hud-meta'),
-  pauseBtn: document.getElementById('pause-btn'),
-  quietBtn: document.getElementById('quiet-btn'),
-  logBtn: document.getElementById('log-btn'),
-  settingsBtn: document.getElementById('settings-btn'),
-  alertBanner: document.getElementById('alert-banner'),
-  alertMeta: document.getElementById('alert-meta'),
-  alertHeadline: document.getElementById('alert-headline'),
-  alertDetail: document.getElementById('alert-detail'),
-  dismissAlertBtn: document.getElementById('dismiss-alert-btn'),
-  alertLogDrawer: document.getElementById('alert-log-drawer'),
-  captionStrip: document.getElementById('caption-strip'),
-  captionEnvText: document.getElementById('caption-env-text'),
-  captionGuardian: document.getElementById('caption-guardian'),
-  captionGuardianText: document.getElementById('caption-guardian-text'),
-  speakForm: document.getElementById('speak-form'),
   speakInput: document.getElementById('speak-input'),
   speakAloudBtn: document.getElementById('speak-aloud-btn'),
   srUrgent: document.getElementById('sr-urgent'),
@@ -109,9 +79,29 @@ const guardian = new GeminiLiveGuardian({
   onEvent: handleGuardianEvent,
 });
 
+const spatialHud = new AurallisionSpatialHud({
+  onQuickDismiss: () => {
+    feedback.flushAudio();
+    clearEdgeGlows();
+  },
+  onTogglePause: () => {
+    guardian.setPaused(!guardian.isPaused);
+  },
+  onToggleQuiet: () => {
+    toggleQuietShield();
+  },
+  onOpenSetup: () => {
+    hydrateProfileForm(currentProfile);
+    els.setupOverlay.hidden = false;
+  },
+  onQuickPrompt: (prompt) => {
+    guardian.sendTextPrompt(prompt);
+  },
+});
+
 // ---------- Unified XR Blocks Initialization ----------
 
-function initXRBlocks() {
+async function initXRBlocks() {
   if (xrInitialized) return;
   xrInitialized = true;
 
@@ -121,16 +111,24 @@ function initXRBlocks() {
     options.controllers.enabled = true;
     options.hands.enabled = true;
     xb.add(spatialHud);
-    xb.init(options);
+    await xb.init(options);
 
-    // Expose WebXR session to FeedbackEngine for controller haptics when entering AR
+    spatialHud.attachPointerEvents();
+
+    // Sync WebXR session state for controller haptics & immersive HUD cleanliness
     if (xb.core?.renderer?.xr) {
       xb.core.renderer.xr.addEventListener('sessionstart', () => {
+        inImmersiveXR = true;
         feedback.setXRSession(xb.core.renderer.xr.getSession());
+        els.textCommandBar.hidden = true;
         spatialHud.setActiveVisible(true);
       });
       xb.core.renderer.xr.addEventListener('sessionend', () => {
+        inImmersiveXR = false;
         feedback.setXRSession(null);
+        if (els.setupOverlay.hidden) {
+          els.textCommandBar.hidden = false;
+        }
       });
     }
   } catch (err) {
@@ -144,11 +142,6 @@ function applyProfileToVisuals(profile) {
   currentProfile = normalizeProfile(profile);
   document.body.dataset.visualMode = currentProfile.visualMode;
   document.body.dataset.calmVisuals = String(currentProfile.calmVisuals);
-  els.captionStrip.hidden = !currentProfile.outputs.liveCaptions;
-  els.quietBtn.setAttribute('aria-pressed', String(currentProfile.quietShield));
-  els.quietBtn.textContent = currentProfile.quietShield
-    ? 'Quiet Shield: ON'
-    : 'Quiet Shield';
 
   feedback.setProfile(currentProfile);
   spatialHud.setProfile(currentProfile);
@@ -219,29 +212,23 @@ function setSetupFeedback(message, isError = false) {
   }
 }
 
-// ---------- Peripheral Alerts & Edge Glows ----------
+// ---------- Peripheral Edge Glows (Viewport Reinforcement) ----------
 
 function clearEdgeGlows() {
+  if (edgeGlowTimer) {
+    clearTimeout(edgeGlowTimer);
+    edgeGlowTimer = null;
+  }
   for (const el of [els.glowLeft, els.glowRight, els.glowFront, els.glowBehind]) {
     el.classList.remove('active');
   }
 }
 
-function triggerEdgeGlow(tier, direction) {
+function triggerEdgeGlow(tier, direction, autoClearMs = 5500) {
   clearEdgeGlows();
   if (!currentProfile.outputs.visualHud && tier !== 'offline') return;
 
-  const colorVar =
-    tier === 'offline'
-      ? 'var(--offline)'
-      : tier >= 3
-        ? 'var(--tier3)'
-        : 'var(--tier2)';
-
-  const activate = (el) => {
-    el.style.setProperty('--glow-color', colorVar);
-    el.classList.add('active');
-  };
+  const activate = (el) => el.classList.add('active');
 
   if (direction === 'left') activate(els.glowLeft);
   else if (direction === 'right') activate(els.glowRight);
@@ -253,86 +240,10 @@ function triggerEdgeGlow(tier, direction) {
   } else {
     activate(els.glowFront);
   }
-}
 
-function showAlertBanner(alert) {
-  if (alertHideTimer) clearTimeout(alertHideTimer);
-
-  const isOffline = alert.tier === 'offline';
-  els.alertBanner.dataset.tier = String(alert.tier);
-  const badge = isOffline
-    ? 'SAFETY FAIL-SAFE'
-    : alert.tier >= 3
-      ? 'CRITICAL HAZARD'
-      : alert.tier === 2
-        ? 'HEADS-UP'
-        : 'INFO';
-  const dirLabel = DIRECTION_LABELS[alert.direction] || '';
-  const latencyLabel = alert.latencyMs ? ` • ${alert.latencyMs}ms` : '';
-
-  els.alertMeta.textContent = `${badge} ${dirLabel}${latencyLabel}`.trim();
-  els.alertHeadline.textContent = alert.headline;
-  els.alertDetail.textContent = alert.detail || '';
-  els.alertBanner.hidden = false;
-
-  if (isOffline || alert.tier >= 3) {
-    els.srUrgent.textContent = `${alert.headline}. ${alert.detail || ''}`;
-  } else {
-    els.srPolite.textContent = `${alert.headline}. ${alert.detail || ''}`;
+  if (autoClearMs > 0) {
+    edgeGlowTimer = setTimeout(() => clearEdgeGlows(), autoClearMs);
   }
-
-  if (isOffline || alert.tier >= 2) {
-    triggerEdgeGlow(alert.tier, alert.direction || 'front');
-  }
-
-  if (!isOffline) {
-    alertLog.unshift(alert);
-    if (alertLog.length > 25) alertLog.pop();
-    renderAlertLog();
-
-    const holdMs = alert.tier >= 3 ? 6500 : 5000;
-    alertHideTimer = setTimeout(() => clearActiveAlertBanner(), holdMs);
-  }
-}
-
-function clearActiveAlertBanner() {
-  if (alertHideTimer) {
-    clearTimeout(alertHideTimer);
-    alertHideTimer = null;
-  }
-  els.alertBanner.hidden = true;
-  clearEdgeGlows();
-  spatialHud.dismissAlert();
-}
-
-function renderAlertLog() {
-  if (!alertLog.length) {
-    els.alertLogDrawer.innerHTML =
-      '<div class="hint-text">No alerts recorded yet in this session.</div>';
-    return;
-  }
-  els.alertLogDrawer.innerHTML = alertLog
-    .map((a) => {
-      const time = new Date(a.timestamp).toLocaleTimeString([], {
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-      });
-      const dir = DIRECTION_LABELS[a.direction] || '';
-      return `<div class="alert-log-item"><strong>[T${a.tier}] ${escapeHtml(
-        a.headline
-      )}</strong> ${escapeHtml(dir)} <span class="hint-text">${time}</span>${
-        a.detail ? `<div>${escapeHtml(a.detail)}</div>` : ''
-      }</div>`;
-    })
-    .join('');
-}
-
-function escapeHtml(str) {
-  return String(str || '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
 }
 
 // ---------- Guardian Event Router ----------
@@ -340,62 +251,45 @@ function escapeHtml(str) {
 function handleGuardianEvent(ev) {
   switch (ev.type) {
     case 'status': {
-      els.statusPill.dataset.state = ev.status;
-      const labels = {
-        idle: 'Guardian Standby',
-        connecting: 'Connecting to Gemini Live...',
-        active: 'Guardian Active',
-        paused: 'Privacy Paused',
-        offline: 'Guardian Offline — Not Monitoring',
-        error: 'Guardian Attention Needed',
-      };
-      els.statusLabel.textContent = labels[ev.status] || ev.status;
-
       const sensorSummary =
         ev.hasMic && ev.hasCam
-          ? `Mic + Camera (${ev.fps || 1} FPS)`
+          ? `Mic + Cam ${ev.fps || 1}fps`
           : ev.hasMic
-            ? 'Audio-Only (Camera off)'
+            ? 'Audio-Only'
             : ev.hasCam
-              ? 'Vision-Only (Mic off)'
-              : 'Sensors inactive';
-      els.hudMeta.textContent = `${sensorSummary} • ${ev.model || 'Gemini Live'}`;
+              ? 'Vision-Only'
+              : 'Sensors Off';
 
-      els.pauseBtn.setAttribute('aria-pressed', String(ev.status === 'paused'));
-      els.pauseBtn.textContent =
-        ev.status === 'paused' ? 'Resume Guardian' : 'Pause Guardian';
-
-      spatialHud.setStatus(ev.status, ev.detail);
+      spatialHud.setStatus(ev.status, ev.detail, sensorSummary);
 
       if (ev.status === 'offline') {
-        showAlertBanner({
-          tier: 'offline',
-          direction: 'around',
-          headline: 'GUARDIAN OFFLINE — NOT MONITORING',
-          detail: ev.detail || 'Attempting to reconnect automatically...',
-          timestamp: ev.timestamp,
-        });
-      } else if (ev.status === 'active' && els.alertBanner.dataset.tier === 'offline') {
-        clearActiveAlertBanner();
-        els.srPolite.textContent = 'Guardian restored and monitoring.';
+        els.srUrgent.textContent = 'Guardian offline. Not monitoring. Reconnecting automatically.';
+        triggerEdgeGlow('offline', 'around', 0);
+      } else if (ev.status === 'active') {
+        clearEdgeGlows();
+        els.srPolite.textContent = 'Guardian active.';
       }
       break;
     }
 
     case 'alert': {
       const { alert } = ev;
-      showAlertBanner(alert);
       spatialHud.showAlert(alert);
+
+      if (alert.tier >= 3) {
+        els.srUrgent.textContent = `${alert.headline}. ${alert.detail || ''}`;
+        triggerEdgeGlow(3, alert.direction || 'front', 6500);
+      } else if (alert.tier === 2) {
+        els.srPolite.textContent = `${alert.headline}. ${alert.detail || ''}`;
+        triggerEdgeGlow(2, alert.direction || 'front', 5000);
+      }
       break;
     }
 
     case 'caption': {
       if (ev.source === 'environment') {
-        els.captionEnvText.textContent = ev.text;
         spatialHud.setCaption(ev.text);
       } else {
-        els.captionGuardian.hidden = false;
-        els.captionGuardianText.textContent = ev.text;
         spatialHud.setCaption(`Aurallision: ${ev.text}`);
       }
       break;
@@ -403,8 +297,10 @@ function handleGuardianEvent(ev) {
 
     case 'sensor_warning':
     case 'error': {
-      showAlertBanner({
+      spatialHud.showAlert({
+        id: `sys_${ev.timestamp}`,
         tier: 2,
+        category: 'system',
         direction: 'front',
         headline: ev.type === 'error' ? 'Guardian Error' : 'Sensor Notice',
         detail: ev.message,
@@ -432,7 +328,8 @@ authVault.onChange(async (state) => {
   if (state.eventType === 'signing_out' || state.eventType === 'signed_out') {
     await guardian.stop();
     spatialHud.setActiveVisible(false);
-    els.guardianHud.hidden = true;
+    clearEdgeGlows();
+    els.textCommandBar.hidden = true;
     els.setupOverlay.hidden = false;
     els.unauthPanel.hidden = false;
     els.authPanel.hidden = true;
@@ -518,7 +415,6 @@ els.saveKeyBtn.addEventListener('click', async () => {
     setSetupFeedback(
       res.warning || 'Gemini API key saved securely to your personal Firestore vault.'
     );
-    // If Guardian is currently active, seamlessly reconnect with the rotated key
     if (guardian.status === 'active' || guardian.status === 'offline') {
       await guardian.start({
         apiKey: authVault.getGeminiApiKey(),
@@ -546,7 +442,6 @@ els.deleteKeyBtn.addEventListener('click', async () => {
   }
 });
 
-// Composable multi-select accessibility preset cards
 els.presetBtns.forEach((btn) => {
   btn.addEventListener('click', () => {
     const next = btn.getAttribute('aria-pressed') !== 'true';
@@ -599,10 +494,10 @@ els.launchBtn.addEventListener('click', async () => {
     await authVault.saveProfile(profile);
     applyProfileToVisuals(profile);
 
-    initXRBlocks();
+    await initXRBlocks();
     els.setupOverlay.hidden = true;
-    els.guardianHud.hidden = false;
     els.closeSetupBtn.hidden = false;
+    els.textCommandBar.hidden = inImmersiveXR;
     spatialHud.setActiveVisible(true);
 
     await guardian.start({
@@ -619,7 +514,9 @@ els.launchBtn.addEventListener('click', async () => {
 
 els.closeSetupBtn.addEventListener('click', () => {
   els.setupOverlay.hidden = true;
-  els.guardianHud.hidden = false;
+  if (!inImmersiveXR) {
+    els.textCommandBar.hidden = false;
+  }
 });
 
 els.voiceGuideBtn.addEventListener('click', () => {
@@ -627,10 +524,6 @@ els.voiceGuideBtn.addEventListener('click', () => {
     'Welcome to Aurallision. Step one: Sign in with your Google account. Step two: Paste and save your Gemini API key into your private Firestore vault. Step three: Choose Deaf or Hard of Hearing, Blind or Low Vision, or Neurodivergent presets, then activate Aurallision Guardian.',
     { force: true, interrupt: true }
   );
-});
-
-els.pauseBtn.addEventListener('click', () => {
-  guardian.setPaused(!guardian.isPaused);
 });
 
 async function toggleQuietShield() {
@@ -647,36 +540,7 @@ async function toggleQuietShield() {
   );
 }
 
-els.quietBtn.addEventListener('click', () => {
-  toggleQuietShield();
-});
-
-els.logBtn.addEventListener('click', () => {
-  const open = els.alertLogDrawer.hidden;
-  els.alertLogDrawer.hidden = !open;
-  els.logBtn.setAttribute('aria-expanded', String(open));
-});
-
-els.settingsBtn.addEventListener('click', () => {
-  hydrateProfileForm(currentProfile);
-  els.setupOverlay.hidden = false;
-});
-
-els.dismissAlertBtn.addEventListener('click', () => {
-  feedback.flushAudio();
-  clearActiveAlertBanner();
-});
-
-document.querySelectorAll('.quick-chip').forEach((chip) => {
-  chip.addEventListener('click', () => {
-    const prompt = chip.dataset.prompt;
-    if (prompt) {
-      guardian.sendTextPrompt(prompt);
-    }
-  });
-});
-
-els.speakForm.addEventListener('submit', (e) => {
+els.textCommandBar.addEventListener('submit', (e) => {
   e.preventDefault();
   const text = els.speakInput.value.trim();
   if (!text) return;
@@ -701,12 +565,14 @@ window.addEventListener('keydown', (e) => {
   }
   if (e.key === 'Escape' || e.key === ' ') {
     feedback.flushAudio();
-    clearActiveAlertBanner();
-  } else if (e.key.toLowerCase() === 'p' && !els.guardianHud.hidden) {
+    clearEdgeGlows();
+    spatialHud.dismissAlert();
+  } else if (e.key.toLowerCase() === 'p' && els.setupOverlay.hidden) {
     guardian.setPaused(!guardian.isPaused);
-  } else if (e.key.toLowerCase() === 'q' && !els.guardianHud.hidden) {
+  } else if (e.key.toLowerCase() === 'q' && els.setupOverlay.hidden) {
     toggleQuietShield();
-  } else if (e.key === ',' && !els.guardianHud.hidden) {
+  } else if (e.key === ',' && els.setupOverlay.hidden) {
+    hydrateProfileForm(currentProfile);
     els.setupOverlay.hidden = false;
   }
 });

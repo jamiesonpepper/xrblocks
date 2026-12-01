@@ -30,9 +30,9 @@ demos/aurallision/
 │   ├── gemini-live-guardian.js      # Sub-second Gemini Live WebSocket, 16 kHz PCM AudioWorklet, adaptive FPS, auto-reconnect
 │   └── feedback-engine.js           # Spatial stereo audio playback, urgency earcons, WebXR & mobile haptics, local TTS
 ├── xr/
-│   └── aurallision-hud.js           # Unified XR Blocks (`xb.Script`) peripheral 3D HUD & directional edge-glows
-├── index.html                       # Unified entry page, importmap, accessible onboarding & peripheral HUD
-├── styles.css                       # High-contrast, large-text, colorblind-safe & reduced-motion styling
+│   └── aurallision-hud.js           # Unified XR Blocks (`xb.Script`) Jetpack Glimmer 3D HUD, bottom-center status indicator & 3D interactive buttons
+├── index.html                       # Unified entry page, importmap & Jetpack Glimmer onboarding modal
+├── styles.css                       # Jetpack Glimmer styling (white outlines, semi-opaque dark surfaces, all-white fonts, reduced-motion)
 ├── main.js                          # Application controller wiring XR Blocks, Auth Vault, Guardian, and HUD
 ├── firebase-config.js               # Runtime loader for Firebase Hosting `/__/firebase/init.json` (zero hardcoded keys)
 ├── firebase.json.example            # Template for local `firebase.json` (gitignored)
