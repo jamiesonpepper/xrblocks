@@ -198,14 +198,31 @@ export class GeminiLiveGuardian {
 
     if (this.profile.sensors.camera) {
       try {
-        this.camStream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            facingMode: { ideal: 'environment' },
-            width: { ideal: 1280, max: 1280 },
-            height: { ideal: 720, max: 720 },
-          },
-          audio: false,
-        });
+        try {
+          this.camStream = await navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: { ideal: 'environment' },
+              width: { ideal: 1280 },
+              height: { ideal: 720 },
+            },
+            audio: false,
+          });
+        } catch (firstErr) {
+          // Retry with unconstrained default webcam on desktop if ideal constraints fail
+          if (
+            firstErr?.name === 'OverconstrainedError' ||
+            firstErr?.name === 'NotReadableError' ||
+            firstErr?.name === 'AbortError'
+          ) {
+            this.camStream = await navigator.mediaDevices.getUserMedia({
+              video: true,
+              audio: false,
+            });
+          } else {
+            throw firstErr;
+          }
+        }
+
         this.hasCam = true;
         if (this.videoEl) {
           this.videoEl.srcObject = this.camStream;
@@ -223,11 +240,15 @@ export class GeminiLiveGuardian {
           };
         });
       } catch (err) {
-        console.warn('[Guardian] Camera unavailable:', err?.name || err);
-        this._emit('sensor_warning', {
-          message:
-            'Camera permission denied — Guardian running in Audio-Only mode (visual hazards unavailable).',
-        });
+        const name = err?.name || 'Error';
+        console.warn('[Guardian] Camera unavailable:', name, err?.message || '');
+        const msg =
+          name === 'NotReadableError'
+            ? 'Camera is busy or locked by another app/tab — running in Audio-Only mode. Close other camera apps/tabs and re-activate to retry.'
+            : name === 'NotFoundError'
+              ? 'No camera detected on this device — Guardian running in Audio-Only mode.'
+              : 'Camera permission denied — Guardian running in Audio-Only mode (visual hazards unavailable).';
+        this._emit('sensor_warning', { message: msg });
       }
     }
   }

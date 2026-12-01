@@ -13,8 +13,8 @@ import {
   normalizeProfile,
 } from './services/profile-config.js';
 import { FeedbackEngine } from './services/feedback-engine.js';
-import { GeminiLiveGuardian } from './services/gemini-live-guardian.js';
-import { AurallisionSpatialHud } from './xr/aurallision-hud.js?v=3';
+import { GeminiLiveGuardian } from './services/gemini-live-guardian.js?v=4';
+import { AurallisionSpatialHud } from './xr/aurallision-hud.js?v=4';
 
 let edgeGlowTimer = null;
 let xrInitialized = false;
@@ -114,28 +114,35 @@ const spatialHud = new AurallisionSpatialHud({
 
 async function initXRBlocks() {
   if (xrInitialized) return;
-  xrInitialized = true;
 
   try {
     const options = new xb.Options();
-    options.reticles.enabled = false;
-    options.controllers.enabled = true;
-    options.hands.enabled = true;
-    options.simulator.modeIndicator.enabled = false;
-    options.simulator.instructions.enabled = false;
-    options.simulator.handPosePanel.enabled = false;
+    if (options.reticles) options.reticles.enabled = false;
+    if (options.controllers) options.controllers.enabled = true;
+    if (options.hands) options.hands.enabled = true;
+    if (options.simulator?.modeIndicator) {
+      options.simulator.modeIndicator.enabled = false;
+    }
+    if (options.simulator?.instructions) {
+      options.simulator.instructions.enabled = false;
+    }
+    if (options.simulator?.handPosePanel) {
+      options.simulator.handPosePanel.enabled = false;
+    }
     xb.add(spatialHud);
     await xb.init(options);
+    xrInitialized = true;
 
     spatialHud.attachPointerEvents();
 
     // Sync WebXR session state for controller haptics
-    if (xb.core?.renderer?.xr) {
-      xb.core.renderer.xr.addEventListener('sessionstart', () => {
-        feedback.setXRSession(xb.core.renderer.xr.getSession());
+    const xrManager = xb.core?.renderer?.xr;
+    if (xrManager) {
+      xrManager.addEventListener('sessionstart', () => {
+        feedback.setXRSession(xrManager.getSession());
         spatialHud.setActiveVisible(true);
       });
-      xb.core.renderer.xr.addEventListener('sessionend', () => {
+      xrManager.addEventListener('sessionend', () => {
         feedback.setXRSession(null);
       });
     }

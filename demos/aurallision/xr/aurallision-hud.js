@@ -711,11 +711,21 @@ export class AurallisionSpatialHud extends xb.Script {
     return btn;
   }
 
+  // Called by XR Blocks immediately after xb.init() creates core.renderer and core.camera
+  init() {
+    this.attachPointerEvents();
+  }
+
   // ---------- Unified Pointer & WebXR Raycasting ----------
 
   attachPointerEvents() {
     if (this._pointerAttached) return;
-    const domEl = xb.core?.renderer?.domElement;
+    let domEl = null;
+    try {
+      domEl = xb.core?.renderer?.domElement || null;
+    } catch {
+      return;
+    }
     if (!domEl) return;
     this._pointerAttached = true;
 
