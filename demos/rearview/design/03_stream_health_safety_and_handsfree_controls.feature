@@ -23,7 +23,7 @@ Feature: Frozen-Frame Safety Guardrails, Hands-Free 3D Controls, Hardware Privac
       | Mirror / Raw          | Flips horizontal mirror UV orientation                                           |
       | Rotate 90°            | Cycles 0° -> 90° -> 180° -> 270° physical camera mounting angle                  |
       | Dock / World Pin      | Cycles Top-Center -> Top-Left -> Top-Right -> Bottom-Right -> 6DoF World Pin     |
-      | Glance / Size         | Toggles Compact Glance Mode and cycles mirror size (Small / Medium / Large)      |
+      | Size (S / M / L)      | Cycles mirror window size (Small / Medium / Large)                               |
       | Privacy Shutter       | Stops the USB camera hardware stream immediately and blanks the mirror           |
 
   Scenario: Hardware-releasing Privacy Shutter and zero-network local privacy

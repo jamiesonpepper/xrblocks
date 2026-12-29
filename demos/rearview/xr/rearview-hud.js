@@ -6,7 +6,6 @@
  * - 6 User-Selectable Window Positions (`top-center`, `top-left`, `top-right`,
  *   `bottom-left`, `bottom-right` keeping central 60% sightline clear, plus
  *   6DoF `world-pin` room-anchored spatial window)
- * - Glance-to-Expand proximity halo (<0.35m / hover + 600ms hysteresis debounce)
  * - Collapsible 3D Jetpack Glimmer Anchor Pill + hands-free `Menu ▴` controls
  */
 
@@ -256,9 +255,6 @@ export class RearviewSpatialHud extends xb.Script {
     this.buttons = [];
     this.buttonMap = new Map();
     this.hoveredButton = null;
-    this._mirrorHovered = false;
-    this._glanceHoldUntilMs = 0;
-    this._currentGlanceScale = 1.0;
     this._worldAnchorInitialized = false;
 
     // Head-follow & raycasting scratch objects
@@ -466,52 +462,28 @@ export class RearviewSpatialHud extends xb.Script {
         }),
     });
 
-    // Row 3: Switch USB Camera, Glance Mode, Hide/Show Window, Privacy Shutter, Settings
+    // Row 3: Switch USB Camera, Hide/Show Window, Privacy Shutter, Setup / Auth
     const row3Y = -0.095;
     this._registerButton({
       id: 'switch_cam',
       label: 'Switch Cam',
-      width: 0.168,
+      width: 0.2,
       height: 0.05,
-      x: -0.34,
+      x: -0.315,
       y: row3Y,
       z: 0,
-      canvasW: 400,
-      canvasH: 124,
-      fontSize: 31,
       parent: this.menuGroup,
       onClick: () => this.onSwitchCamera(),
     });
 
     this._registerButton({
-      id: 'toggle_glance',
-      label: 'Glance: OFF',
-      width: 0.168,
-      height: 0.05,
-      x: -0.17,
-      y: row3Y,
-      z: 0,
-      canvasW: 400,
-      canvasH: 124,
-      fontSize: 31,
-      parent: this.menuGroup,
-      onClick: () =>
-        this.onPreferencesChange({
-          glanceMode: !this.preferences.glanceMode,
-        }),
-    });
-
-    this._registerButton({
       id: 'toggle_hide',
       label: 'Hide Mirror',
-      width: 0.168,
+      width: 0.2,
       height: 0.05,
-      x: 0.0,
+      x: -0.105,
       y: row3Y,
       z: 0,
-      canvasW: 400,
-      canvasH: 124,
-      fontSize: 31,
       parent: this.menuGroup,
       onClick: () => this.setMirrorHidden(!this.mirrorHidden),
     });
@@ -519,14 +491,11 @@ export class RearviewSpatialHud extends xb.Script {
     this._registerButton({
       id: 'privacy_shutter',
       label: 'Shutter',
-      width: 0.168,
+      width: 0.2,
       height: 0.05,
-      x: 0.17,
+      x: 0.105,
       y: row3Y,
       z: 0,
-      canvasW: 400,
-      canvasH: 124,
-      fontSize: 31,
       parent: this.menuGroup,
       onClick: () => this.onToggleShutter(),
     });
@@ -534,14 +503,11 @@ export class RearviewSpatialHud extends xb.Script {
     this._registerButton({
       id: 'open_settings',
       label: 'Setup / Auth',
-      width: 0.168,
+      width: 0.2,
       height: 0.05,
-      x: 0.34,
+      x: 0.315,
       y: row3Y,
       z: 0,
-      canvasW: 400,
-      canvasH: 124,
-      fontSize: 31,
       parent: this.menuGroup,
       onClick: () => this.onOpenSettings(),
     });
@@ -651,12 +617,6 @@ export class RearviewSpatialHud extends xb.Script {
     );
     dayBtn?.setActive(this.preferences.daylightBoost);
 
-    const glanceBtn = this.buttonMap.get('toggle_glance');
-    glanceBtn?.setLabel(
-      this.preferences.glanceMode ? 'Glance: ON' : 'Glance: OFF'
-    );
-    glanceBtn?.setActive(this.preferences.glanceMode);
-
     // Reparent between head-locked peripheral visor slot vs 6DoF world-pinned group
     if (pos === 'world-pin') {
       if (this.mirrorView.parent !== this.worldPinGroup) {
@@ -761,14 +721,13 @@ export class RearviewSpatialHud extends xb.Script {
     this._pointerAttached = true;
 
     domEl.addEventListener('pointermove', (ev) => {
-      const {button, hitsMirror} = this._raycastFromPointer(ev, domEl);
+      const button = this._raycastFromPointer(ev, domEl);
       this._setHoveredButton(button);
-      this._updateMirrorProximity(hitsMirror);
       domEl.style.cursor = button ? 'pointer' : '';
     });
 
     domEl.addEventListener('pointerdown', (ev) => {
-      const {button} = this._raycastFromPointer(ev, domEl);
+      const button = this._raycastFromPointer(ev, domEl);
       if (button) {
         ev.stopPropagation();
         button.trigger(this.isReducedMotion);
@@ -792,7 +751,7 @@ export class RearviewSpatialHud extends xb.Script {
 
   _raycastFromPointer(ev, domEl) {
     const cam = xb.core?.camera;
-    if (!cam) return {button: null, hitsMirror: false};
+    if (!cam) return null;
     const rect = domEl.getBoundingClientRect();
     this._pointerNdc.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
     this._pointerNdc.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
@@ -802,18 +761,11 @@ export class RearviewSpatialHud extends xb.Script {
       this._getVisibleButtonMeshes(),
       false
     );
-    const mirrorHits = this.mirrorView.visible
-      ? this._raycaster.intersectObject(this.mirrorView.videoMesh, false)
-      : [];
-
-    return {
-      button: btnHits.length ? btnHits[0].object.userData.glimmerButton : null,
-      hitsMirror: mirrorHits.length > 0,
-    };
+    return btnHits.length ? btnHits[0].object.userData.glimmerButton : null;
   }
 
   _raycastFromController(controller) {
-    if (!controller) return {button: null, hitsMirror: false};
+    if (!controller) return null;
     controller.updateMatrixWorld();
     this._tempMatrix.identity().extractRotation(controller.matrixWorld);
     this._rayOrigin.setFromMatrixPosition(controller.matrixWorld);
@@ -824,20 +776,7 @@ export class RearviewSpatialHud extends xb.Script {
       this._getVisibleButtonMeshes(),
       false
     );
-    const mirrorHits = this.mirrorView.visible
-      ? this._raycaster.intersectObject(this.mirrorView.videoMesh, false)
-      : [];
-
-    // Also check 3D hand/controller proximity halo (< 0.35m) to mirror
-    const mirrorWorldPos = new THREE.Vector3();
-    this.mirrorView.getWorldPosition(mirrorWorldPos);
-    const withinProximityHalo =
-      this._rayOrigin.distanceTo(mirrorWorldPos) < 0.35;
-
-    return {
-      button: btnHits.length ? btnHits[0].object.userData.glimmerButton : null,
-      hitsMirror: mirrorHits.length > 0 || withinProximityHalo,
-    };
+    return btnHits.length ? btnHits[0].object.userData.glimmerButton : null;
   }
 
   _setHoveredButton(btn) {
@@ -849,18 +788,8 @@ export class RearviewSpatialHud extends xb.Script {
     if (btn) btn.setHovered(true, this.isReducedMotion);
   }
 
-  _updateMirrorProximity(isNear) {
-    const now = performance.now();
-    if (isNear) {
-      this._mirrorHovered = true;
-      this._glanceHoldUntilMs = now + 600; // 600ms hysteresis grace period
-    } else if (this._mirrorHovered && now > this._glanceHoldUntilMs) {
-      this._mirrorHovered = false;
-    }
-  }
-
   onSelectStart(event) {
-    const {button} = this._raycastFromController(event?.target);
+    const button = this._raycastFromController(event?.target);
     if (button) {
       button.trigger(this.isReducedMotion);
     }
@@ -901,38 +830,15 @@ export class RearviewSpatialHud extends xb.Script {
       }
     }
 
-    // WebXR controller hover + proximity halo check
+    // WebXR controller hover highlight
     const controllers = xb.core?.input?.controllers;
     if (Array.isArray(controllers) && controllers.length) {
       let hitBtn = null;
-      let nearMirror = false;
       for (const ctrl of controllers) {
-        const res = this._raycastFromController(ctrl);
-        if (res.button && !hitBtn) hitBtn = res.button;
-        if (res.hitsMirror) nearMirror = true;
+        hitBtn = this._raycastFromController(ctrl);
+        if (hitBtn) break;
       }
       if (hitBtn) this._setHoveredButton(hitBtn);
-      this._updateMirrorProximity(nearMirror);
-    } else if (
-      this._mirrorHovered &&
-      performance.now() > this._glanceHoldUntilMs
-    ) {
-      this._mirrorHovered = false;
     }
-
-    // Glance-to-Expand scale interpolation (200ms smooth transition)
-    const targetScale = this.preferences.glanceMode
-      ? this._mirrorHovered
-        ? 1.06
-        : 0.68
-      : 1.0;
-
-    if (this.isReducedMotion) {
-      this._currentGlanceScale = targetScale;
-    } else {
-      this._currentGlanceScale +=
-        (targetScale - this._currentGlanceScale) * 0.22;
-    }
-    this.mirrorView.scale.setScalar(this._currentGlanceScale);
   }
 }

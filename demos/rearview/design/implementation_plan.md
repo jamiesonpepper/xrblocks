@@ -133,7 +133,7 @@ Task 1 (Firebase Templates, firebase-config.js & Strict Per-UID firestore.rules)
 
 #### Task 2: Implement `AuthPreferencesService` (Optional Google Sign-In & Per-UID Firestore Sync)
 
-**Description:** Build `demos/rearview/services/auth-preferences.js` handling Firebase Auth initialization (`GoogleAuthProvider`, `signInWithPopup` with `signInWithRedirect` fallback, `signOut`, `onAuthStateChanged`) and per-user Cloud Firestore persistence at `users/{uid}/settings/preferences` (`windowPosition`, `windowSize`, `mirrorHorizontal`, `rotationDeg`, `curvedPanel`, `glanceMode`, `daylightBoost`, `calmVisuals`, `preferredCameraLabel`, `worldAnchorOffset`), with debounced writes, schema validation, clean account-switch reset, and unauthenticated `localStorage` guest fallback.
+**Description:** Build `demos/rearview/services/auth-preferences.js` handling Firebase Auth initialization (`GoogleAuthProvider`, `signInWithPopup` with `signInWithRedirect` fallback, `signOut`, `onAuthStateChanged`) and per-user Cloud Firestore persistence at `users/{uid}/settings/preferences` (`windowPosition`, `windowSize`, `mirrorHorizontal`, `rotationDeg`, `curvedPanel`, `daylightBoost`, `calmVisuals`, `preferredCameraLabel`, `worldAnchorOffset`), with debounced writes, schema validation, clean account-switch reset, and unauthenticated `localStorage` guest fallback.
 
 **Acceptance criteria:**
 
@@ -221,7 +221,7 @@ Task 1 (Firebase Templates, firebase-config.js & Strict Per-UID firestore.rules)
 
 - **Selectable Window Position Picker (Pre-XR & In-XR 3D Glimmer Menu):** Choose between `Top-Center`, `Top-Left`, `Top-Right`, `Bottom-Left`, `Bottom-Right` (calibrated within XREAL Aura's `70°` FOV with `#000000` transparent surround and central 60% clear) or `World-Pin` (draggable 6DoF `xb.SpatialPanel` persisting `worldAnchorOffset`).
 - **Google Sign-In UI:** Pre-XR Jetpack Glimmer header card with official Google `"G"` Sign-In button, signed-in user pill + cloud sync indicator, `Sign out`, **"Connect USB Camera"** button, and live **MediaDevices Inspector**.
-- **Optical Mirror & Safety Shader:** Horizontal mirror flip (`MIRROR` default), `90°` rotation steps, Daylight Contrast Boost, Glance-to-Expand, Privacy Shutter, and `500 ms` desaturated `FROZEN` warning overlay.
+- **Optical Mirror & Safety Shader:** Horizontal mirror flip (`MIRROR` default), `90°` rotation steps, Daylight Contrast Boost, Privacy Shutter, and `500 ms` desaturated `FROZEN` warning overlay.
 
 **Acceptance criteria:**
 

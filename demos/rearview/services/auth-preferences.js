@@ -26,7 +26,6 @@ export const DEFAULT_PREFERENCES = Object.freeze({
   mirrorHorizontal: true,
   rotationDeg: 0,
   curvedPanel: false,
-  glanceMode: false,
   daylightBoost: false,
   calmVisuals: false,
   preferredCameraLabel: '',
@@ -69,10 +68,6 @@ export function normalizePreferences(raw = {}) {
       typeof src.curvedPanel === 'boolean'
         ? src.curvedPanel
         : DEFAULT_PREFERENCES.curvedPanel,
-    glanceMode:
-      typeof src.glanceMode === 'boolean'
-        ? src.glanceMode
-        : DEFAULT_PREFERENCES.glanceMode,
     daylightBoost:
       typeof src.daylightBoost === 'boolean'
         ? src.daylightBoost

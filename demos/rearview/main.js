@@ -14,16 +14,16 @@ import {
   AuthPreferencesService,
   ROTATION_DEGREES,
   WINDOW_POSITIONS,
-} from './services/auth-preferences.js';
+} from './services/auth-preferences.js?v=3';
 import {
   StreamHealthMonitor,
   StreamHealthState,
-} from './services/stream-health-monitor.js';
+} from './services/stream-health-monitor.js?v=3';
 import {
   UsbCameraManager,
   isExternalUsbDevice,
-} from './services/usb-camera-manager.js?v=2';
-import {RearviewSpatialHud} from './xr/rearview-hud.js?v=2';
+} from './services/usb-camera-manager.js?v=3';
+import {RearviewSpatialHud} from './xr/rearview-hud.js?v=3';
 
 const els = {
   video: document.getElementById('rearview-video-source'),
@@ -57,7 +57,6 @@ const els = {
   optMirror: document.getElementById('opt-mirror'),
   optCurved: document.getElementById('opt-curved'),
   optDaylight: document.getElementById('opt-daylight'),
-  optGlance: document.getElementById('opt-glance'),
   optCalm: document.getElementById('opt-calm'),
 };
 
@@ -162,7 +161,6 @@ function hydrateDomFromPreferences(prefs) {
   if (els.optMirror) els.optMirror.checked = prefs.mirrorHorizontal;
   if (els.optCurved) els.optCurved.checked = prefs.curvedPanel;
   if (els.optDaylight) els.optDaylight.checked = prefs.daylightBoost;
-  if (els.optGlance) els.optGlance.checked = prefs.glanceMode;
   if (els.optCalm) els.optCalm.checked = prefs.calmVisuals;
 
   cameraManager.setPreferredCameraLabel(prefs.preferredCameraLabel);
@@ -498,10 +496,6 @@ function bindUiEvents() {
 
   els.optDaylight?.addEventListener('change', (e) => {
     authPrefs.updatePreferences({daylightBoost: e.target.checked});
-  });
-
-  els.optGlance?.addEventListener('change', (e) => {
-    authPrefs.updatePreferences({glanceMode: e.target.checked});
   });
 
   els.optCalm?.addEventListener('change', (e) => {

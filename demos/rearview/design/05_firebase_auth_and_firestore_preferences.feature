@@ -29,7 +29,7 @@ Feature: Optional Google Authentication and Per-User Cloud Firestore Rearview Pr
 
   Scenario: Persisting user-selected Window Position and mirror display preferences per UID
     Given User Alice is signed in via Google Sign-In with UID "uid_alice_001"
-    When Alice changes her Rearview window position (e.g., from "top-center" to "top-right" or a custom 6DoF "world-pin" offset) or updates mirror flip, 90-degree mount rotation, window size, daylight boost, glance mode, calm visuals, or preferred USB camera label
+    When Alice changes her Rearview window position (e.g., from "top-center" to "top-right" or a custom 6DoF "world-pin" offset) or updates mirror flip, 90-degree mount rotation, window size, daylight boost, calm visuals, or preferred USB camera label
     Then Rearview should debounce and write the validated preferences document strictly to "users/uid_alice_001/settings/preferences"
     And include immutable ownership metadata "ownerUid: 'uid_alice_001'" and an "updatedAt" server timestamp
     And never write any video frames, camera snapshots, or raw media streams to Cloud Firestore

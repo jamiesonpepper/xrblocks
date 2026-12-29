@@ -44,10 +44,7 @@ Feature: XREAL Aura Optical See-Through HUD, True Rearview Mirror Flip, and Spat
     When the user activates "Recall to Visor"
     Then the mirror should smoothly return to their active peripheral Visor Dock slot
 
-  Scenario: Glance-to-Expand and outdoor brightness/contrast boost
-    Given the user enables "Compact Glance Mode" while walking or working
-    When no hand ray, controller pointer, or gaze reticle is near the mirror
-    Then the mirror should rest at a compact peripheral scale with subtle border luminance
-    When the user's pointer or gaze enters the mirror's proximity zone (< 0.35 m)
-    Then the mirror should expand smoothly over 200 ms and hold for a 600 ms hysteresis grace period after pointer exit
-    And the user should be able to toggle a "Daylight Contrast Boost" shader preset to maintain video clarity in bright ambient lighting
+  Scenario: Outdoor daylight contrast boost for optical see-through prisms
+    Given bright ambient lighting can reduce perceived contrast on optical see-through displays
+    When the user toggles "Daylight Contrast Boost" from the settings panel or 3D Glimmer menu
+    Then "RearviewMirrorView" should apply a GPU contrast and midtone boost preset to maintain clear rearview video visibility across all electrochromic dimming levels

@@ -20,7 +20,7 @@ It accesses any standard **UVC-compliant (USB Video Class) USB-C camera or webca
 2. **Optional Google Sign-In + Per-User Firestore Preferences (Matching `aurallision` & `homexr`):**
    - **Instant Guest Mode + Cloud Sync Option:** Users can immediately connect a USB camera and position the Rearview window without a forced login wall (backed locally by `localStorage`), or click **"Sign in with Google"** (featuring the Google `"G"` logo button matching `Aurallision` and `XRHome`) to persist and auto-restore preferences across devices and sessions.
    - **Strict Per-UID Isolation (`users/{uid}/settings/preferences`):** Protected by Cloud Firestore Security Rules ([`firestore.rules`](../firestore.rules)) enforcing verified Google Sign-In (`sign_in_provider == 'google.com'`), `request.auth.uid == uid`, immutable `ownerUid`, strict field whitelist/enum validation (`hasOnly`), and zero collection listing (`allow read, write: if false` default).
-   - **Persisted Preferences Schema:** Selected `windowPosition` (`top-center` | `top-left` | `top-right` | `bottom-left` | `bottom-right` | `world-pin`), `worldAnchorOffset` (`{x, y, z}`), `windowSize` (`small` | `medium` | `large`), `mirrorHorizontal` (`bool`), `rotationDeg` (`0` | `90` | `180` | `270`), `curvedPanel` (`bool`), `glanceMode` (`bool`), `daylightBoost` (`bool`), `calmVisuals` (`bool`), and `preferredCameraLabel` (`string`).
+   - **Persisted Preferences Schema:** Selected `windowPosition` (`top-center` | `top-left` | `top-right` | `bottom-left` | `bottom-right` | `world-pin`), `worldAnchorOffset` (`{x, y, z}`), `windowSize` (`small` | `medium` | `large`), `mirrorHorizontal` (`bool`), `rotationDeg` (`0` | `90` | `180` | `270`), `curvedPanel` (`bool`), `daylightBoost` (`bool`), `calmVisuals` (`bool`), and `preferredCameraLabel` (`string`).
 3. **Zero Hardcoded Keys or Project Secrets in Git:**
    - Runtime Firebase Web SDK config loads dynamically from Firebase Hosting's reserved `/__/firebase/init.json` endpoint via `firebase-config.js` (both live and in `firebase emulators:start --only hosting`).
    - Local `.firebaserc` and `firebase.json` are excluded via `demos/rearview/.gitignore`, with reusable `.firebaserc.example` and `firebase.json.example` templates tracked in Git.
@@ -140,7 +140,6 @@ export const DEFAULT_PREFERENCES = Object.freeze({
   mirrorHorizontal: true,
   rotationDeg: 0,
   curvedPanel: false,
-  glanceMode: false,
   daylightBoost: false,
   calmVisuals: false,
   preferredCameraLabel: '',

@@ -15,7 +15,7 @@ rules_version = '2';
 //   Purpose: Per-user Rearview spatial window position, optical mirror
 //            orientation, HUD ergonomics, and USB UVC camera preference
 //            (never listable, never readable cross-user).
-//   Required Fields (12):
+//   Required Fields (11):
 //     - ownerUid:             string (required, 1..128 chars, must equal {uid}
 //                             & request.auth.uid, IMMUTABLE)
 //     - windowPosition:       string (required, enum: 'top-center' | 'top-left' |
@@ -25,7 +25,6 @@ rules_version = '2';
 //     - mirrorHorizontal:     bool   (required) - optical horizontal mirror flip
 //     - rotationDeg:          int    (required, enum: 0 | 90 | 180 | 270)
 //     - curvedPanel:          bool   (required) - curved vs flat spatial mirror
-//     - glanceMode:           bool   (required) - glance-to-expand peripheral mode
 //     - daylightBoost:        bool   (required) - high-contrast outdoor shader boost
 //     - calmVisuals:          bool   (required) - reduced motion / calm HUD chrome
 //     - preferredCameraLabel: string (required, 0..128 chars) - USB hardware label
@@ -137,7 +136,6 @@ service cloud.firestore {
           'mirrorHorizontal',
           'rotationDeg',
           'curvedPanel',
-          'glanceMode',
           'daylightBoost',
           'calmVisuals',
           'preferredCameraLabel',
@@ -152,7 +150,6 @@ service cloud.firestore {
           'mirrorHorizontal',
           'rotationDeg',
           'curvedPanel',
-          'glanceMode',
           'daylightBoost',
           'calmVisuals',
           'preferredCameraLabel',
@@ -175,7 +172,6 @@ service cloud.firestore {
         && data.rotationDeg is int
         && data.rotationDeg in [0, 90, 180, 270]
         && data.curvedPanel is bool
-        && data.glanceMode is bool
         && data.daylightBoost is bool
         && data.calmVisuals is bool
         && data.preferredCameraLabel is string
