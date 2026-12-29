@@ -1,0 +1,221 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — Rearview (XR Blocks)
+// ===============================================================
+//
+// This security rules file enforces strict per-user isolation for
+// Google Sign-In authenticated users (`sign_in_provider == 'google.com'`).
+// Zero video frames, camera snapshots, or raw media are ever stored in
+// Cloud Firestore — only lightweight per-user spatial window layout and
+// optical mirror preferences. All other paths, collection listings, and
+// top-level `users/{uid}` documents are denied by default.
+//
+// Document Path: users/{uid}/settings/preferences
+//   Purpose: Per-user Rearview spatial window position, optical mirror
+//            orientation, HUD ergonomics, and USB UVC camera preference
+//            (never listable, never readable cross-user).
+//   Required Fields (12):
+//     - ownerUid:             string (required, 1..128 chars, must equal {uid}
+//                             & request.auth.uid, IMMUTABLE)
+//     - windowPosition:       string (required, enum: 'top-center' | 'top-left' |
+//                             'top-right' | 'bottom-left' | 'bottom-right' |
+//                             'world-pin')
+//     - windowSize:           string (required, enum: 'small' | 'medium' | 'large')
+//     - mirrorHorizontal:     bool   (required) - optical horizontal mirror flip
+//     - rotationDeg:          int    (required, enum: 0 | 90 | 180 | 270)
+//     - curvedPanel:          bool   (required) - curved vs flat spatial mirror
+//     - glanceMode:           bool   (required) - glance-to-expand peripheral mode
+//     - daylightBoost:        bool   (required) - high-contrast outdoor shader boost
+//     - calmVisuals:          bool   (required) - reduced motion / calm HUD chrome
+//     - preferredCameraLabel: string (required, 0..128 chars) - USB hardware label
+//     - worldAnchorOffset:    map    (required, exact keys ['x', 'y', 'z'], each
+//                             finite int|float in [-10, 10] meters)
+//     - updatedAt:            timestamp (required, must equal request.time /
+//                             serverTimestamp on create and update)
+//   Optional Fields (1):
+//     - createdAt:            timestamp (optional on create; if present on create
+//                             must equal request.time; IMMUTABLE on update)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Require verified Firebase Authentication exclusively via Google Sign-In
+    // (rejects unauthenticated, anonymous, email/password, and custom providers).
+    function isAuthenticated() {
+      return request.auth != null
+        && request.auth.uid is string
+        && request.auth.uid.size() > 0
+        && 'firebase' in request.auth.token
+        && request.auth.token.firebase is map
+        && 'sign_in_provider' in request.auth.token.firebase
+        && request.auth.token.firebase.sign_in_provider == 'google.com';
+    }
+
+    // Check if the authenticated Google user matches the path's {uid}.
+    function isOwner(uid) {
+      return isAuthenticated() && request.auth.uid == uid;
+    }
+
+    // Check if the authenticated Google user matches the existing document's ownerUid.
+    function isDocOwner() {
+      return isAuthenticated()
+        && resource != null
+        && 'ownerUid' in resource.data
+        && resource.data.ownerUid is string
+        && resource.data.ownerUid == request.auth.uid;
+    }
+
+    // Verify ownerUid in incoming data matches both the path {uid} and caller UID.
+    function uidUnchanged(data, uid) {
+      return 'ownerUid' in data
+        && data.ownerUid is string
+        && data.ownerUid.size() > 0
+        && data.ownerUid.size() <= 128
+        && data.ownerUid == uid
+        && data.ownerUid == request.auth.uid;
+    }
+
+    // Ensure ownerUid is not modified on update.
+    function uidNotModified() {
+      return resource != null
+        && 'ownerUid' in resource.data
+        && 'ownerUid' in request.resource.data
+        && request.resource.data.ownerUid == resource.data.ownerUid;
+    }
+
+    // Validate that the document contains only allowed keys (blocks schema pollution).
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    // Validate that all required keys exist on the document.
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    // Ensure none of the listed immutable fields were added, removed, or modified on update.
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate a single 6DoF world-anchor offset coordinate in meters [-10, 10],
+    // rejecting NaN, +/-Infinity (via finite range bounds), and non-numeric types.
+    function isValidAnchorCoord(coord) {
+      return (coord is int || coord is float)
+        && !math.isNaN(coord)
+        && coord >= -10
+        && coord <= 10;
+    }
+
+    // Validate worldAnchorOffset map with exact keys ['x', 'y', 'z'] and bounded numbers.
+    function isValidWorldAnchorOffset(offset) {
+      return offset is map
+        && offset.keys().hasAll(['x', 'y', 'z'])
+        && offset.keys().hasOnly(['x', 'y', 'z'])
+        && isValidAnchorCoord(offset.x)
+        && isValidAnchorCoord(offset.y)
+        && isValidAnchorCoord(offset.z);
+    }
+
+    // ===============================================================
+    // Domain Validators (Called in BOTH create and update rules)
+    // ===============================================================
+
+    // Validate users/{uid}/settings/preferences document schema & constraints.
+    function isValidRearviewPreferences(data, uid) {
+      return hasOnlyAllowedFields(data, [
+          'ownerUid',
+          'windowPosition',
+          'windowSize',
+          'mirrorHorizontal',
+          'rotationDeg',
+          'curvedPanel',
+          'glanceMode',
+          'daylightBoost',
+          'calmVisuals',
+          'preferredCameraLabel',
+          'worldAnchorOffset',
+          'updatedAt',
+          'createdAt'
+        ])
+        && hasRequiredFields(data, [
+          'ownerUid',
+          'windowPosition',
+          'windowSize',
+          'mirrorHorizontal',
+          'rotationDeg',
+          'curvedPanel',
+          'glanceMode',
+          'daylightBoost',
+          'calmVisuals',
+          'preferredCameraLabel',
+          'worldAnchorOffset',
+          'updatedAt'
+        ])
+        && uidUnchanged(data, uid)
+        && data.windowPosition is string
+        && data.windowPosition in [
+          'top-center',
+          'top-left',
+          'top-right',
+          'bottom-left',
+          'bottom-right',
+          'world-pin'
+        ]
+        && data.windowSize is string
+        && data.windowSize in ['small', 'medium', 'large']
+        && data.mirrorHorizontal is bool
+        && data.rotationDeg is int
+        && data.rotationDeg in [0, 90, 180, 270]
+        && data.curvedPanel is bool
+        && data.glanceMode is bool
+        && data.daylightBoost is bool
+        && data.calmVisuals is bool
+        && data.preferredCameraLabel is string
+        && data.preferredCameraLabel.size() >= 0
+        && data.preferredCameraLabel.size() <= 128
+        && isValidWorldAnchorOffset(data.worldAnchorOffset)
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time
+        && (!('createdAt' in data) || data.createdAt is timestamp);
+    }
+
+    // ===============================================================
+    // Collection & Document Rules
+    // ===============================================================
+
+    // Explicitly deny all read (get/list) and write operations on top-level users/{uid}.
+    match /users/{uid} {
+      allow read, write: if false;
+
+      // Per-user Rearview spatial layout & USB camera preferences:
+      // users/{uid}/settings/preferences
+      match /settings/preferences {
+        allow get: if isOwner(uid) && (resource == null || isDocOwner());
+        allow list: if false;
+        allow create: if isOwner(uid)
+          && isValidRearviewPreferences(request.resource.data, uid)
+          && (!('createdAt' in request.resource.data)
+              || request.resource.data.createdAt == request.time);
+        allow update: if isOwner(uid)
+          && isDocOwner()
+          && uidNotModified()
+          && isValidRearviewPreferences(request.resource.data, uid)
+          && areImmutableFieldsUnchanged(['ownerUid', 'createdAt']);
+        allow delete: if isOwner(uid) && isDocOwner();
+      }
+    }
+
+    // Explicit default deny-all rule for every other path in Firestore.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,0 +1,68 @@
+{
+  "auth": {
+    "providers": {
+      "googleSignIn": {
+        "oAuthBrandDisplayName": "Rearview XR",
+        "supportEmail": "<your-support-email>",
+        "authorizedRedirectUris": [
+          "https://<your-firebase-project-id>.firebaseapp.com/__/auth/handler",
+          "https://<your-firebase-project-id>.web.app/__/auth/handler",
+          "http://localhost:8080",
+          "http://localhost:5000"
+        ]
+      }
+    }
+  },
+  "firestore": {
+    "database": "(default)",
+    "location": "us-central1",
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json"
+  },
+  "hosting": {
+    "public": ".",
+    "cleanUrls": true,
+    "headers": [
+      {
+        "source": "**",
+        "headers": [
+          {
+            "key": "Permissions-Policy",
+            "value": "camera=(self), xr-spatial-tracking=(self)"
+          },
+          {
+            "key": "X-Content-Type-Options",
+            "value": "nosniff"
+          },
+          {
+            "key": "Referrer-Policy",
+            "value": "strict-origin-when-cross-origin"
+          }
+        ]
+      },
+      {
+        "source": "**/*.@(html|js|css)",
+        "headers": [
+          {
+            "key": "Cache-Control",
+            "value": "no-cache, no-store, must-revalidate"
+          }
+        ]
+      }
+    ],
+    "ignore": [
+      "firebase.json",
+      "firebase.json.example",
+      ".firebaserc",
+      ".firebaserc.example",
+      ".gitignore",
+      "firestore.rules",
+      "firestore.indexes.json",
+      "README.md",
+      "design/**",
+      "tests/**",
+      "**/.*",
+      "**/node_modules/**"
+    ]
+  }
+}

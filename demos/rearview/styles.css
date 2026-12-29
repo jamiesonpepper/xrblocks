@@ -1,0 +1,415 @@
+/**
+ * styles.css
+ * Jetpack Glimmer visual system tuned for XREAL Aura (Sony Micro-OLED additive
+ * see-through optics where #000000 emits zero light) and WebXR browsers.
+ */
+
+:root {
+  color-scheme: dark;
+  --glimmer-bg: #000000;
+  --glimmer-surface: rgba(14, 16, 20, 0.82);
+  --glimmer-surface-elevated: rgba(18, 21, 28, 0.94);
+  --glimmer-hover: rgba(38, 44, 56, 0.92);
+  --glimmer-active: rgba(58, 68, 86, 0.96);
+  --glimmer-border: rgba(255, 255, 255, 0.78);
+  --glimmer-border-subtle: rgba(255, 255, 255, 0.24);
+  --glimmer-warn: #ffb83d;
+  --glimmer-live: #7ef29d;
+  --glimmer-text: #ffffff;
+  --glimmer-text-muted: rgba(255, 255, 255, 0.76);
+  --glimmer-radius-pill: 999px;
+  --glimmer-radius-card: 18px;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background-color: var(--glimmer-bg);
+  color: var(--glimmer-text);
+  font-family:
+    system-ui,
+    -apple-system,
+    BlinkMacSystemFont,
+    'Segoe UI',
+    Roboto,
+    sans-serif;
+  overflow: hidden;
+}
+
+/* Visually hidden utility keeping elements in the accessibility tree */
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}
+
+/* High-contrast keyboard focus ring */
+:where(button, select, input, summary, a:any-link):focus-visible {
+  outline: 3px solid #ffffff;
+  outline-offset: 3px;
+}
+
+/* Compact single-row persistent top bar (< 12% viewport height) */
+.top-bar {
+  position: fixed;
+  top: 0.6rem;
+  left: 0.75rem;
+  right: 0.75rem;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  padding: 0.45rem 0.85rem;
+  background: var(--glimmer-surface);
+  border: 1.5px solid var(--glimmer-border);
+  border-radius: var(--glimmer-radius-pill);
+  backdrop-filter: blur(10px);
+}
+
+body[data-xr-presenting='true'] .top-bar {
+  display: none;
+}
+
+.brand-cluster {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  min-width: 0;
+}
+
+.brand-title {
+  margin: 0;
+  font-size: 0.98rem;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.22rem 0.65rem;
+  border-radius: var(--glimmer-radius-pill);
+  border: 1px solid var(--glimmer-border-subtle);
+  font-size: 0.78rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.status-pill[data-state='live'] {
+  border-color: var(--glimmer-live);
+  color: var(--glimmer-live);
+}
+
+.status-pill[data-state='stale'],
+.status-pill[data-state='disconnected'],
+.status-pill[data-state='error'] {
+  border-color: var(--glimmer-warn);
+  color: var(--glimmer-warn);
+}
+
+.bar-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+/* Jetpack Glimmer buttons & selects (min 36px target, 44px on coarse pointers) */
+.glimmer-btn,
+.glimmer-select {
+  min-block-size: 36px;
+  min-inline-size: 36px;
+  padding: 0.35rem 0.85rem;
+  background: var(--glimmer-surface);
+  color: var(--glimmer-text);
+  border: 1.5px solid var(--glimmer-border);
+  border-radius: var(--glimmer-radius-pill);
+  font-size: 0.84rem;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    transform 120ms ease;
+}
+
+.glimmer-btn:hover,
+.glimmer-select:hover {
+  background: var(--glimmer-hover);
+}
+
+.glimmer-btn[aria-pressed='true'],
+.glimmer-btn.primary {
+  background: var(--glimmer-active);
+  border-width: 2px;
+}
+
+.glimmer-btn.compact {
+  min-block-size: 32px;
+  padding: 0.25rem 0.7rem;
+  font-size: 0.8rem;
+}
+
+.glimmer-btn.full-width {
+  width: 100%;
+}
+
+.google-icon {
+  flex-shrink: 0;
+}
+
+.glimmer-select.expand {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+@media (pointer: coarse) {
+  .glimmer-btn,
+  .glimmer-select {
+    min-block-size: 44px;
+    padding-inline: 1rem;
+  }
+}
+
+/* Non-modal diagnostic toast */
+.diagnostic-banner {
+  position: fixed;
+  bottom: 4.6rem;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 25;
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  max-width: min(92vw, 680px);
+  padding: 0.55rem 0.95rem;
+  background: rgba(20, 16, 10, 0.92);
+  border: 1.5px solid var(--glimmer-warn);
+  border-radius: var(--glimmer-radius-pill);
+  font-size: 0.84rem;
+}
+
+.diagnostic-banner[hidden] {
+  display: none !important;
+}
+
+/* Native Modal Dialog */
+.glimmer-dialog {
+  width: min(94vw, 620px);
+  max-height: 86vh;
+  padding: 0;
+  background: var(--glimmer-surface-elevated);
+  color: var(--glimmer-text);
+  border: 2px solid #ffffff;
+  border-radius: var(--glimmer-radius-card);
+  box-shadow: 0 22px 60px rgba(0, 0, 0, 0.85);
+}
+
+.glimmer-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.65);
+  backdrop-filter: blur(3px);
+}
+
+.dialog-inner {
+  padding: 1.15rem 1.25rem;
+  overflow-y: auto;
+  max-height: 84vh;
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.dialog-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.dialog-header h2 {
+  margin: 0;
+  font-size: 1.12rem;
+}
+
+.dialog-section {
+  padding: 0.85rem 0.95rem;
+  border: 1px solid var(--glimmer-border-subtle);
+  border-radius: 14px;
+  background: rgba(10, 12, 16, 0.7);
+}
+
+.dialog-section h3 {
+  margin: 0 0 0.5rem;
+  font-size: 0.94rem;
+}
+
+.section-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.5rem;
+}
+
+.section-header-row h3 {
+  margin: 0;
+}
+
+.chip {
+  padding: 0.18rem 0.6rem;
+  border-radius: var(--glimmer-radius-pill);
+  border: 1px solid var(--glimmer-border-subtle);
+  font-size: 0.75rem;
+  font-weight: 700;
+}
+
+.auth-profile-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.auth-profile-row[hidden] {
+  display: none !important;
+}
+
+.auth-user-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.muted-text,
+.hint-text {
+  color: var(--glimmer-text-muted);
+  font-size: 0.81rem;
+  line-height: 1.4;
+  margin: 0.45rem 0 0;
+}
+
+.feedback-text {
+  margin: 0.45rem 0 0;
+  font-size: 0.81rem;
+  color: var(--glimmer-warn);
+}
+
+.position-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.45rem;
+  margin-top: 0.55rem;
+}
+
+.field-row,
+.field-col {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.field-row label,
+.field-col label {
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+
+.inline-control-group {
+  display: flex;
+  gap: 0.45rem;
+}
+
+.inspector-list {
+  margin: 0.65rem 0 0;
+  padding-left: 1.15rem;
+  font-size: 0.81rem;
+  color: var(--glimmer-text-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.help-details {
+  margin-top: 0.6rem;
+  font-size: 0.82rem;
+}
+
+.help-details summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.65rem;
+  margin-bottom: 0.7rem;
+}
+
+.checkbox-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.45rem 0.75rem;
+}
+
+.check-item {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.83rem;
+}
+
+.check-item input[type='checkbox'] {
+  width: 18px;
+  height: 18px;
+  accent-color: #ffffff;
+}
+
+@media (max-width: 720px) {
+  .top-bar {
+    flex-wrap: wrap;
+    border-radius: 16px;
+  }
+
+  .position-grid,
+  .form-grid,
+  .checkbox-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}
+
+body[data-calm-visuals='true'] *,
+body[data-calm-visuals='true'] *::before,
+body[data-calm-visuals='true'] *::after {
+  transition-duration: 0.01ms !important;
+}

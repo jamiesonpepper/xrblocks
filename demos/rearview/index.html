@@ -1,0 +1,383 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
+    />
+    <title>Rearview — WebXR USB Camera Spatial Mirror | XR Blocks</title>
+    <meta
+      http-equiv="Cache-Control"
+      content="no-cache, no-store, must-revalidate"
+    />
+    <meta http-equiv="Pragma" content="no-cache" />
+    <meta http-equiv="Expires" content="0" />
+    <link rel="stylesheet" href="styles.css?v=1" />
+    <script>
+      window.litDisableBundleWarning = true;
+    </script>
+    <script type="importmap">
+      {
+        "imports": {
+          "firebase/app": "https://www.gstatic.com/firebasejs/11.6.0/firebase-app.js",
+          "firebase/auth": "https://www.gstatic.com/firebasejs/11.6.0/firebase-auth.js",
+          "firebase/firestore": "https://www.gstatic.com/firebasejs/11.6.0/firebase-firestore.js",
+          "three": "https://cdn.jsdelivr.net/npm/three@0.182.0/build/three.module.js",
+          "three/": "https://cdn.jsdelivr.net/npm/three@0.182.0/",
+          "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.182.0/examples/jsm/",
+          "troika-three-text": "https://cdn.jsdelivr.net/gh/protectwise/troika@028b81cf308f0f22e5aa8e78196be56ec1997af5/packages/troika-three-text/src/index.js",
+          "troika-three-utils": "https://cdn.jsdelivr.net/gh/protectwise/troika@v0.52.4/packages/troika-three-utils/src/index.js",
+          "troika-worker-utils": "https://cdn.jsdelivr.net/gh/protectwise/troika@v0.52.4/packages/troika-worker-utils/src/index.js",
+          "bidi-js": "https://esm.sh/bidi-js@%5E1.0.2?target=es2022",
+          "webgl-sdf-generator": "https://esm.sh/webgl-sdf-generator@1.1.1/es2022/webgl-sdf-generator.mjs",
+          "lit": "https://esm.sh/lit@3.3.1",
+          "lit/": "https://esm.sh/lit@3.3.1/",
+          "@dimforge/rapier3d-simd-compat": "https://cdn.skypack.dev/@dimforge/rapier3d-simd-compat@0.17.0",
+          "xrblocks": "https://cdn.jsdelivr.net/gh/google/xrblocks@build/xrblocks.js",
+          "xrblocks/addons/": "https://cdn.jsdelivr.net/gh/google/xrblocks@build/addons/",
+          "@pmndrs/uikit": "https://cdn.jsdelivr.net/npm/@pmndrs/uikit@1.0.64/dist/index.min.js",
+          "@pmndrs/uikit-pub-sub": "https://cdn.jsdelivr.net/npm/@pmndrs/uikit-pub-sub@1.0.64/dist/index.min.js",
+          "@pmndrs/msdfonts": "https://cdn.jsdelivr.net/npm/@pmndrs/msdfonts@1.0.64/dist/index.min.js",
+          "@preact/signals-core": "https://cdn.jsdelivr.net/npm/@preact/signals-core@1.14.0/dist/signals-core.mjs",
+          "yoga-layout/load": "https://cdn.jsdelivr.net/npm/yoga-layout@3.2.1/dist/src/load.js"
+        }
+      }
+    </script>
+  </head>
+
+  <body data-calm-visuals="false">
+    <!-- Hidden video sink feeding the GPU RearviewMirrorView texture -->
+    <video
+      id="rearview-video-source"
+      class="visually-hidden"
+      autoplay
+      playsinline
+      muted
+      aria-hidden="true"
+    ></video>
+
+    <!-- Centralized Screen Reader Live Regions -->
+    <div
+      id="sr-urgent"
+      class="visually-hidden"
+      aria-live="assertive"
+      aria-atomic="true"
+    ></div>
+    <div
+      id="sr-polite"
+      class="visually-hidden"
+      aria-live="polite"
+      aria-atomic="true"
+    ></div>
+
+    <!-- Compact Single-Row Persistent Top Bar (<12% viewport height, non-blocking) -->
+    <header class="top-bar">
+      <div class="brand-cluster">
+        <h1 class="brand-title">Rearview</h1>
+        <span id="health-badge" class="status-pill" data-state="idle">
+          Idle · Connect USB
+        </span>
+      </div>
+
+      <div class="bar-controls">
+        <button id="connect-usb-btn" type="button" class="glimmer-btn primary">
+          Connect USB Camera
+        </button>
+
+        <label for="quick-position-select" class="visually-hidden">
+          Window position
+        </label>
+        <select id="quick-position-select" class="glimmer-select">
+          <option value="top-center">Pos: Top-Center</option>
+          <option value="top-left">Pos: Top-Left</option>
+          <option value="top-right">Pos: Top-Right</option>
+          <option value="bottom-left">Pos: Bottom-Left</option>
+          <option value="bottom-right">Pos: Bottom-Right</option>
+          <option value="world-pin">Pos: World Pin (6DoF)</option>
+        </select>
+
+        <button
+          id="quick-mirror-btn"
+          type="button"
+          class="glimmer-btn"
+          aria-pressed="true"
+        >
+          Mirror: ON
+        </button>
+
+        <button
+          id="quick-shutter-btn"
+          type="button"
+          class="glimmer-btn"
+          aria-pressed="false"
+        >
+          Shutter
+        </button>
+
+        <button
+          id="open-settings-btn"
+          type="button"
+          class="glimmer-btn"
+          aria-haspopup="dialog"
+        >
+          Setup &amp; Sync
+        </button>
+      </div>
+    </header>
+
+    <main id="xr-viewport-anchor" aria-label="Rearview 3D WebXR spatial canvas">
+      <!-- Non-modal compact diagnostic toast banner when needed -->
+      <div id="diagnostic-banner" class="diagnostic-banner" hidden>
+        <span id="diagnostic-text"></span>
+        <button id="retry-camera-btn" type="button" class="glimmer-btn compact">
+          Retry Camera
+        </button>
+      </div>
+    </main>
+
+    <!-- Native Modal Dialog with Light-Dismiss (closedby="any" + JS fallback) -->
+    <dialog
+      id="settings-dialog"
+      class="glimmer-dialog"
+      closedby="any"
+      aria-labelledby="settings-dialog-title"
+    >
+      <div class="dialog-inner">
+        <div class="dialog-header">
+          <h2 id="settings-dialog-title">
+            Rearview Setup, Position &amp; Sync
+          </h2>
+          <button
+            id="close-settings-btn"
+            type="button"
+            class="glimmer-btn compact"
+          >
+            Close
+          </button>
+        </div>
+
+        <!-- Section 1: Optional Firebase Google Sign-In & Per-UID Firestore Sync -->
+        <section class="dialog-section" aria-labelledby="auth-section-heading">
+          <div class="section-header-row">
+            <h3 id="auth-section-heading">
+              1. Cloud Preference Sync (Optional)
+            </h3>
+            <span id="sync-status-chip" class="chip">Guest (Local)</span>
+          </div>
+
+          <div id="unauth-panel">
+            <button
+              id="google-signin-btn"
+              type="button"
+              class="glimmer-btn primary full-width google-btn"
+            >
+              <svg
+                width="18"
+                height="18"
+                viewBox="0 0 18 18"
+                aria-hidden="true"
+                class="google-icon"
+              >
+                <path
+                  fill="#4285F4"
+                  d="M17.64 9.2c0-.637-.057-1.251-.164-1.84H9v3.481h4.844c-.209 1.125-.843 2.078-1.796 2.717v2.258h2.908c1.702-1.567 2.684-3.874 2.684-6.616z"
+                />
+                <path
+                  fill="#34A853"
+                  d="M9 18c2.43 0 4.467-.806 5.956-2.184l-2.908-2.258c-.806.54-1.837.86-3.048.86-2.344 0-4.328-1.584-5.036-3.711H.957v2.332A8.997 8.997 0 0 0 9 18z"
+                />
+                <path
+                  fill="#FBBC05"
+                  d="M3.964 10.707c-.18-.54-.282-1.117-.282-1.707s.102-1.167.282-1.707V4.961H.957A8.996 8.996 0 0 0 0 9c0 1.452.348 2.827.957 4.039l3.007-2.332z"
+                />
+                <path
+                  fill="#EA4335"
+                  d="M9 3.58c1.321 0 2.508.454 3.44 1.345l2.582-2.58C13.463.891 11.426 0 9 0A8.997 8.997 0 0 0 .957 4.961L3.964 7.293C4.672 5.166 6.656 3.58 9 3.58z"
+                />
+              </svg>
+              <span>Sign in with Google</span>
+            </button>
+            <p class="hint-text">
+              Sign in to save your window position, mirror settings, and
+              preferred USB camera under your isolated Google UID in Cloud
+              Firestore. Guest mode works immediately without signing in.
+            </p>
+          </div>
+
+          <div id="auth-panel" class="auth-profile-row" hidden>
+            <div class="auth-user-meta">
+              <strong id="user-display-name">Signed In</strong>
+              <span id="user-email" class="muted-text"></span>
+            </div>
+            <button id="signout-btn" type="button" class="glimmer-btn compact">
+              Sign out
+            </button>
+          </div>
+          <p id="auth-feedback" class="feedback-text" hidden></p>
+        </section>
+
+        <!-- Section 2: Window Position Selector -->
+        <section class="dialog-section" aria-labelledby="pos-section-heading">
+          <h3 id="pos-section-heading">
+            2. Spatial Window Position (XREAL Aura 70° FOV)
+          </h3>
+          <p id="pos-hint" class="hint-text">
+            Peripheral Visor slots keep the central 60% forward sightline clear.
+          </p>
+          <div
+            class="position-grid"
+            role="group"
+            aria-labelledby="pos-section-heading"
+            aria-describedby="pos-hint"
+          >
+            <button
+              type="button"
+              class="glimmer-btn pos-option"
+              data-window-pos="top-left"
+              aria-pressed="false"
+            >
+              ↖ Top-Left
+            </button>
+            <button
+              type="button"
+              class="glimmer-btn pos-option"
+              data-window-pos="top-center"
+              aria-pressed="true"
+            >
+              ▲ Top-Center
+            </button>
+            <button
+              type="button"
+              class="glimmer-btn pos-option"
+              data-window-pos="top-right"
+              aria-pressed="false"
+            >
+              ↗ Top-Right
+            </button>
+            <button
+              type="button"
+              class="glimmer-btn pos-option"
+              data-window-pos="bottom-left"
+              aria-pressed="false"
+            >
+              ↙ Bottom-Left
+            </button>
+            <button
+              type="button"
+              class="glimmer-btn pos-option"
+              data-window-pos="bottom-right"
+              aria-pressed="false"
+            >
+              ↘ Bottom-Right
+            </button>
+            <button
+              type="button"
+              class="glimmer-btn pos-option"
+              data-window-pos="world-pin"
+              aria-pressed="false"
+            >
+              ◈ World Pin (6DoF)
+            </button>
+          </div>
+        </section>
+
+        <!-- Section 3: USB-C UVC Camera & MediaDevices Inspector -->
+        <section class="dialog-section" aria-labelledby="cam-section-heading">
+          <h3 id="cam-section-heading">
+            3. USB-C UVC Camera &amp; ChromeXR Inspector
+          </h3>
+          <div class="field-row">
+            <label for="camera-select">Enumerated Video Input</label>
+            <div class="inline-control-group">
+              <select id="camera-select" class="glimmer-select expand">
+                <option value="">Tap "Prompt &amp; Scan USB" first</option>
+              </select>
+              <button
+                id="scan-usb-btn"
+                type="button"
+                class="glimmer-btn compact"
+              >
+                Prompt &amp; Scan USB
+              </button>
+            </div>
+          </div>
+
+          <ul id="device-inspector-list" class="inspector-list">
+            <li>No cameras enumerated yet — grant browser camera prompt.</li>
+          </ul>
+
+          <details class="help-details">
+            <summary>USB-C UVC &amp; XREAL Aura Compatibility Notes</summary>
+            <p class="hint-text">
+              Rearview uses standard W3C
+              <code>navigator.mediaDevices</code> prompts with zero proprietary
+              protocols. Ensure your camera is UVC-compliant (USB Video Class
+              <code>0x0E</code>) over a data-capable USB-C connection and
+              exposed by the OS External Camera HAL in ChromeXR.
+            </p>
+          </details>
+        </section>
+
+        <!-- Section 4: Optical Mirror & Display Preferences -->
+        <section
+          class="dialog-section"
+          aria-labelledby="optics-section-heading"
+        >
+          <h3 id="optics-section-heading">4. Mirror Optics &amp; Ergonomics</h3>
+          <div class="form-grid">
+            <div class="field-col">
+              <label for="rotation-select">Physical Mount Rotation</label>
+              <select id="rotation-select" class="glimmer-select">
+                <option value="0">0° (Standard Landscape)</option>
+                <option value="90">90° (Side Clip)</option>
+                <option value="180">180° (Inverted Mount)</option>
+                <option value="270">270° (Opposite Side Clip)</option>
+              </select>
+            </div>
+
+            <div class="field-col">
+              <label for="size-select">Spatial Mirror Size</label>
+              <select id="size-select" class="glimmer-select">
+                <option value="small">Small (Compact Peripheral)</option>
+                <option value="medium">Medium (Balanced Default)</option>
+                <option value="large">Large (Detailed Inspection)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="checkbox-grid">
+            <div class="check-item">
+              <input id="opt-mirror" type="checkbox" checked />
+              <label for="opt-mirror">
+                Horizontal Mirror (Left-shoulder = Left-side)
+              </label>
+            </div>
+            <div class="check-item">
+              <input id="opt-curved" type="checkbox" />
+              <label for="opt-curved">Curved Spatial Screen</label>
+            </div>
+            <div class="check-item">
+              <input id="opt-daylight" type="checkbox" />
+              <label for="opt-daylight">
+                Daylight Contrast Boost (Outdoor Optics)
+              </label>
+            </div>
+            <div class="check-item">
+              <input id="opt-glance" type="checkbox" />
+              <label for="opt-glance">
+                Glance-to-Expand (&lt;0.35m Proximity)
+              </label>
+            </div>
+            <div class="check-item">
+              <input id="opt-calm" type="checkbox" />
+              <label for="opt-calm">Calm Visuals (Reduced Motion)</label>
+            </div>
+          </div>
+        </section>
+      </div>
+    </dialog>
+
+    <script type="module" src="main.js?v=1"></script>
+  </body>
+</html>

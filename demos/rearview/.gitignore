@@ -1,0 +1,8 @@
+# Local Firebase CLI project configuration (kept locally for deploys, never committed)
+.firebaserc
+firebase.json
+
+# Local Firebase CLI cache & logs
+.firebase/
+firebase-debug.log
+firebase-debug.*.log
