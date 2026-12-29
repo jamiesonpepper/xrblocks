@@ -13,8 +13,8 @@ rules_version = '2';
 //
 // Document Path: users/{uid}/settings/preferences
 //   Purpose: Per-user Rearview spatial window position, optical mirror
-//            orientation, HUD ergonomics, and USB UVC camera preference
-//            (never listable, never readable cross-user).
+//            orientation, HUD ergonomics, and VDO.Ninja WebRTC stream link
+//            preference (never listable, never readable cross-user).
 //   Required Fields (11):
 //     - ownerUid:             string (required, 1..128 chars, must equal {uid}
 //                             & request.auth.uid, IMMUTABLE)
@@ -27,7 +27,8 @@ rules_version = '2';
 //     - curvedPanel:          bool   (required) - curved vs flat spatial mirror
 //     - daylightBoost:        bool   (required) - high-contrast outdoor shader boost
 //     - calmVisuals:          bool   (required) - reduced motion / calm HUD chrome
-//     - preferredCameraLabel: string (required, 0..128 chars) - USB hardware label
+//     - vdoNinjaLink:         string (required, 0..256 chars) - user's saved
+//                             VDO.Ninja view link or stream ID
 //     - worldAnchorOffset:    map    (required, exact keys ['x', 'y', 'z'], each
 //                             finite int|float in [-10, 10] meters)
 //     - updatedAt:            timestamp (required, must equal request.time /
@@ -138,7 +139,7 @@ service cloud.firestore {
           'curvedPanel',
           'daylightBoost',
           'calmVisuals',
-          'preferredCameraLabel',
+          'vdoNinjaLink',
           'worldAnchorOffset',
           'updatedAt',
           'createdAt'
@@ -152,7 +153,7 @@ service cloud.firestore {
           'curvedPanel',
           'daylightBoost',
           'calmVisuals',
-          'preferredCameraLabel',
+          'vdoNinjaLink',
           'worldAnchorOffset',
           'updatedAt'
         ])
@@ -174,9 +175,9 @@ service cloud.firestore {
         && data.curvedPanel is bool
         && data.daylightBoost is bool
         && data.calmVisuals is bool
-        && data.preferredCameraLabel is string
-        && data.preferredCameraLabel.size() >= 0
-        && data.preferredCameraLabel.size() <= 128
+        && data.vdoNinjaLink is string
+        && data.vdoNinjaLink.size() >= 0
+        && data.vdoNinjaLink.size() <= 256
         && isValidWorldAnchorOffset(data.worldAnchorOffset)
         && data.updatedAt is timestamp
         && data.updatedAt == request.time
@@ -191,7 +192,7 @@ service cloud.firestore {
     match /users/{uid} {
       allow read, write: if false;
 
-      // Per-user Rearview spatial layout & USB camera preferences:
+      // Per-user Rearview spatial layout & VDO.Ninja stream link preferences:
       // users/{uid}/settings/preferences
       match /settings/preferences {
         allow get: if isOwner(uid) && (resource == null || isDocOwner());

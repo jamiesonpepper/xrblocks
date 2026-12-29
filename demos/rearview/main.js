@@ -1,9 +1,12 @@
 /**
  * main.js
  * Unified XR Blocks application controller for Rearview:
- * - Connects standard USB-C UVC cameras via W3C browser permission prompts
- * - Syncs selectable Window Position & optical mirror preferences per Google
- *   UID in Cloud Firestore (with instant unauthenticated guest fallback)
+ * - Prompts for a VDO.Ninja View Link, Room Link, or bare Stream ID on the
+ *   initial screen and ingests remote WebRTC video tracks directly via
+ *   `@vdoninja/sdk` (`VDONinjaSDK` with `salt: 'vdo.ninja'`, zero `<iframe>`)
+ * - Syncs selectable Window Position, optical mirror preferences, and
+ *   password-stripped `vdoNinjaLink` per Google UID in Cloud Firestore (with
+ *   instant unauthenticated `localStorage` guest fallback)
  * - Runs a 500ms frozen-frame safety watchdog across XREAL Aura (ChromeXR),
  *   WebXR passthrough headsets, and desktop browsers
  */
@@ -14,30 +17,48 @@ import {
   AuthPreferencesService,
   ROTATION_DEGREES,
   WINDOW_POSITIONS,
-} from './services/auth-preferences.js?v=3';
+} from './services/auth-preferences.js?v=4';
 import {
   StreamHealthMonitor,
   StreamHealthState,
-} from './services/stream-health-monitor.js?v=3';
+} from './services/stream-health-monitor.js?v=4';
 import {
-  UsbCameraManager,
-  isExternalUsbDevice,
-} from './services/usb-camera-manager.js?v=3';
-import {RearviewSpatialHud} from './xr/rearview-hud.js?v=3';
+  VdoNinjaStreamManager,
+  parseVdoNinjaInput,
+} from './services/vdo-ninja-manager.js?v=4';
+import {RearviewSpatialHud} from './xr/rearview-hud.js?v=4';
 
 const els = {
   video: document.getElementById('rearview-video-source'),
   srUrgent: document.getElementById('sr-urgent'),
   srPolite: document.getElementById('sr-polite'),
   healthBadge: document.getElementById('health-badge'),
-  connectUsbBtn: document.getElementById('connect-usb-btn'),
+  changeLinkBtn: document.getElementById('change-link-btn'),
   quickPositionSelect: document.getElementById('quick-position-select'),
   quickMirrorBtn: document.getElementById('quick-mirror-btn'),
   quickShutterBtn: document.getElementById('quick-shutter-btn'),
   openSettingsBtn: document.getElementById('open-settings-btn'),
+
+  // Initial Screen VDO.Ninja Prompt
+  initialPromptOverlay: document.getElementById('initial-prompt-overlay'),
+  initialVdoForm: document.getElementById('initial-vdo-form'),
+  initialVdoLink: document.getElementById('initial-vdo-link'),
+  initialVdoError: document.getElementById('initial-vdo-error'),
+  initialVdoErrorText: document.getElementById('initial-vdo-error-text'),
+  initialVdoPassword: document.getElementById('initial-vdo-password'),
+  toggleInitialPwdBtn: document.getElementById('toggle-initial-pwd-btn'),
+  initialPositionSelect: document.getElementById('initial-position-select'),
+  initialConnectBtn: document.getElementById('initial-connect-btn'),
+  initialDismissBtn: document.getElementById('initial-dismiss-btn'),
+  initialGoogleSigninBtn: document.getElementById('initial-google-signin-btn'),
+  initialUserChip: document.getElementById('initial-user-chip'),
+
+  // Diagnostic Toast
   diagnosticBanner: document.getElementById('diagnostic-banner'),
   diagnosticText: document.getElementById('diagnostic-text'),
-  retryCameraBtn: document.getElementById('retry-camera-btn'),
+  retryStreamBtn: document.getElementById('retry-stream-btn'),
+
+  // Settings & Cloud Sync Dialog
   settingsDialog: document.getElementById('settings-dialog'),
   closeSettingsBtn: document.getElementById('close-settings-btn'),
   syncStatusChip: document.getElementById('sync-status-chip'),
@@ -49,9 +70,17 @@ const els = {
   userEmail: document.getElementById('user-email'),
   authFeedback: document.getElementById('auth-feedback'),
   posButtons: Array.from(document.querySelectorAll('.pos-option')),
-  cameraSelect: document.getElementById('camera-select'),
-  scanUsbBtn: document.getElementById('scan-usb-btn'),
-  deviceInspectorList: document.getElementById('device-inspector-list'),
+
+  // Dialog Section 3: VDO.Ninja Stream & Active Feeds
+  dialogVdoForm: document.getElementById('dialog-vdo-form'),
+  dialogVdoLink: document.getElementById('dialog-vdo-link'),
+  dialogVdoError: document.getElementById('dialog-vdo-error'),
+  dialogVdoErrorText: document.getElementById('dialog-vdo-error-text'),
+  dialogVdoPassword: document.getElementById('dialog-vdo-password'),
+  streamSelect: document.getElementById('stream-select'),
+  streamInspectorList: document.getElementById('stream-inspector-list'),
+
+  // Dialog Section 4: Optics & Ergonomics
   rotationSelect: document.getElementById('rotation-select'),
   sizeSelect: document.getElementById('size-select'),
   optMirror: document.getElementById('opt-mirror'),
@@ -63,26 +92,25 @@ const els = {
 const authPrefs = new AuthPreferencesService();
 const healthMonitor = new StreamHealthMonitor({
   staleThresholdMs: 500,
-  startupGraceMs: 1200,
+  startupGraceMs: 1500,
 });
 
-const cameraManager = new UsbCameraManager({
-  preferredCameraLabel: authPrefs.getPreferences().preferredCameraLabel,
-  onStateChange: handleCameraManagerState,
+const vdoManager = new VdoNinjaStreamManager({
+  onStateChange: handleVdoManagerState,
 });
 
 const spatialHud = new RearviewSpatialHud({
   onPreferencesChange: (patch) => {
     authPrefs.updatePreferences(patch);
   },
-  onSwitchCamera: () => {
-    handleCycleCamera();
+  onSwitchStream: () => {
+    handleCycleStream();
   },
   onToggleShutter: () => {
     handleToggleShutter();
   },
-  onConnectCamera: () => {
-    handleConnectUsbCamera();
+  onPromptVdoLink: () => {
+    openInitialPromptOverlay();
   },
   onOpenSettings: () => {
     openSettingsDialog();
@@ -91,8 +119,11 @@ const spatialHud = new RearviewSpatialHud({
 
 let xrInitialized = false;
 let lastAnnouncedHealthState = '';
+let userEditedInitialLink = false;
+let boundMediaStream = null;
+let boundStreamId = '';
 
-// ---------- Screen Reader Announcements ----------
+// ---------- Screen Reader & Validation Helpers ----------
 
 function announce(message, urgent = false) {
   if (!message || els.settingsDialog?.open) return;
@@ -102,7 +133,61 @@ function announce(message, urgent = false) {
   }
 }
 
-// ---------- Dialog Light-Dismiss Fallback ----------
+function setFieldValidationError(inputEl, errorWrapEl, errorTextEl, message) {
+  if (!inputEl) return;
+  const errorId = inputEl.dataset.error;
+  const baseDescribedBy = (inputEl.getAttribute('aria-describedby') || '')
+    .split(/\s+/)
+    .filter((id) => id && id !== errorId);
+
+  if (message) {
+    inputEl.setAttribute('aria-invalid', 'true');
+    if (errorId) baseDescribedBy.push(errorId);
+    if (errorTextEl) errorTextEl.textContent = message;
+    if (errorWrapEl) errorWrapEl.hidden = false;
+  } else {
+    inputEl.setAttribute('aria-invalid', 'false');
+    if (errorWrapEl) errorWrapEl.hidden = true;
+  }
+
+  if (baseDescribedBy.length) {
+    inputEl.setAttribute('aria-describedby', baseDescribedBy.join(' '));
+  } else {
+    inputEl.removeAttribute('aria-describedby');
+  }
+}
+
+// ---------- Initial Prompt Overlay & Dialog Controls ----------
+
+async function exitImmersiveSessionIfNeeded() {
+  const activeSession = xb.core?.renderer?.xr?.getSession?.();
+  if (activeSession) {
+    try {
+      await activeSession.end();
+    } catch {
+      // Ignore if session already ended
+    }
+  }
+}
+
+async function openInitialPromptOverlay() {
+  await exitImmersiveSessionIfNeeded();
+  if (els.settingsDialog?.open) {
+    els.settingsDialog.close();
+  }
+  if (!els.initialPromptOverlay) return;
+  const savedLink = authPrefs.getPreferences().vdoNinjaLink;
+  if (els.initialVdoLink && !els.initialVdoLink.value && savedLink) {
+    els.initialVdoLink.value = savedLink;
+  }
+  els.initialPromptOverlay.hidden = false;
+  els.initialVdoLink?.focus();
+}
+
+function closeInitialPromptOverlay() {
+  if (!els.initialPromptOverlay) return;
+  els.initialPromptOverlay.hidden = true;
+}
 
 function setupDialogControls() {
   const dialog = els.settingsDialog;
@@ -127,19 +212,25 @@ function setupDialogControls() {
   els.closeSettingsBtn?.addEventListener('click', () => dialog.close());
 }
 
-function openSettingsDialog() {
+async function openSettingsDialog() {
+  await exitImmersiveSessionIfNeeded();
   if (!els.settingsDialog || els.settingsDialog.open) return;
-  hydrateDomFromPreferences(authPrefs.getPreferences());
+  hydrateDomFromPreferences(authPrefs.getPreferences(), {
+    forceDialogLink: true,
+  });
   els.settingsDialog.showModal();
 }
 
 // ---------- Preferences <-> DOM & Spatial HUD Sync ----------
 
-function hydrateDomFromPreferences(prefs) {
+function hydrateDomFromPreferences(prefs, options = {}) {
   document.body.dataset.calmVisuals = String(Boolean(prefs.calmVisuals));
 
   if (els.quickPositionSelect) {
     els.quickPositionSelect.value = prefs.windowPosition;
+  }
+  if (els.initialPositionSelect) {
+    els.initialPositionSelect.value = prefs.windowPosition;
   }
   if (els.quickMirrorBtn) {
     els.quickMirrorBtn.setAttribute(
@@ -156,6 +247,24 @@ function hydrateDomFromPreferences(prefs) {
     btn.setAttribute('aria-pressed', String(active));
   }
 
+  if (
+    els.initialVdoLink &&
+    !userEditedInitialLink &&
+    prefs.vdoNinjaLink &&
+    document.activeElement !== els.initialVdoLink
+  ) {
+    els.initialVdoLink.value = prefs.vdoNinjaLink;
+  }
+
+  if (
+    els.dialogVdoLink &&
+    (options.forceDialogLink ||
+      (prefs.vdoNinjaLink && document.activeElement !== els.dialogVdoLink))
+  ) {
+    els.dialogVdoLink.value =
+      prefs.vdoNinjaLink || vdoManager.currentLink || '';
+  }
+
   if (els.rotationSelect) els.rotationSelect.value = String(prefs.rotationDeg);
   if (els.sizeSelect) els.sizeSelect.value = prefs.windowSize;
   if (els.optMirror) els.optMirror.checked = prefs.mirrorHorizontal;
@@ -163,7 +272,6 @@ function hydrateDomFromPreferences(prefs) {
   if (els.optDaylight) els.optDaylight.checked = prefs.daylightBoost;
   if (els.optCalm) els.optCalm.checked = prefs.calmVisuals;
 
-  cameraManager.setPreferredCameraLabel(prefs.preferredCameraLabel);
   spatialHud.applyPreferences(prefs);
 }
 
@@ -195,9 +303,23 @@ function renderAuthStatus(snapshot) {
     if (els.userEmail) {
       els.userEmail.textContent = user.email || user.uid;
     }
+    if (els.initialGoogleSigninBtn) {
+      els.initialGoogleSigninBtn.hidden = true;
+    }
+    if (els.initialUserChip) {
+      els.initialUserChip.hidden = false;
+      els.initialUserChip.textContent = `Synced: ${user.displayName || user.email || 'Google'}`;
+    }
   } else {
     if (els.unauthPanel) els.unauthPanel.hidden = false;
     if (els.authPanel) els.authPanel.hidden = true;
+    if (els.initialGoogleSigninBtn) {
+      els.initialGoogleSigninBtn.hidden = !firebaseAvailable;
+    }
+    if (els.initialUserChip) {
+      els.initialUserChip.hidden = true;
+      els.initialUserChip.textContent = '';
+    }
   }
 
   if (els.authFeedback) {
@@ -212,96 +334,59 @@ function renderAuthStatus(snapshot) {
   }
 }
 
-// ---------- USB UVC Camera Connection & Inspector ----------
+// ---------- VDO.Ninja WebRTC Stream Connection & Inspector ----------
 
-function renderDeviceInspector(devices, activeDevice) {
-  if (els.cameraSelect) {
-    els.cameraSelect.innerHTML = '';
-    if (!devices.length) {
+function renderStreamInspector(streams, activeStreamId, status) {
+  if (els.streamSelect) {
+    els.streamSelect.innerHTML = '';
+    if (!streams.length) {
       const opt = document.createElement('option');
       opt.value = '';
-      opt.textContent = 'No UVC cameras enumerated yet';
-      els.cameraSelect.appendChild(opt);
+      opt.textContent =
+        status === 'waiting_for_publisher' || status === 'connecting'
+          ? 'Waiting for remote VDO.Ninja video track...'
+          : 'No remote VDO.Ninja tracks active yet';
+      els.streamSelect.appendChild(opt);
     } else {
-      for (const dev of devices) {
+      for (const item of streams) {
         const opt = document.createElement('option');
-        opt.value = dev.deviceId;
-        const tag = isExternalUsbDevice(dev) ? '[USB UVC] ' : '';
-        opt.textContent = `${tag}${dev.label || `Camera (${dev.deviceId.slice(0, 8)})`}`;
-        opt.selected = dev.deviceId === activeDevice?.deviceId;
-        els.cameraSelect.appendChild(opt);
+        opt.value = item.streamId;
+        opt.textContent = `VDO.Ninja Stream: ${item.streamId}`;
+        opt.selected = item.streamId === activeStreamId;
+        els.streamSelect.appendChild(opt);
       }
     }
   }
 
-  if (els.deviceInspectorList) {
-    els.deviceInspectorList.innerHTML = '';
-    if (!devices.length) {
+  if (els.streamInspectorList) {
+    els.streamInspectorList.innerHTML = '';
+    if (!streams.length) {
       const li = document.createElement('li');
       li.textContent =
-        '0 videoinput devices unlocked — tap Connect USB Camera to trigger browser prompt.';
-      els.deviceInspectorList.appendChild(li);
+        status === 'waiting_for_publisher' || status === 'connecting'
+          ? 'Signaling connected — waiting for remote VDO.Ninja publisher to transmit video.'
+          : 'Idle — enter a VDO.Ninja view link or stream ID to subscribe via WebRTC.';
+      els.streamInspectorList.appendChild(li);
       return;
     }
-    for (const dev of devices) {
+    for (const item of streams) {
       const li = document.createElement('li');
-      const kindBadge = isExternalUsbDevice(dev)
-        ? '[EXTERNAL USB UVC]'
-        : '[INTERNAL / HOST]';
-      const activeBadge =
-        dev.deviceId === activeDevice?.deviceId ? ' ← ACTIVE' : '';
-      li.textContent = `${kindBadge} ${dev.label || 'Unnamed Camera'}${activeBadge}`;
-      els.deviceInspectorList.appendChild(li);
+      const activeTag = item.streamId === activeStreamId ? ' ← ACTIVE' : '';
+      li.textContent = `[WEBRTC P2P] Stream "${item.streamId}"${activeTag}`;
+      els.streamInspectorList.appendChild(li);
     }
   }
 }
 
-function handleCameraManagerState(camState) {
-  renderDeviceInspector(camState.devices, camState.activeDevice);
-  spatialHud.setCameraRoster(camState.devices, camState.activeDevice);
-
-  if (camState.status === 'prompting') {
-    healthMonitor.notifyPrompting();
-  } else if (camState.status === 'shutter_paused') {
-    if (els.video) els.video.srcObject = null;
-    spatialHud.clearVideo();
-    healthMonitor.notifyShutterPaused();
-  } else if (camState.status === 'disconnected') {
-    healthMonitor.notifyTrackEnded();
-  } else if (camState.status === 'error') {
-    healthMonitor.notifyError(camState.diagnosticMessage);
+async function bindStreamToScene(mediaStream, streamId) {
+  if (!els.video || !mediaStream) return;
+  if (boundMediaStream === mediaStream && boundStreamId === streamId) {
+    return;
   }
+  boundMediaStream = mediaStream;
+  boundStreamId = streamId;
 
-  if (els.quickShutterBtn) {
-    els.quickShutterBtn.setAttribute(
-      'aria-pressed',
-      String(camState.isShutterEngaged)
-    );
-    els.quickShutterBtn.textContent = camState.isShutterEngaged
-      ? 'Resume Cam'
-      : 'Shutter';
-  }
-
-  if (els.connectUsbBtn) {
-    els.connectUsbBtn.textContent =
-      camState.status === 'streaming'
-        ? `USB Live (${(camState.activeDevice?.label || 'Camera').slice(0, 18)})`
-        : 'Connect USB Camera';
-  }
-
-  if (els.diagnosticBanner && els.diagnosticText) {
-    if (camState.diagnosticMessage && !camState.isShutterEngaged) {
-      els.diagnosticBanner.hidden = false;
-      els.diagnosticText.textContent = camState.diagnosticMessage;
-    } else {
-      els.diagnosticBanner.hidden = true;
-    }
-  }
-}
-
-async function bindStreamToScene(stream, activeDevice) {
-  if (!els.video || !stream) return;
-  els.video.srcObject = stream;
+  els.video.srcObject = mediaStream;
   try {
     await els.video.play();
   } catch (err) {
@@ -310,60 +395,201 @@ async function bindStreamToScene(stream, activeDevice) {
 
   healthMonitor.attachMedia({
     videoElement: els.video,
-    mediaStream: stream,
+    mediaStream,
   });
   spatialHud.attachVideoElement(els.video, {
-    label: activeDevice?.label || 'USB Camera',
+    label: streamId ? `VDO:${streamId}` : 'VDO.Ninja',
   });
 }
 
-async function handleConnectUsbCamera(explicitDeviceId = undefined) {
-  try {
-    const preferred = authPrefs.getPreferences().preferredCameraLabel;
-    const {stream, activeDevice} = await cameraManager.connectCamera({
-      deviceId: explicitDeviceId,
-      preferredCameraLabel: preferred,
-    });
-    await bindStreamToScene(stream, activeDevice);
+function clearBoundVideo() {
+  boundMediaStream = null;
+  boundStreamId = '';
+  if (els.video) {
+    els.video.srcObject = null;
+  }
+  spatialHud.clearVideo();
+}
 
-    if (activeDevice?.label && explicitDeviceId) {
-      authPrefs.updatePreferences({preferredCameraLabel: activeDevice.label});
+function handleVdoManagerState(vdoState) {
+  renderStreamInspector(
+    vdoState.streams,
+    vdoState.activeStreamId,
+    vdoState.status
+  );
+  spatialHud.setStreamRoster(vdoState.streams, vdoState.activeStreamId);
+
+  if (
+    vdoState.status === 'connecting' ||
+    vdoState.status === 'waiting_for_publisher'
+  ) {
+    clearBoundVideo();
+    healthMonitor.notifyWaiting(vdoState.diagnosticMessage);
+  } else if (vdoState.status === 'streaming' && vdoState.activeStream) {
+    bindStreamToScene(vdoState.activeStream, vdoState.activeStreamId);
+  } else if (vdoState.status === 'shutter_paused') {
+    clearBoundVideo();
+    healthMonitor.notifyShutterPaused();
+  } else if (vdoState.status === 'disconnected') {
+    clearBoundVideo();
+    healthMonitor.notifyTrackEnded();
+  } else if (vdoState.status === 'error') {
+    clearBoundVideo();
+    healthMonitor.notifyError(vdoState.diagnosticMessage);
+  }
+
+  if (els.quickShutterBtn) {
+    els.quickShutterBtn.setAttribute(
+      'aria-pressed',
+      String(vdoState.isShutterEngaged)
+    );
+    els.quickShutterBtn.textContent = vdoState.isShutterEngaged
+      ? 'Resume Feed'
+      : 'Shutter';
+  }
+
+  if (els.changeLinkBtn) {
+    if (vdoState.status === 'streaming' && vdoState.activeStreamId) {
+      els.changeLinkBtn.textContent = `VDO Live (${vdoState.activeStreamId.slice(0, 14)})`;
+    } else if (
+      vdoState.status === 'connecting' ||
+      vdoState.status === 'waiting_for_publisher'
+    ) {
+      els.changeLinkBtn.textContent = 'VDO Waiting...';
+    } else {
+      els.changeLinkBtn.textContent = 'VDO.Ninja Link';
     }
-    announce(`Connected to ${activeDevice?.label || 'USB camera'}`);
-  } catch (err) {
-    console.warn('[Rearview] Camera connection failed:', err?.name || err);
-    announce(cameraManager.diagnosticMessage, true);
+  }
+
+  if (els.diagnosticBanner && els.diagnosticText) {
+    if (vdoState.diagnosticMessage && !vdoState.isShutterEngaged) {
+      els.diagnosticBanner.hidden = false;
+      els.diagnosticText.textContent = vdoState.diagnosticMessage;
+    } else {
+      els.diagnosticBanner.hidden = true;
+    }
   }
 }
 
-async function handleCycleCamera() {
+async function connectVdoFromForm({
+  rawLink,
+  password = '',
+  windowPosition = '',
+  inputEl,
+  errorWrapEl,
+  errorTextEl,
+  submitBtn,
+  closeOverlayOnStart = false,
+  closeDialogOnStart = false,
+}) {
+  let parsed;
   try {
-    const nextDevice = await cameraManager.cycleCamera(1);
-    if (cameraManager.activeStream && nextDevice) {
-      await bindStreamToScene(cameraManager.activeStream, nextDevice);
-      if (nextDevice.label) {
-        authPrefs.updatePreferences({preferredCameraLabel: nextDevice.label});
-      }
-      announce(`Switched camera to ${nextDevice.label || 'next input'}`);
+    parsed = parseVdoNinjaInput(rawLink, password);
+  } catch (err) {
+    setFieldValidationError(
+      inputEl,
+      errorWrapEl,
+      errorTextEl,
+      err?.message || 'Enter a valid VDO.Ninja view link or stream ID.'
+    );
+    inputEl?.focus();
+    return false;
+  }
+
+  setFieldValidationError(inputEl, errorWrapEl, errorTextEl, '');
+
+  const prefPatch = {vdoNinjaLink: parsed.sanitizedLink};
+  if (windowPosition && WINDOW_POSITIONS.includes(windowPosition)) {
+    prefPatch.windowPosition = windowPosition;
+  }
+  authPrefs.updatePreferences(prefPatch);
+
+  if (els.initialVdoLink) els.initialVdoLink.value = parsed.sanitizedLink;
+  if (els.dialogVdoLink) els.dialogVdoLink.value = parsed.sanitizedLink;
+
+  if (closeOverlayOnStart) closeInitialPromptOverlay();
+  if (closeDialogOnStart && els.settingsDialog?.open) {
+    els.settingsDialog.close();
+  }
+
+  if (submitBtn) submitBtn.disabled = true;
+  try {
+    await vdoManager.connectFromInput(rawLink, password);
+    const targetDesc = parsed.streamIds.length
+      ? parsed.streamIds.join(', ')
+      : `room ${parsed.room}`;
+    announce(`Connecting to VDO.Ninja stream ${targetDesc}`);
+    return true;
+  } catch (err) {
+    console.warn('[Rearview] VDO.Ninja connection error:', err?.message || err);
+    announce(vdoManager.diagnosticMessage, true);
+    return false;
+  } finally {
+    if (submitBtn) submitBtn.disabled = false;
+  }
+}
+
+async function handleCycleStream() {
+  if (vdoManager.streams.length === 0) {
+    await openInitialPromptOverlay();
+    return;
+  }
+  try {
+    const next = await vdoManager.cycleStream(1);
+    if (next?.mediaStream) {
+      await bindStreamToScene(next.mediaStream, next.streamId);
+      announce(`Switched VDO.Ninja stream to ${next.streamId}`);
     }
   } catch (err) {
-    console.warn('[Rearview] Failed to switch camera:', err);
+    console.warn('[Rearview] Failed cycling VDO.Ninja stream:', err);
+  }
+}
+
+async function handleSelectSpecificStream(targetStreamId) {
+  if (!targetStreamId) return;
+  const streams = vdoManager.streams;
+  for (let i = 0; i < streams.length; i++) {
+    if (vdoManager.activeStreamId === targetStreamId) break;
+    await vdoManager.cycleStream(1);
+  }
+  if (vdoManager.activeStream) {
+    await bindStreamToScene(vdoManager.activeStream, vdoManager.activeStreamId);
   }
 }
 
 async function handleToggleShutter() {
-  if (cameraManager.isShutterEngaged) {
+  if (vdoManager.isShutterEngaged) {
     try {
-      const {stream, activeDevice} =
-        await cameraManager.resumeFromPrivacyShutter();
-      await bindStreamToScene(stream, activeDevice);
-      announce('Privacy shutter off — USB camera resumed');
+      const resumed = await vdoManager.resumeFromPrivacyShutter();
+      if (!resumed) {
+        await openInitialPromptOverlay();
+        return;
+      }
+      announce('Privacy shutter off — reconnecting VDO.Ninja stream');
     } catch (err) {
-      console.warn('[Rearview] Failed to resume from shutter:', err);
+      console.warn('[Rearview] Failed resuming VDO.Ninja stream:', err);
     }
   } else {
-    cameraManager.engagePrivacyShutter();
-    announce('Privacy shutter engaged — USB camera hardware powered off');
+    await vdoManager.engagePrivacyShutter();
+    announce('Privacy shutter engaged — VDO.Ninja WebRTC stream disconnected');
+  }
+}
+
+async function handleRetryStream() {
+  const candidate =
+    vdoManager.currentLink ||
+    els.initialVdoLink?.value ||
+    authPrefs.getPreferences().vdoNinjaLink;
+  if (!candidate) {
+    await openInitialPromptOverlay();
+    return;
+  }
+  const pwd =
+    els.initialVdoPassword?.value || els.dialogVdoPassword?.value || '';
+  try {
+    await vdoManager.connectFromInput(candidate, pwd);
+  } catch (err) {
+    console.warn('[Rearview] Retry failed:', err?.message || err);
   }
 }
 
@@ -377,20 +603,23 @@ function startHealthWatchdogLoop() {
     if (els.healthBadge) {
       els.healthBadge.dataset.state = health.state;
       if (health.state === StreamHealthState.SHUTTER_PAUSED) {
-        els.healthBadge.textContent = 'Shutter ON (Cam Off)';
+        els.healthBadge.textContent = 'Shutter ON (Paused)';
       } else if (health.state === StreamHealthState.DISCONNECTED) {
-        els.healthBadge.textContent = 'USB Disconnected';
+        els.healthBadge.textContent = 'VDO.Ninja Disconnected';
       } else if (health.isStale) {
         els.healthBadge.textContent = 'Feed Stale (>500ms)';
       } else if (health.state === StreamHealthState.LIVE) {
         els.healthBadge.textContent =
           health.fps > 0 ? `Live · ${health.fps} FPS` : 'Live';
-      } else if (health.state === StreamHealthState.PROMPTING) {
-        els.healthBadge.textContent = 'Allow Camera Prompt...';
+      } else if (
+        health.state === StreamHealthState.WAITING ||
+        health.state === StreamHealthState.PROMPTING
+      ) {
+        els.healthBadge.textContent = 'Waiting for Publisher...';
       } else if (health.state === StreamHealthState.ERROR) {
-        els.healthBadge.textContent = 'Camera Unavailable';
+        els.healthBadge.textContent = 'Stream Error';
       } else {
-        els.healthBadge.textContent = 'Idle · Connect USB';
+        els.healthBadge.textContent = 'Idle · Enter VDO.Ninja Link';
       }
     }
 
@@ -398,9 +627,9 @@ function startHealthWatchdogLoop() {
     if (announceKey !== lastAnnouncedHealthState) {
       lastAnnouncedHealthState = announceKey;
       if (health.state === StreamHealthState.DISCONNECTED) {
-        announce('Warning: USB rearview camera disconnected.', true);
+        announce('Warning: VDO.Ninja rearview stream disconnected.', true);
       } else if (health.isStale) {
-        announce('Warning: Rearview camera feed frozen.', true);
+        announce('Warning: Rearview video feed frozen.', true);
       }
     }
 
@@ -450,11 +679,105 @@ async function initXRBlocks() {
 
 // ---------- UI & Keyboard Event Bindings ----------
 
+function bindFieldValidationEvents(inputEl, errorWrapEl, errorTextEl) {
+  if (!inputEl) return;
+
+  inputEl.addEventListener('input', () => {
+    if (inputEl === els.initialVdoLink) {
+      userEditedInitialLink = Boolean(inputEl.value.trim());
+    }
+    if (inputEl.getAttribute('aria-invalid') === 'true') {
+      try {
+        parseVdoNinjaInput(inputEl.value);
+        setFieldValidationError(inputEl, errorWrapEl, errorTextEl, '');
+      } catch {
+        // Keep current message until input becomes valid
+      }
+    }
+  });
+
+  inputEl.addEventListener('blur', () => {
+    const val = inputEl.value.trim();
+    if (!val) return;
+    try {
+      parseVdoNinjaInput(val);
+      setFieldValidationError(inputEl, errorWrapEl, errorTextEl, '');
+    } catch (err) {
+      setFieldValidationError(
+        inputEl,
+        errorWrapEl,
+        errorTextEl,
+        err?.message || 'Invalid VDO.Ninja link.'
+      );
+    }
+  });
+}
+
 function bindUiEvents() {
-  els.connectUsbBtn?.addEventListener('click', () => handleConnectUsbCamera());
-  els.scanUsbBtn?.addEventListener('click', () => handleConnectUsbCamera());
-  els.retryCameraBtn?.addEventListener('click', () => handleConnectUsbCamera());
+  bindFieldValidationEvents(
+    els.initialVdoLink,
+    els.initialVdoError,
+    els.initialVdoErrorText
+  );
+  bindFieldValidationEvents(
+    els.dialogVdoLink,
+    els.dialogVdoError,
+    els.dialogVdoErrorText
+  );
+
+  els.initialVdoForm?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    await connectVdoFromForm({
+      rawLink: els.initialVdoLink?.value || '',
+      password: els.initialVdoPassword?.value || '',
+      windowPosition: els.initialPositionSelect?.value || '',
+      inputEl: els.initialVdoLink,
+      errorWrapEl: els.initialVdoError,
+      errorTextEl: els.initialVdoErrorText,
+      submitBtn: els.initialConnectBtn,
+      closeOverlayOnStart: true,
+    });
+  });
+
+  els.dialogVdoForm?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    await connectVdoFromForm({
+      rawLink: els.dialogVdoLink?.value || '',
+      password: els.dialogVdoPassword?.value || '',
+      inputEl: els.dialogVdoLink,
+      errorWrapEl: els.dialogVdoError,
+      errorTextEl: els.dialogVdoErrorText,
+      closeOverlayOnStart: true,
+      closeDialogOnStart: true,
+    });
+  });
+
+  els.toggleInitialPwdBtn?.addEventListener('click', () => {
+    if (!els.initialVdoPassword || !els.toggleInitialPwdBtn) return;
+    const reveal = els.initialVdoPassword.type === 'password';
+    els.initialVdoPassword.type = reveal ? 'text' : 'password';
+    els.toggleInitialPwdBtn.setAttribute('aria-pressed', String(reveal));
+    els.toggleInitialPwdBtn.setAttribute(
+      'aria-label',
+      reveal ? 'Hide stream password' : 'Show stream password'
+    );
+    els.toggleInitialPwdBtn.textContent = reveal ? 'Hide' : 'Show';
+  });
+
+  els.initialDismissBtn?.addEventListener('click', () => {
+    closeInitialPromptOverlay();
+  });
+
+  els.changeLinkBtn?.addEventListener('click', () => {
+    openInitialPromptOverlay();
+  });
+
+  els.retryStreamBtn?.addEventListener('click', () => handleRetryStream());
   els.quickShutterBtn?.addEventListener('click', () => handleToggleShutter());
+
+  els.initialPositionSelect?.addEventListener('change', (e) => {
+    spatialHud.selectWindowPosition(e.target.value);
+  });
 
   els.quickPositionSelect?.addEventListener('change', (e) => {
     spatialHud.selectWindowPosition(e.target.value);
@@ -472,9 +795,9 @@ function bindUiEvents() {
     });
   }
 
-  els.cameraSelect?.addEventListener('change', (e) => {
+  els.streamSelect?.addEventListener('change', (e) => {
     if (e.target.value) {
-      handleConnectUsbCamera(e.target.value);
+      handleSelectSpecificStream(e.target.value);
     }
   });
 
@@ -502,7 +825,7 @@ function bindUiEvents() {
     authPrefs.updatePreferences({calmVisuals: e.target.checked});
   });
 
-  els.googleSigninBtn?.addEventListener('click', async () => {
+  const handleGoogleSignIn = async () => {
     try {
       await authPrefs.signInWithGoogle();
     } catch (err) {
@@ -512,15 +835,30 @@ function bindUiEvents() {
           err?.message || 'Google Sign-In could not complete.';
       }
     }
-  });
+  };
+
+  els.googleSigninBtn?.addEventListener('click', handleGoogleSignIn);
+  els.initialGoogleSigninBtn?.addEventListener('click', handleGoogleSignIn);
 
   els.signoutBtn?.addEventListener('click', async () => {
     await authPrefs.signOutUser();
   });
 
   window.addEventListener('keydown', (e) => {
+    if (e.isComposing) return;
+
+    if (
+      e.key === 'Escape' &&
+      els.initialPromptOverlay &&
+      !els.initialPromptOverlay.hidden
+    ) {
+      closeInitialPromptOverlay();
+      return;
+    }
+
     if (
       els.settingsDialog?.open ||
+      !els.initialPromptOverlay?.hidden ||
       e.target instanceof HTMLInputElement ||
       e.target instanceof HTMLSelectElement ||
       e.target instanceof HTMLTextAreaElement
@@ -548,11 +886,11 @@ function bindUiEvents() {
       );
     } else if (key === 's') {
       handleToggleShutter();
-    } else if (key === 'c') {
-      if (cameraManager.status === 'streaming') {
-        handleCycleCamera();
+    } else if (key === 'c' || key === 'l') {
+      if (key === 'c' && vdoManager.streams.length > 1) {
+        handleCycleStream();
       } else {
-        handleConnectUsbCamera();
+        openInitialPromptOverlay();
       }
     } else if (e.key === ',') {
       openSettingsDialog();
@@ -566,6 +904,9 @@ document.addEventListener('DOMContentLoaded', async () => {
   setupDialogControls();
   bindUiEvents();
   hydrateDomFromPreferences(authPrefs.getPreferences());
+
+  // Prompt for the VDO.Ninja link immediately on the initial screen
+  els.initialVdoLink?.focus();
 
   authPrefs.onChange((snapshot) => renderAuthStatus(snapshot));
   startHealthWatchdogLoop();

@@ -28,7 +28,7 @@
         "headers": [
           {
             "key": "Permissions-Policy",
-            "value": "camera=(self), xr-spatial-tracking=(self)"
+            "value": "camera=(), microphone=(), xr-spatial-tracking=(self)"
           },
           {
             "key": "Cache-Control",

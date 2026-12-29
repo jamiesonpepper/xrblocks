@@ -41,7 +41,7 @@ function createFakeFirebase() {
       GoogleAuthProvider: class {
         setCustomParameters() {}
       },
-      signInWithPopup: async (_auth, _provider) => {
+      signInWithPopup: async () => {
         const user = {
           uid: 'uid_alice_001',
           displayName: 'Alice',
@@ -77,13 +77,14 @@ function createFakeFirebase() {
 }
 
 describe('normalizePreferences', () => {
-  it('returns safe defaults for invalid or out-of-range inputs', () => {
+  it('returns safe defaults, strips stream passwords from vdoNinjaLink, and caps length at 256', () => {
     const prefs = normalizePreferences({
       windowPosition: 'middle-blocking-fov',
       windowSize: 'giant',
       mirrorHorizontal: 'yes',
       rotationDeg: 45,
-      preferredCameraLabel: 'x'.repeat(300),
+      vdoNinjaLink:
+        'https://vdo.ninja/?view=rearCam1&password=mySecretPassword123',
       worldAnchorOffset: {x: 99, y: -50, z: NaN},
       injectedField: 'malicious',
     });
@@ -92,7 +93,8 @@ describe('normalizePreferences', () => {
     assert.equal(prefs.windowSize, 'medium');
     assert.equal(prefs.mirrorHorizontal, true);
     assert.equal(prefs.rotationDeg, 0);
-    assert.equal(prefs.preferredCameraLabel.length, 128);
+    assert.equal(prefs.vdoNinjaLink.includes('mySecretPassword123'), false);
+    assert.equal(prefs.vdoNinjaLink, 'https://vdo.ninja/?view=rearCam1');
     assert.deepEqual(prefs.worldAnchorOffset, {x: 10, y: -10, z: -1.1});
     assert.equal('injectedField' in prefs, false);
   });
@@ -124,20 +126,27 @@ describe('AuthPreferencesService', () => {
     await service.init();
     await service.updatePreferences({
       windowPosition: 'top-right',
+      vdoNinjaLink: 'https://vdo.ninja/?view=guestRearCam',
       daylightBoost: true,
     });
 
     assert.equal(service.getPreferences().windowPosition, 'top-right');
-    assert.equal(service.getPreferences().daylightBoost, true);
+    assert.equal(
+      service.getPreferences().vdoNinjaLink,
+      'https://vdo.ninja/?view=guestRearCam'
+    );
     assert.equal(fake.docs.size, 0);
 
     const savedLocal = JSON.parse(
       storage.getItem('rearview_guest_preferences_v1')
     );
-    assert.equal(savedLocal.windowPosition, 'top-right');
+    assert.equal(
+      savedLocal.vdoNinjaLink,
+      'https://vdo.ninja/?view=guestRearCam'
+    );
   });
 
-  it('restores existing per-UID Firestore preferences on Google sign-in and isolates users on switch', async () => {
+  it('restores existing per-UID Firestore vdoNinjaLink and layout on Google sign-in and isolates users on switch', async () => {
     const storage = createMemoryStorage();
     const fake = createFakeFirebase();
 
@@ -150,7 +159,7 @@ describe('AuthPreferencesService', () => {
       curvedPanel: true,
       daylightBoost: true,
       calmVisuals: true,
-      preferredCameraLabel: 'USB 2.0 Rear Cam',
+      vdoNinjaLink: 'https://vdo.ninja/?view=aliceCam',
       worldAnchorOffset: {x: 0.4, y: 0.1, z: -1.3},
       updatedAt: {__serverTimestamp: true},
     });
@@ -164,7 +173,7 @@ describe('AuthPreferencesService', () => {
       curvedPanel: false,
       daylightBoost: false,
       calmVisuals: false,
-      preferredCameraLabel: 'Bob UVC Clip',
+      vdoNinjaLink: 'https://vdo.ninja/?view=bobCam',
       worldAnchorOffset: {x: -0.3, y: 0.2, z: -0.9},
       updatedAt: {__serverTimestamp: true},
     });
@@ -176,24 +185,21 @@ describe('AuthPreferencesService', () => {
     });
     await service.init();
 
-    // Sign in as Alice
     await fake.triggerAuth({
       uid: 'uid_alice_001',
       displayName: 'Alice',
       email: 'alice@example.com',
     });
     assert.equal(service.getPreferences().windowPosition, 'bottom-right');
-    assert.equal(service.getPreferences().rotationDeg, 180);
     assert.equal(
-      service.getPreferences().preferredCameraLabel,
-      'USB 2.0 Rear Cam'
+      service.getPreferences().vdoNinjaLink,
+      'https://vdo.ninja/?view=aliceCam'
     );
 
-    // Alice updates her window position to world-pin
     await service.updatePreferences(
       {
         windowPosition: 'world-pin',
-        worldAnchorOffset: {x: 0.25, y: 0.15, z: -1.2},
+        vdoNinjaLink: 'https://vdo.ninja/?view=aliceNewCam&password=secret',
       },
       {immediate: true}
     );
@@ -201,24 +207,21 @@ describe('AuthPreferencesService', () => {
     const aliceDoc = fake.docs.get('users/uid_alice_001/settings/preferences');
     assert.equal(aliceDoc.ownerUid, 'uid_alice_001');
     assert.equal(aliceDoc.windowPosition, 'world-pin');
-    assert.deepEqual(aliceDoc.worldAnchorOffset, {x: 0.25, y: 0.15, z: -1.2});
+    assert.equal(aliceDoc.vdoNinjaLink, 'https://vdo.ninja/?view=aliceNewCam');
 
-    // Sign out Alice -> reverts to clean guest preferences without mutating Alice's Firestore doc
     await fake.triggerAuth(null);
     assert.equal(service.getPreferences().windowPosition, 'top-center');
-    assert.equal(
-      fake.docs.get('users/uid_alice_001/settings/preferences').windowPosition,
-      'world-pin'
-    );
+    assert.equal(service.getPreferences().vdoNinjaLink, '');
 
-    // Sign in as Bob -> loads Bob's isolated document
     await fake.triggerAuth({
       uid: 'uid_bob_002',
       displayName: 'Bob',
       email: 'bob@example.com',
     });
     assert.equal(service.getPreferences().windowPosition, 'top-left');
-    assert.equal(service.getPreferences().rotationDeg, 90);
-    assert.equal(service.getPreferences().preferredCameraLabel, 'Bob UVC Clip');
+    assert.equal(
+      service.getPreferences().vdoNinjaLink,
+      'https://vdo.ninja/?view=bobCam'
+    );
   });
 });

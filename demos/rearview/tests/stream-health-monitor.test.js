@@ -36,18 +36,23 @@ describe('StreamHealthMonitor', () => {
     assert.equal(recovered.isStale, false);
   });
 
-  it('transitions immediately to DISCONNECTED on USB unplug and SHUTTER_PAUSED on privacy shutter', () => {
+  it('transitions immediately to DISCONNECTED on remote peer drop, WAITING while awaiting VDO.Ninja publisher, and SHUTTER_PAUSED on privacy shutter', () => {
     const monitor = new StreamHealthMonitor({staleThresholdMs: 500});
-    monitor.notifyStreamStarted(0);
-    monitor.notifyFrame(50);
+    monitor.notifyWaiting('Waiting for VDO.Ninja publisher...');
+    const waiting = monitor.evaluate(2500);
+    assert.equal(waiting.state, StreamHealthState.WAITING);
+    assert.equal(waiting.isStale, false);
+
+    monitor.notifyStreamStarted(3000);
+    monitor.notifyFrame(3050);
 
     monitor.notifyTrackEnded();
-    const unplugged = monitor.evaluate(100);
+    const unplugged = monitor.evaluate(3100);
     assert.equal(unplugged.state, StreamHealthState.DISCONNECTED);
     assert.equal(unplugged.isStale, true);
 
     monitor.notifyShutterPaused();
-    const paused = monitor.evaluate(150);
+    const paused = monitor.evaluate(3150);
     assert.equal(paused.state, StreamHealthState.SHUTTER_PAUSED);
     assert.equal(paused.isStale, false);
   });

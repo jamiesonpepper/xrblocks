@@ -1,13 +1,15 @@
 /**
  * stream-health-monitor.js
- * Safety-critical frozen-frame watchdog (> 500ms stale detection so a hung USB
- * bus or stalled camera frame never masquerades as an empty space behind the
- * user) + GPU-matching optical mirror & 90-degree mount rotation UV math.
+ * Safety-critical frozen-frame watchdog (> 500ms stale detection so a hung
+ * WebRTC connection or stalled VDO.Ninja frame never masquerades as an empty
+ * space behind the user) + GPU-matching optical mirror & 90-degree mount
+ * rotation UV math.
  */
 
 export const StreamHealthState = Object.freeze({
   IDLE: 'idle',
   PROMPTING: 'prompting',
+  WAITING: 'waiting',
   LIVE: 'live',
   STALE: 'stale',
   DISCONNECTED: 'disconnected',
@@ -121,6 +123,14 @@ export class StreamHealthMonitor {
   notifyPrompting() {
     this.state = StreamHealthState.PROMPTING;
     this.errorMessage = '';
+  }
+
+  notifyWaiting(message = '') {
+    this._detachDomListeners();
+    this.state = StreamHealthState.WAITING;
+    this.errorMessage = message;
+    this.fps = 0;
+    this.lastFrameAtMs = null;
   }
 
   notifyStreamStarted(
@@ -276,6 +286,7 @@ export class StreamHealthMonitor {
     if (
       this.state === StreamHealthState.IDLE ||
       this.state === StreamHealthState.PROMPTING ||
+      this.state === StreamHealthState.WAITING ||
       this.state === StreamHealthState.ERROR
     ) {
       return {

@@ -1,11 +1,11 @@
-# Rearview — WebXR USB Camera Spatial Mirror (XR Blocks)
+# Rearview — WebXR VDO.Ninja Spatial Mirror (XR Blocks)
 
 **Rearview** is a 100% client-side, standards-compliant **XR Blocks** WebXR spatial rearview mirror hosted on Firebase (**`xrblocks-rearview`**) and tuned for **XREAL Aura** optical see-through glasses (**ChromeXR**, `1920×1200` Sony Micro-OLED, `70°` diagonal FOV) as well as WebXR passthrough headsets and desktop browsers.
 
-- **Pure USB Video Class (UVC 1.1 / 1.5):** Connects any standard USB-C UVC webcam directly via W3C browser permission prompts (`navigator.mediaDevices.getUserMedia` + post-grant `enumerateDevices` + `devicechange` hot-plug) with zero proprietary protocols or relay servers.
+- **Initial Screen VDO.Ninja Prompt & Direct WebRTC Ingest (`@vdoninja/sdk`):** Prompts immediately on launch for a **VDO.Ninja View Link** (`https://vdo.ninja/?view=...`), **Room Link** (`?room=...`), or bare **Stream ID** (plus optional stream password) and receives incoming WebRTC `MediaStreamTrack`s directly into a GPU `THREE.VideoTexture` with `salt: 'vdo.ninja'` — avoiding cross-origin `<iframe>` restrictions inside stereo WebXR scenes.
 - **Selectable Spatial Window Position:** Choose between 5 peripheral Visor Dock positions (`Top-Center`, `Top-Left`, `Top-Right`, `Bottom-Left`, `Bottom-Right` — keeping the central 60% sightline clear with a `#000000` zero-light surround) or a 6DoF room-anchored **`World Pin`** window.
-- **Optional Google Sign-In & Per-UID Cloud Firestore Sync:** Works immediately in local guest mode (`localStorage`), or sign in with Google to sync your layout, orientation, and preferred USB camera strictly under `users/{uid}/settings/preferences`.
-- **Safety-Critical `500 ms` Freeze Guardrail & Hardware Shutter:** Immediately desaturates stalled/disconnected feeds within `500 ms` so a frozen frame never masquerades as a clear space behind you, and calls `track.stop()` on Privacy Shutter to power down the USB camera hardware LED.
+- **Optional Google Sign-In & Per-UID Cloud Firestore Sync:** Works immediately in local guest mode (`localStorage`), or sign in with Google right from the initial prompt to load and sync your layout, orientation, and password-stripped `vdoNinjaLink` strictly under `users/{uid}/settings/preferences`.
+- **Safety-Critical `500 ms` Freeze Guardrail & WebRTC Privacy Shutter:** Immediately desaturates stalled/disconnected feeds within `500 ms` so a frozen frame never masquerades as a clear space behind you, and cleanly disconnects the WebRTC peer session when Privacy Shutter is engaged.
 
 ---
 
@@ -40,17 +40,17 @@ Open **`http://localhost:5000`** in Chrome / ChromeXR.
 
 ```powershell
 cd demos/rearview
-npx -y firebase-tools@latest deploy --only hosting,firestore,auth
+npx -y firebase-tools@latest deploy --only hosting,firestore:rules --project xrblocks-rearview --non-interactive
 ```
 
 ---
 
 ## Controls & Shortcuts
 
-- **Connect / Cycle USB Camera:** `Connect USB Camera` button, 3D `Switch Cam` button, or `C`
+- **Open VDO.Ninja Link Prompt / Cycle Remote Streams:** `VDO.Ninja Link` button, 3D `Switch Stream` button, `L` (open link prompt), or `C` (cycle active room/multi-view streams)
 - **Expand / Collapse 3D Menu:** `Menu ▴` in XR scene or `M`
-- **Cycle Window Position:** Top bar dropdown, 3D `Menu ▴` position row, or `P`
+- **Cycle Window Position:** Initial prompt / top bar dropdown, 3D `Menu ▴` position row, or `P`
 - **Flip Horizontal Mirror / Raw View:** `Mirror: ON` button or `F`
 - **Rotate Physical Mount Angle (`0° / 90° / 180° / 270°`):** Setup dialog, 3D `Rotate` button, or `R`
-- **Privacy Shutter (Hardware `track.stop()`):** `Shutter` button or `S`
+- **Privacy Shutter (Disconnects WebRTC Session):** `Shutter` button or `S`
 - **Open Setup & Google Sync Dialog:** `Setup & Sync` button or `,`

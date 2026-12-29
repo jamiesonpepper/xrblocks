@@ -216,18 +216,20 @@ export class RearviewSpatialHud extends xb.Script {
   /**
    * @param {{
    *   onPreferencesChange?: (patch: Record<string, unknown>) => void,
-   *   onSwitchCamera?: () => void,
+   *   onSwitchStream?: () => void,
    *   onToggleShutter?: () => void,
-   *   onConnectCamera?: () => void,
+   *   onPromptVdoLink?: () => void,
    *   onOpenSettings?: () => void,
    * }} [callbacks]
    */
   constructor(callbacks = {}) {
     super();
     this.onPreferencesChange = callbacks.onPreferencesChange || (() => {});
-    this.onSwitchCamera = callbacks.onSwitchCamera || (() => {});
+    this.onSwitchStream =
+      callbacks.onSwitchStream || callbacks.onSwitchCamera || (() => {});
     this.onToggleShutter = callbacks.onToggleShutter || (() => {});
-    this.onConnectCamera = callbacks.onConnectCamera || (() => {});
+    this.onPromptVdoLink =
+      callbacks.onPromptVdoLink || callbacks.onConnectCamera || (() => {});
     this.onOpenSettings = callbacks.onOpenSettings || (() => {});
 
     this.preferences = {...DEFAULT_PREFERENCES};
@@ -295,7 +297,7 @@ export class RearviewSpatialHud extends xb.Script {
 
     this.statusPill = this._registerButton({
       id: 'status_pill',
-      label: '○ REARVIEW · CONNECT USB',
+      label: '○ REARVIEW · ENTER VDO.NINJA LINK',
       width: 0.48,
       height: 0.054,
       x: -0.09,
@@ -307,7 +309,7 @@ export class RearviewSpatialHud extends xb.Script {
       parent: this.anchorGroup,
       onClick: () => {
         if (this.mirrorView.healthState === StreamHealthState.IDLE) {
-          this.onConnectCamera();
+          this.onPromptVdoLink();
         } else {
           this.setMenuExpanded(!this.menuExpanded);
         }
@@ -353,7 +355,7 @@ export class RearviewSpatialHud extends xb.Script {
     ctx.font = '700 23px system-ui, -apple-system, sans-serif';
     ctx.textAlign = 'left';
     ctx.fillText('WINDOW POSITION (SAVED PER USER)', 52, 54);
-    ctx.fillText('OPTICS & CAMERA CONTROLS', 52, 206);
+    ctx.fillText('OPTICS & VDO.NINJA STREAM CONTROLS', 52, 206);
 
     const bgTex = new THREE.CanvasTexture(bgCanvas);
     bgTex.colorSpace = THREE.SRGBColorSpace;
@@ -462,18 +464,18 @@ export class RearviewSpatialHud extends xb.Script {
         }),
     });
 
-    // Row 3: Switch USB Camera, Hide/Show Window, Privacy Shutter, Setup / Auth
+    // Row 3: Switch Remote Stream, Hide/Show Window, Privacy Shutter, Link / Setup
     const row3Y = -0.095;
     this._registerButton({
-      id: 'switch_cam',
-      label: 'Switch Cam',
+      id: 'switch_stream',
+      label: 'Switch Stream',
       width: 0.2,
       height: 0.05,
       x: -0.315,
       y: row3Y,
       z: 0,
       parent: this.menuGroup,
-      onClick: () => this.onSwitchCamera(),
+      onClick: () => this.onSwitchStream(),
     });
 
     this._registerButton({
@@ -502,7 +504,7 @@ export class RearviewSpatialHud extends xb.Script {
 
     this._registerButton({
       id: 'open_settings',
-      label: 'Setup / Auth',
+      label: 'Link / Setup',
       width: 0.2,
       height: 0.05,
       x: 0.315,
@@ -657,15 +659,15 @@ export class RearviewSpatialHud extends xb.Script {
     this.mirrorView.attachVideoElement(videoEl, meta);
   }
 
-  setCameraRoster(devices = [], activeDevice = null) {
-    const total = Array.isArray(devices) ? devices.length : 0;
+  setStreamRoster(streams = [], activeStreamId = '') {
+    const total = Array.isArray(streams) ? streams.length : 0;
     const idx =
-      total > 0
-        ? devices.findIndex((d) => d.deviceId === activeDevice?.deviceId)
-        : -1;
+      total > 0 ? streams.findIndex((s) => s.streamId === activeStreamId) : -1;
     const label =
-      total > 1 && idx !== -1 ? `Cam (${idx + 1}/${total}) ↻` : 'Switch Cam';
-    this.buttonMap.get('switch_cam')?.setLabel(label);
+      total > 1 && idx !== -1
+        ? `Stream (${idx + 1}/${total}) ↻`
+        : 'Switch Stream';
+    this.buttonMap.get('switch_stream')?.setLabel(label);
   }
 
   clearVideo() {
@@ -678,7 +680,7 @@ export class RearviewSpatialHud extends xb.Script {
     const shutterOn = health.state === StreamHealthState.SHUTTER_PAUSED;
     const shutterBtn = this.buttonMap.get('privacy_shutter');
     shutterBtn?.setActive(shutterOn);
-    shutterBtn?.setLabel(shutterOn ? 'Resume Cam' : 'Shutter');
+    shutterBtn?.setLabel(shutterOn ? 'Resume Feed' : 'Shutter');
 
     const posShort =
       POSITION_LABELS[this.preferences.windowPosition] || 'Top-Center';
@@ -686,10 +688,10 @@ export class RearviewSpatialHud extends xb.Script {
 
     if (shutterOn) {
       this.statusPill.setWarning(false);
-      this.statusPill.setLabel('◼ SHUTTER ON · USB CAM OFF');
+      this.statusPill.setLabel('◼ SHUTTER ON · STREAM PAUSED');
     } else if (health.state === StreamHealthState.DISCONNECTED) {
       this.statusPill.setWarning(true);
-      this.statusPill.setLabel('⚠ USB CAMERA DISCONNECTED');
+      this.statusPill.setLabel('⚠ VDO.NINJA DISCONNECTED');
     } else if (health.isStale) {
       this.statusPill.setWarning(true);
       this.statusPill.setLabel('⚠ FEED STALE / FROZEN');
@@ -698,12 +700,18 @@ export class RearviewSpatialHud extends xb.Script {
       this.statusPill.setLabel(
         `● LIVE · ${posShort.toUpperCase()} · ${orientShort}`
       );
-    } else if (health.state === StreamHealthState.PROMPTING) {
+    } else if (
+      health.state === StreamHealthState.WAITING ||
+      health.state === StreamHealthState.PROMPTING
+    ) {
       this.statusPill.setWarning(false);
-      this.statusPill.setLabel('◌ ALLOW BROWSER USB CAMERA...');
+      this.statusPill.setLabel('◌ WAITING FOR VDO.NINJA STREAM...');
+    } else if (health.state === StreamHealthState.ERROR) {
+      this.statusPill.setWarning(true);
+      this.statusPill.setLabel('⚠ VDO.NINJA LINK ERROR');
     } else {
       this.statusPill.setWarning(false);
-      this.statusPill.setLabel('○ REARVIEW · TAP TO CONNECT USB');
+      this.statusPill.setLabel('○ REARVIEW · ENTER VDO.NINJA LINK');
     }
   }
 

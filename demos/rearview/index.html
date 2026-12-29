@@ -6,7 +6,7 @@
       name="viewport"
       content="width=device-width, initial-scale=1.0, viewport-fit=cover"
     />
-    <title>Rearview — WebXR USB Camera Spatial Mirror | XR Blocks</title>
+    <title>Rearview — WebXR VDO.Ninja Spatial Mirror | XR Blocks</title>
     <link
       rel="icon"
       href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='2' y='7' width='28' height='18' rx='6' fill='%230e1014' stroke='%23ffffff' stroke-width='2.5'/%3E%3Ccircle cx='16' cy='16' r='4.5' fill='%23ffffff'/%3E%3C/svg%3E"
@@ -17,10 +17,12 @@
     />
     <meta http-equiv="Pragma" content="no-cache" />
     <meta http-equiv="Expires" content="0" />
-    <link rel="stylesheet" href="styles.css?v=3" />
+    <link rel="stylesheet" href="styles.css?v=4" />
     <script>
       window.litDisableBundleWarning = true;
     </script>
+    <!-- Official VDO.Ninja WebRTC SDK (direct MediaStreamTrack ingest, no iframe) -->
+    <script src="https://cdn.jsdelivr.net/npm/@vdoninja/sdk@1.6.2/vdoninja-sdk.min.js"></script>
     <script type="importmap">
       {
         "imports": {
@@ -80,13 +82,13 @@
       <div class="brand-cluster">
         <h1 class="brand-title">Rearview</h1>
         <span id="health-badge" class="status-pill" data-state="idle">
-          Idle · Connect USB
+          Idle · Enter VDO.Ninja Link
         </span>
       </div>
 
       <div class="bar-controls">
-        <button id="connect-usb-btn" type="button" class="glimmer-btn primary">
-          Connect USB Camera
+        <button id="change-link-btn" type="button" class="glimmer-btn primary">
+          VDO.Ninja Link
         </button>
 
         <label for="quick-position-select" class="visually-hidden">
@@ -131,11 +133,170 @@
     </header>
 
     <main id="xr-viewport-anchor" aria-label="Rearview 3D WebXR spatial canvas">
+      <!-- Initial Screen VDO.Ninja Stream Link Prompt -->
+      <section
+        id="initial-prompt-overlay"
+        class="initial-prompt-overlay"
+        aria-labelledby="initial-prompt-heading"
+      >
+        <div class="initial-prompt-card">
+          <div class="prompt-header-row">
+            <div>
+              <span class="prompt-eyebrow"
+                >XREAL Aura &amp; WebXR Spatial Mirror</span
+              >
+              <h2 id="initial-prompt-heading">Connect VDO.Ninja Stream</h2>
+            </div>
+
+            <div class="prompt-auth-slot">
+              <button
+                id="initial-google-signin-btn"
+                type="button"
+                class="glimmer-btn compact google-btn"
+              >
+                <svg
+                  width="16"
+                  height="16"
+                  viewBox="0 0 18 18"
+                  aria-hidden="true"
+                  class="google-icon"
+                >
+                  <path
+                    fill="#4285F4"
+                    d="M17.64 9.2c0-.637-.057-1.251-.164-1.84H9v3.481h4.844c-.209 1.125-.843 2.078-1.796 2.717v2.258h2.908c1.702-1.567 2.684-3.874 2.684-6.616z"
+                  />
+                  <path
+                    fill="#34A853"
+                    d="M9 18c2.43 0 4.467-.806 5.956-2.184l-2.908-2.258c-.806.54-1.837.86-3.048.86-2.344 0-4.328-1.584-5.036-3.711H.957v2.332A8.997 8.997 0 0 0 9 18z"
+                  />
+                  <path
+                    fill="#FBBC05"
+                    d="M3.964 10.707c-.18-.54-.282-1.117-.282-1.707s.102-1.167.282-1.707V4.961H.957A8.996 8.996 0 0 0 0 9c0 1.452.348 2.827.957 4.039l3.007-2.332z"
+                  />
+                  <path
+                    fill="#EA4335"
+                    d="M9 3.58c1.321 0 2.508.454 3.44 1.345l2.582-2.58C13.463.891 11.426 0 9 0A8.997 8.997 0 0 0 .957 4.961L3.964 7.293C4.672 5.166 6.656 3.58 9 3.58z"
+                  />
+                </svg>
+                <span>Sign in to load saved link</span>
+              </button>
+              <span id="initial-user-chip" class="chip" hidden></span>
+            </div>
+          </div>
+
+          <form
+            id="initial-vdo-form"
+            aria-labelledby="initial-prompt-heading"
+            novalidate
+          >
+            <div class="field-col">
+              <label for="initial-vdo-link">
+                VDO.Ninja View Link or Stream ID
+                <span aria-hidden="true">*</span>
+              </label>
+              <span id="initial-vdo-hint" class="field-hint">
+                Paste a <code>https://vdo.ninja/?view=STREAM_ID</code> URL,
+                <code>?room=ROOM_NAME</code> link, or bare Stream ID from your
+                phone or rear camera device.
+              </span>
+              <input
+                id="initial-vdo-link"
+                name="vdoNinjaLink"
+                type="text"
+                class="glimmer-input"
+                required
+                maxlength="256"
+                placeholder="https://vdo.ninja/?view=YOUR_STREAM_ID"
+                autocomplete="url"
+                autocorrect="off"
+                autocapitalize="none"
+                spellcheck="false"
+                enterkeyhint="go"
+                aria-invalid="false"
+                aria-describedby="initial-vdo-hint"
+                data-error="initial-vdo-error"
+              />
+              <div id="initial-vdo-error" class="field-error" hidden>
+                <span role="img" aria-label="Error">⚠</span>
+                <span id="initial-vdo-error-text">
+                  Enter a valid VDO.Ninja ?view= link, ?room= link, or stream
+                  ID.
+                </span>
+              </div>
+            </div>
+
+            <div class="form-grid prompt-options-grid">
+              <div class="field-col">
+                <label for="initial-vdo-password">
+                  Stream Password (Optional)
+                </label>
+                <div class="password-input-row">
+                  <input
+                    id="initial-vdo-password"
+                    name="streamPassword"
+                    type="password"
+                    class="glimmer-input expand"
+                    placeholder="Only if stream is encrypted"
+                    autocomplete="off"
+                    autocorrect="off"
+                    autocapitalize="none"
+                    spellcheck="false"
+                    enterkeyhint="go"
+                  />
+                  <button
+                    id="toggle-initial-pwd-btn"
+                    type="button"
+                    class="glimmer-btn compact"
+                    aria-pressed="false"
+                    aria-label="Show stream password"
+                  >
+                    Show
+                  </button>
+                </div>
+              </div>
+
+              <div class="field-col">
+                <label for="initial-position-select">Window Position</label>
+                <select
+                  id="initial-position-select"
+                  name="windowPosition"
+                  class="glimmer-select full-height-select"
+                >
+                  <option value="top-center">Top-Center (Visor)</option>
+                  <option value="top-left">Top-Left (Visor)</option>
+                  <option value="top-right">Top-Right (Visor)</option>
+                  <option value="bottom-left">Bottom-Left (Visor)</option>
+                  <option value="bottom-right">Bottom-Right (Visor)</option>
+                  <option value="world-pin">World Pin (6DoF)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="prompt-actions">
+              <button
+                id="initial-connect-btn"
+                type="submit"
+                class="glimmer-btn primary expand"
+              >
+                Connect VDO.Ninja Stream
+              </button>
+              <button
+                id="initial-dismiss-btn"
+                type="button"
+                class="glimmer-btn"
+              >
+                Explore 3D HUD First
+              </button>
+            </div>
+          </form>
+        </div>
+      </section>
+
       <!-- Non-modal compact diagnostic toast banner when needed -->
       <div id="diagnostic-banner" class="diagnostic-banner" hidden>
         <span id="diagnostic-text"></span>
-        <button id="retry-camera-btn" type="button" class="glimmer-btn compact">
-          Retry Camera
+        <button id="retry-stream-btn" type="button" class="glimmer-btn compact">
+          Retry Stream
         </button>
       </div>
     </main>
@@ -204,8 +365,9 @@
             </button>
             <p class="hint-text">
               Sign in to save your window position, mirror settings, and
-              preferred USB camera under your isolated Google UID in Cloud
-              Firestore. Guest mode works immediately without signing in.
+              VDO.Ninja view link (passwords automatically stripped) under your
+              isolated Google UID in Cloud Firestore. Guest mode works
+              immediately without signing in.
             </p>
           </div>
 
@@ -286,39 +448,92 @@
           </div>
         </section>
 
-        <!-- Section 3: USB-C UVC Camera & MediaDevices Inspector -->
-        <section class="dialog-section" aria-labelledby="cam-section-heading">
-          <h3 id="cam-section-heading">
-            3. USB-C UVC Camera &amp; ChromeXR Inspector
+        <!-- Section 3: VDO.Ninja WebRTC Stream Link & Active Remote Streams -->
+        <section class="dialog-section" aria-labelledby="vdo-section-heading">
+          <h3 id="vdo-section-heading">
+            3. VDO.Ninja WebRTC Stream &amp; Active Feeds
           </h3>
-          <div class="field-row">
-            <label for="camera-select">Enumerated Video Input</label>
-            <div class="inline-control-group">
-              <select id="camera-select" class="glimmer-select expand">
-                <option value="">Tap "Prompt &amp; Scan USB" first</option>
-              </select>
+          <form
+            id="dialog-vdo-form"
+            aria-labelledby="vdo-section-heading"
+            novalidate
+          >
+            <div class="field-col">
+              <label for="dialog-vdo-link">
+                VDO.Ninja View Link or Stream ID
+              </label>
+              <input
+                id="dialog-vdo-link"
+                name="vdoNinjaLink"
+                type="text"
+                class="glimmer-input"
+                required
+                maxlength="256"
+                placeholder="https://vdo.ninja/?view=YOUR_STREAM_ID"
+                autocomplete="url"
+                autocorrect="off"
+                autocapitalize="none"
+                spellcheck="false"
+                enterkeyhint="go"
+                aria-invalid="false"
+                data-error="dialog-vdo-error"
+              />
+              <div id="dialog-vdo-error" class="field-error" hidden>
+                <span role="img" aria-label="Error">⚠</span>
+                <span id="dialog-vdo-error-text"></span>
+              </div>
+            </div>
+
+            <div class="inline-control-group vdo-dialog-row">
+              <div class="field-col expand">
+                <label for="dialog-vdo-password">
+                  Optional Password (Not Stored)
+                </label>
+                <input
+                  id="dialog-vdo-password"
+                  name="streamPassword"
+                  type="password"
+                  class="glimmer-input"
+                  placeholder="Optional stream/room password"
+                  autocomplete="off"
+                  autocorrect="off"
+                  autocapitalize="none"
+                  spellcheck="false"
+                />
+              </div>
               <button
-                id="scan-usb-btn"
-                type="button"
-                class="glimmer-btn compact"
+                id="dialog-connect-vdo-btn"
+                type="submit"
+                class="glimmer-btn primary align-end-btn"
               >
-                Prompt &amp; Scan USB
+                Connect / Update
               </button>
             </div>
+          </form>
+
+          <div class="field-row vdo-stream-selector-row">
+            <label for="stream-select">Active Remote VDO.Ninja Streams</label>
+            <select id="stream-select" class="glimmer-select">
+              <option value="">No remote VDO.Ninja tracks active yet</option>
+            </select>
           </div>
 
-          <ul id="device-inspector-list" class="inspector-list">
-            <li>No cameras enumerated yet — grant browser camera prompt.</li>
+          <ul id="stream-inspector-list" class="inspector-list">
+            <li>
+              Idle — enter a VDO.Ninja view link or stream ID to subscribe via
+              WebRTC.
+            </li>
           </ul>
 
           <details class="help-details">
-            <summary>USB-C UVC &amp; XREAL Aura Compatibility Notes</summary>
+            <summary>How to Publish a Rear Camera with VDO.Ninja</summary>
             <p class="hint-text">
-              Rearview uses standard W3C
-              <code>navigator.mediaDevices</code> prompts with zero proprietary
-              protocols. Ensure your camera is UVC-compliant (USB Video Class
-              <code>0x0E</code>) over a data-capable USB-C connection and
-              exposed by the OS External Camera HAL in ChromeXR.
+              Open <code>https://vdo.ninja</code> on your phone, companion PC,
+              or wireless camera host, choose
+              <strong>Add your Camera to OBS</strong>, copy the generated
+              <code>?view=...</code> link, and paste it here. Rearview connects
+              directly over P2P WebRTC using <code>@vdoninja/sdk</code> with
+              zero <code>&lt;iframe&gt;</code> limitations inside stereo WebXR.
             </p>
           </details>
         </section>
@@ -376,6 +591,6 @@
       </div>
     </dialog>
 
-    <script type="module" src="main.js?v=3"></script>
+    <script type="module" src="main.js?v=4"></script>
   </body>
 </html>

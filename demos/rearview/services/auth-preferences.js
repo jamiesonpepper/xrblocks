@@ -7,6 +7,8 @@
 
 import {loadFirebaseConfig} from '../firebase-config.js';
 
+import {sanitizeVdoLinkForStorage} from './vdo-ninja-manager.js';
+
 export const WINDOW_POSITIONS = Object.freeze([
   'top-center',
   'top-left',
@@ -28,7 +30,7 @@ export const DEFAULT_PREFERENCES = Object.freeze({
   curvedPanel: false,
   daylightBoost: false,
   calmVisuals: false,
-  preferredCameraLabel: '',
+  vdoNinjaLink: '',
   worldAnchorOffset: Object.freeze({x: 0, y: 0, z: -1.1}),
 });
 
@@ -76,10 +78,7 @@ export function normalizePreferences(raw = {}) {
       typeof src.calmVisuals === 'boolean'
         ? src.calmVisuals
         : DEFAULT_PREFERENCES.calmVisuals,
-    preferredCameraLabel:
-      typeof src.preferredCameraLabel === 'string'
-        ? src.preferredCameraLabel.trim().slice(0, 128)
-        : DEFAULT_PREFERENCES.preferredCameraLabel,
+    vdoNinjaLink: sanitizeVdoLinkForStorage(src.vdoNinjaLink),
     worldAnchorOffset: {
       x: clampCoord(offsetSrc.x, DEFAULT_PREFERENCES.worldAnchorOffset.x),
       y: clampCoord(offsetSrc.y, DEFAULT_PREFERENCES.worldAnchorOffset.y),

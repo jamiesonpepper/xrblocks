@@ -7,7 +7,8 @@
  * - Optional inward curved arc geometry + rounded-corner Jetpack Glimmer frame
  * - Daylight Contrast Boost for bright ambient environments
  * - Safety-critical >500ms frozen-frame desaturation & high-contrast warning
- *   overlay so a stalled USB camera never masquerades as a clear blind spot
+ *   overlay so a stalled VDO.Ninja WebRTC stream never masquerades as a clear
+ *   blind spot
  */
 
 import * as THREE from 'three';
@@ -225,7 +226,7 @@ export class RearviewMirrorView extends THREE.Group {
   }
 
   /**
-   * Binds a live `<video>` element streaming the selected UVC USB camera.
+   * Binds a live `<video>` element streaming the active VDO.Ninja WebRTC track.
    * @param {HTMLVideoElement|null} videoEl
    * @param {{label?: string}} [meta]
    */
@@ -455,27 +456,30 @@ export class RearviewMirrorView extends THREE.Group {
 
     if (this.healthState === StreamHealthState.SHUTTER_PAUSED) {
       title = '◼ PRIVACY SHUTTER ON';
-      subtitle = 'USB camera hardware powered off';
+      subtitle = 'VDO.Ninja WebRTC stream disconnected';
     } else if (this.healthState === StreamHealthState.DISCONNECTED) {
-      title = '⚠ USB CAMERA DISCONNECTED';
-      subtitle = 'Reconnect USB-C cable to resume';
+      title = '⚠ VDO.NINJA DISCONNECTED';
+      subtitle = 'Remote publisher or WebRTC peer dropped';
       borderStroke = 'rgba(255, 184, 61, 0.96)';
     } else if (this.isStale) {
       title = '⚠ FEED STALE / FROZEN';
-      subtitle = 'No new USB frame (>500ms) — do not rely on view';
+      subtitle = 'No new video frame (>500ms) — do not rely on view';
       borderStroke = 'rgba(255, 184, 61, 0.96)';
-    } else if (this.healthState === StreamHealthState.PROMPTING) {
-      title = 'ALLOW USB CAMERA';
-      subtitle = 'Approve browser camera prompt to stream';
+    } else if (
+      this.healthState === StreamHealthState.WAITING ||
+      this.healthState === StreamHealthState.PROMPTING
+    ) {
+      title = 'WAITING FOR VDO.NINJA...';
+      subtitle = 'Keep your VDO.Ninja camera publisher active';
     } else if (
       this.healthState === StreamHealthState.IDLE &&
       !this.videoElement
     ) {
-      title = 'CONNECT USB CAMERA';
-      subtitle = 'Tap Connect USB Camera or open Menu ▴';
+      title = 'ENTER VDO.NINJA LINK';
+      subtitle = 'Paste your VDO.Ninja view link on screen';
     } else if (this.healthState === StreamHealthState.ERROR) {
-      title = '⚠ CAMERA UNAVAILABLE';
-      subtitle = 'Check USB-C UVC connection & site permission';
+      title = '⚠ STREAM UNAVAILABLE';
+      subtitle = 'Check VDO.Ninja view link, ID, or password';
       borderStroke = 'rgba(255, 184, 61, 0.96)';
     }
 
