@@ -116,6 +116,7 @@ export class UsbCameraManager {
     this._deviceChangeAttached = false;
     this._boundDeviceChange = () => this._handleDeviceChange();
     this._activeTrackCleanup = null;
+    this._cyclePromise = null;
   }
 
   setPreferredCameraLabel(label) {
@@ -154,10 +155,26 @@ export class UsbCameraManager {
       return [];
     }
     const all = await this._mediaDevices.enumerateDevices();
-    const ranked = rankVideoInputDevices(all, this.preferredCameraLabel);
-    this.devices = ranked;
-    this.hasExternalUsbCamera = ranked.some((d) => isExternalUsbDevice(d));
-    return ranked;
+    const videoInputs = all.filter(
+      (d) => d && (!d.kind || d.kind === 'videoinput') && d.deviceId
+    );
+    // Preserve the browser/OS natural enumeration order for all physical & USB
+    // cameras (only placing synthetic XR simulator cameras at the very end) so
+    // Switch Cam cycles predictably through every camera in order.
+    const realCameras = videoInputs.filter(
+      (d) =>
+        d.groupId !== 'simulator' && !SIMULATOR_CAMERA_REGEX.test(d.label || '')
+    );
+    const simCameras = videoInputs.filter(
+      (d) =>
+        d.groupId === 'simulator' || SIMULATOR_CAMERA_REGEX.test(d.label || '')
+    );
+    const naturalOrdered = [...realCameras, ...simCameras];
+    this.devices = naturalOrdered;
+    this.hasExternalUsbCamera = naturalOrdered.some((d) =>
+      isExternalUsbDevice(d)
+    );
+    return naturalOrdered;
   }
 
   async _openStreamWithFallback(exactDeviceId = null) {
@@ -284,23 +301,29 @@ export class UsbCameraManager {
       let stream = await this._openStreamWithFallback(explicitId);
 
       // Re-enumerate immediately after permission grant so full USB labels unlock
-      const ranked = await this.refreshDevices();
+      const stableDevices = await this.refreshDevices();
+      const prioritized = rankVideoInputDevices(
+        stableDevices,
+        this.preferredCameraLabel
+      );
       const openedTrack = stream.getVideoTracks?.()?.[0];
       const openedId = openedTrack?.getSettings?.()?.deviceId || explicitId;
 
       if (
         !explicitId &&
-        ranked.length > 0 &&
-        ranked[0].deviceId &&
-        ranked[0].deviceId !== openedId
+        prioritized.length > 0 &&
+        prioritized[0].deviceId &&
+        prioritized[0].deviceId !== openedId
       ) {
-        // Switch from default internal camera to prioritized external USB camera
+        // Switch from default internal camera to prioritized external USB or saved camera
         this._stopStream(stream);
-        stream = await this._openStreamWithFallback(ranked[0].deviceId);
-        this._bindActiveStream(stream, ranked[0]);
+        stream = await this._openStreamWithFallback(prioritized[0].deviceId);
+        this._bindActiveStream(stream, prioritized[0]);
       } else {
         const current =
-          ranked.find((d) => d.deviceId === openedId) || ranked[0] || null;
+          stableDevices.find((d) => d.deviceId === openedId) ||
+          prioritized[0] ||
+          null;
         this._bindActiveStream(stream, current);
       }
 
@@ -318,25 +341,80 @@ export class UsbCameraManager {
   }
 
   /**
-   * Cycles to the next or previous enumerated `videoinput` camera.
+   * Cycles sequentially through all enumerated `videoinput` cameras without
+   * skipping physical or USB devices, deduplicating concurrent triggers.
    * @param {number} [offset=1]
    */
   async cycleCamera(offset = 1) {
-    const list = await this.refreshDevices();
-    if (list.length === 0) return null;
-    if (list.length === 1 && this.status === 'streaming') {
-      return this.activeDevice;
+    if (this._cyclePromise) {
+      return this._cyclePromise;
     }
 
-    const curIdx = list.findIndex(
-      (d) => d.deviceId === this.activeDevice?.deviceId
-    );
-    const nextIdx =
-      curIdx === -1 ? 0 : (curIdx + offset + list.length) % list.length;
-    const target = list[nextIdx];
-    this.preferredCameraLabel = target.label || '';
-    await this.connectCamera({deviceId: target.deviceId});
-    return this.activeDevice;
+    this._cyclePromise = (async () => {
+      // If not yet streaming, prompt & unlock full device labels first
+      if (this.status !== 'streaming' || !this.activeDevice) {
+        const res = await this.connectCamera();
+        return res.activeDevice;
+      }
+
+      const list = await this.refreshDevices();
+      if (list.length === 0) return null;
+      if (list.length === 1) {
+        return this.activeDevice;
+      }
+
+      const curIdx = list.findIndex(
+        (d) => d.deviceId === this.activeDevice?.deviceId
+      );
+      const stepDir = offset >= 0 ? 1 : -1;
+
+      // Try the next camera in stable sequence; only step further if a stub/busy
+      // virtual camera driver fails to open.
+      let lastErr = null;
+      for (let attempt = 1; attempt <= list.length; attempt++) {
+        const nextIdx =
+          curIdx === -1
+            ? (attempt - 1) % list.length
+            : (((curIdx + stepDir * attempt) % list.length) + list.length) %
+              list.length;
+        const target = list[nextIdx];
+        if (!target?.deviceId) continue;
+        if (
+          target.deviceId === this.activeDevice?.deviceId &&
+          attempt < list.length
+        ) {
+          continue;
+        }
+
+        try {
+          // Release previous stream tracks first if switching physical devices
+          // to prevent USB hub / Windows driver lock contention.
+          if (this._activeTrackCleanup) {
+            this._activeTrackCleanup();
+            this._activeTrackCleanup = null;
+          }
+          if (this.activeStream) {
+            this._stopStream(this.activeStream);
+            this.activeStream = null;
+          }
+
+          await this.connectCamera({deviceId: target.deviceId});
+          this.preferredCameraLabel = this.activeDevice?.label || '';
+          return this.activeDevice;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+
+      if (lastErr) throw lastErr;
+      return this.activeDevice;
+    })();
+
+    try {
+      return await this._cyclePromise;
+    } finally {
+      this._cyclePromise = null;
+    }
   }
 
   /**

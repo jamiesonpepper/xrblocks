@@ -88,6 +88,7 @@ class GlimmerButton3D {
     this.hovered = false;
     this.active = false;
     this.warning = false;
+    this._lastTriggeredAtMs = -Infinity;
 
     this.canvas = document.createElement('canvas');
     this.canvas.width = canvasW;
@@ -143,6 +144,16 @@ class GlimmerButton3D {
   }
 
   trigger(reducedMotion = false) {
+    const now =
+      typeof performance !== 'undefined' ? performance.now() : Date.now();
+    // Guard against duplicate activation when XR Blocks desktop Simulator
+    // dispatches both mouseController.callSelectStart() and DOM pointerdown
+    // on the same physical mouse click.
+    if (now - this._lastTriggeredAtMs < 220) {
+      return;
+    }
+    this._lastTriggeredAtMs = now;
+
     if (!reducedMotion) {
       this.mesh.scale.setScalar(0.96);
       setTimeout(() => {
@@ -684,6 +695,17 @@ export class RearviewSpatialHud extends xb.Script {
 
   attachVideoElement(videoEl, meta = {}) {
     this.mirrorView.attachVideoElement(videoEl, meta);
+  }
+
+  setCameraRoster(devices = [], activeDevice = null) {
+    const total = Array.isArray(devices) ? devices.length : 0;
+    const idx =
+      total > 0
+        ? devices.findIndex((d) => d.deviceId === activeDevice?.deviceId)
+        : -1;
+    const label =
+      total > 1 && idx !== -1 ? `Cam (${idx + 1}/${total}) ↻` : 'Switch Cam';
+    this.buttonMap.get('switch_cam')?.setLabel(label);
   }
 
   clearVideo() {

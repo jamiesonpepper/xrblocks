@@ -201,4 +201,76 @@ describe('UsbCameraManager', () => {
     assert.ok(states.includes('disconnected'));
     assert.ok(states.includes('streaming'));
   });
+
+  it('cycles through EVERY physical and USB camera sequentially without ping-ponging or skipping any device', async () => {
+    const fakeMedia = createFakeMediaDevices([
+      {deviceId: 'pc-integrated', label: 'HD User Facing'},
+      {deviceId: 'pc-physical-2', label: 'FHD Capture Device'},
+      {deviceId: 'usb-cam-a', label: 'USB 2.0 UVC Camera A'},
+      {deviceId: 'usb-cam-b', label: 'Logitech USB Webcam B'},
+    ]);
+
+    const manager = new UsbCameraManager({mediaDevices: fakeMedia.api});
+    await manager.connectCamera();
+
+    const startId = manager.activeDevice.deviceId;
+    const initialOrder = manager.devices.map((d) => d.deviceId);
+    assert.equal(initialOrder.length, 4);
+
+    const visited = [startId];
+    for (let i = 0; i < 4; i++) {
+      const next = await manager.cycleCamera(1);
+      visited.push(next.deviceId);
+      // Device list order in UI / cycling must stay stable across switches
+      assert.deepEqual(
+        manager.devices.map((d) => d.deviceId),
+        initialOrder
+      );
+    }
+
+    // Must have visited all 4 distinct cameras and wrapped cleanly back to startId
+    const uniqueVisited = new Set(visited.slice(0, 4));
+    assert.equal(
+      uniqueVisited.size,
+      4,
+      `Expected all 4 cameras to be visited without skipping, got sequence: ${visited.join(' -> ')}`
+    );
+    assert.equal(visited[4], startId);
+  });
+
+  it('deduplicates simultaneous cycleCamera calls so a dual pointerdown + onSelectStart event never skips a camera', async () => {
+    const fakeMedia = createFakeMediaDevices([
+      {deviceId: 'cam-1', label: 'USB Camera 1'},
+      {deviceId: 'cam-2', label: 'Physical Camera 2'},
+      {deviceId: 'cam-3', label: 'USB Camera 3'},
+    ]);
+
+    const manager = new UsbCameraManager({mediaDevices: fakeMedia.api});
+    await manager.connectCamera({deviceId: 'cam-1'});
+    assert.equal(manager.activeDevice.deviceId, 'cam-1');
+
+    // Simulate Simulator firing onSelectStart and pointerdown simultaneously on one click
+    const [res1, res2] = await Promise.all([
+      manager.cycleCamera(1),
+      manager.cycleCamera(1),
+    ]);
+
+    assert.equal(manager.activeDevice.deviceId, 'cam-2');
+    assert.equal(res1.deviceId, 'cam-2');
+    assert.equal(res2.deviceId, 'cam-2');
+  });
+
+  it('prompts and connects cleanly if Switch Cam (cycleCamera) is clicked in XR before initial connection', async () => {
+    const fakeMedia = createFakeMediaDevices([
+      {deviceId: 'pc-integrated', label: 'HD User Facing'},
+      {deviceId: 'usb-cam-a', label: 'USB 2.0 UVC Camera A'},
+    ]);
+
+    const manager = new UsbCameraManager({mediaDevices: fakeMedia.api});
+    assert.equal(manager.status, 'idle');
+
+    const connected = await manager.cycleCamera(1);
+    assert.equal(manager.status, 'streaming');
+    assert.equal(connected.deviceId, 'usb-cam-a');
+  });
 });

@@ -22,8 +22,8 @@ import {
 import {
   UsbCameraManager,
   isExternalUsbDevice,
-} from './services/usb-camera-manager.js';
-import {RearviewSpatialHud} from './xr/rearview-hud.js';
+} from './services/usb-camera-manager.js?v=2';
+import {RearviewSpatialHud} from './xr/rearview-hud.js?v=2';
 
 const els = {
   video: document.getElementById('rearview-video-source'),
@@ -260,6 +260,7 @@ function renderDeviceInspector(devices, activeDevice) {
 
 function handleCameraManagerState(camState) {
   renderDeviceInspector(camState.devices, camState.activeDevice);
+  spatialHud.setCameraRoster(camState.devices, camState.activeDevice);
 
   if (camState.status === 'prompting') {
     healthMonitor.notifyPrompting();
