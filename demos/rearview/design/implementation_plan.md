@@ -69,7 +69,7 @@ This plan outlines a **100% standards-compliant, pure client-side WebXR architec
 > **Hardware Decision: Pure USB Video Class (UVC) Only — No Proprietary Bridges**
 >
 > - All proprietary protocols, cloud APIs, and local relay servers are excluded. Camera video never leaves the device.
-> - Because our live USB hardware scan confirmed the **Javiscam UBox E11** has a charge-only USB port (`5V`/`GND` only, no `D+`/`D-` data pins or UVC descriptors), it cannot be queried over USB by any OS or browser. Rearview targets **any standard UVC-compliant USB-C webcam / wearable mini camera**, and surfaces a clear in-app diagnostic if only internal cameras enumerate.
+> - Rearview targets standard **UVC-compliant (USB Video Class 1.1 / 1.5) USB-C webcams and wearable mini cameras** (USB Interface Class `0x0E`), and surfaces a clear in-app diagnostic if only internal cameras enumerate.
 
 > [!NOTE]
 > **XR Blocks `XRDeviceCamera` Integration: Two-Stage Browser Prompt & Post-Grant Re-Enumeration**
@@ -297,13 +297,13 @@ Task 1 (Firebase Hosting Templates + .gitignore + Standalone Scaffold)
 
 ## Risks and Mitigations
 
-| Risk                                                                                                       | Impact | Mitigation                                                                                                                                                                                                              |
-| :--------------------------------------------------------------------------------------------------------- | :----- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Parent workspace files (`../../build/xrblocks.js`) are outside `demos/rearview/` Firebase Hosting root** | High   | Use a self-contained browser `<script type="importmap">` pinned to HTTPS ESM CDNs (`jsdelivr` / `esm.sh`) matching `demos/aurallision/index.html`, verified in `firebase emulators:start --only hosting` before deploy. |
-| **Desired Firebase `<project-id>` already taken globally on GCP/Firebase**                                 | Low    | Confirm desired `<project-id>` (6–30 lowercase letters/digits/hyphens) with user before running `projects:create`, and append a suffix if globally claimed.                                                             |
-| **Stale ES modules cached by ChromeXR while iterating on glasses**                                         | Medium | Serve `Cache-Control: no-cache, no-store, must-revalidate` on `**/*.@(html                                                                                                                                              | js  | css)`in`firebase.json` plus cache-busted query strings on local CSS/JS entrypoints. |
-| **Non-UVC USB cameras (e.g., Javiscam UBox E11) have charge-only USB ports with no `D+`/`D-` data lines**  | High   | Require standard UVC-compliant USB-C camera hardware; surface an in-app diagnostic when only internal cameras enumerate.                                                                                                |
-| **Android XR / ChromeXR `ExternalCameraProvider` HAL availability on XREAL Aura Compute Puck USB-C port**  | High   | Include a live **MediaDevices Inspector** on the page so you can verify immediately on the hosted HTTPS URL which `videoinput` devices ChromeXR exposes when plugging into the Puck.                                    |
+| Risk | Impact | Mitigation |
+| :--- | :--- | :--- |
+| **Parent workspace files (`../../build/xrblocks.js`) are outside `demos/rearview/` Firebase Hosting root** | High | Use a self-contained browser `<script type="importmap">` pinned to HTTPS ESM CDNs (`jsdelivr` / `esm.sh`) matching `demos/aurallision/index.html`, verified in `firebase emulators:start --only hosting` before deploy. |
+| **Desired Firebase `<project-id>` already taken globally on GCP/Firebase** | Low | Confirm desired `<project-id>` (6–30 lowercase letters/digits/hyphens) with user before running `projects:create`, and append a suffix if globally claimed. |
+| **Stale ES modules cached by ChromeXR while iterating on glasses** | Medium | Serve `Cache-Control: no-cache, no-store, must-revalidate` on `.html`, `.js`, and `.css` assets in `firebase.json` plus cache-busted query strings on local CSS/JS entrypoints. |
+| **Charge-only USB cables or non-UVC devices fail to enumerate as `videoinput`** | Medium | Require a data-capable USB-C connection and UVC-compliant camera hardware; surface an in-app diagnostic when only internal cameras enumerate. |
+| **Android XR / ChromeXR `ExternalCameraProvider` HAL availability on XREAL Aura Compute Puck USB-C port** | High | Include a live **MediaDevices Inspector** on the page so you can verify immediately on the hosted HTTPS URL which `videoinput` devices ChromeXR exposes when plugging into the Puck. |
 
 ---
 

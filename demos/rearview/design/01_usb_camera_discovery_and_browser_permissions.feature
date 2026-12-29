@@ -47,5 +47,5 @@ Feature: Standards-Compliant USB Camera Discovery, Browser Permission Prompts, a
       | Condition                              | ExpectedRearviewDiagnostic                                                                                   |
       | NotAllowedError (Prompt denied)        | Explain that camera permission was blocked and guide the user to re-enable camera access in ChromeXR site settings |
       | NotReadableError (Hardware in use)     | Explain that another app or tab holds exclusive USB camera access and offer a one-tap "Retry Camera" button  |
-      | Only internal camera found / No USB UVC| Display enumerated cameras and note that the USB device must be UVC-compliant (charge-only cameras like UBox E11 lack USB data lines, and Android XR must expose the port via External Camera HAL) |
+      | Only internal camera found / No USB UVC| Display enumerated cameras and note that a data-capable USB-C cable, UVC-compliant camera, and OS External Camera HAL support are required |
     Then Rearview should keep the UI responsive and allow retrying once the user plugs in a compliant UVC camera

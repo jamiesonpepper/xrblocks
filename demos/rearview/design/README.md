@@ -4,14 +4,10 @@
 
 ---
 
-## Hardware Compatibility Notice: UBox E11 vs. Standard USB-C UVC Cameras
+## Hardware Standard: UVC-Compliant USB-C Cameras
 
-> [!IMPORTANT]
-> **Why the Javiscam UBox E11 Cannot Be Queried Over USB-C by ChromeXR**
->
-> - Our live Windows USB bus / `Win32_PnPEntity` / `Kernel-PnP` scan with the **Javiscam UBox E11** physically plugged into USB confirmed **zero USB device enumeration** at the hardware level.
-> - The UBox E11 is a battery-powered proprietary Wi-Fi camera whose USB port is wired strictly to its 5V battery-charging circuit (`VBUS` + `GND` only, with `D+`/`D-` USB data pins physically unconnected and no USB Video Class firmware). Because it never signals on the USB data bus, **neither XREAL Aura, Android XR, ChromeXR, `getUserMedia()`, nor WebUSB can detect or query the UBox E11 over a USB-C cable**.
-> - **Standards-Compliant Hardware Requirement:** To connect directly to the USB-C port on XREAL Aura (or any PC/XR device) and query the camera via standard ChromeXR browser prompts with zero proprietary software, use **any UVC-compliant (USB Video Class 1.1 / 1.5) USB-C camera or mini webcam** (plug-and-play USB cameras exposing USB Interface Class `0x0E`). Rearview works out of the box with any compliant UVC webcam.
+- **Plug-and-Play USB Video Class (UVC 1.1 / 1.5):** Rearview works out of the box with any standard UVC-compliant USB-C webcam or wearable mini camera (USB Interface Class `0x0E`) plugged directly into XREAL Aura (or any WebXR-capable host).
+- **Zero Proprietary Drivers or Apps:** Camera enumeration, permission prompts, and video capture run strictly through W3C `navigator.mediaDevices` (`getUserMedia`, `enumerateDevices`, `devicechange`) and XR Blocks' `xb.core.deviceCamera`.
 
 ---
 
