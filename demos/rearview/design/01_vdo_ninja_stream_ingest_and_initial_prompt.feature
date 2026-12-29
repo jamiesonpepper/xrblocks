@@ -19,6 +19,18 @@ Feature: Initial Screen VDO.Ninja Link Prompt and Direct WebRTC Stream Ingest fo
       | Optional Google Sign-In     | Pre-fills and syncs the user's saved "vdoNinjaLink" from Cloud Firestore across devices      |
     And if the user has a previously saved "vdoNinjaLink" (from Cloud Firestore or guest "localStorage"), the input should pre-fill on the initial screen ready for one-tap confirmation
 
+  Scenario: Passing the VDO.Ninja stream URL or ID directly via a URL query parameter
+    Given the user opens Rearview with a VDO.Ninja launch parameter in the page URL:
+      | LaunchUrlQueryExample                                                                 | ExpectedAutoConnectTarget                                          |
+      | ?vdo=https%3A%2F%2Fvdo.ninja%2F%3Fview%3DrearCam01                                    | Auto-connects to "https://vdo.ninja/?view=rearCam01"               |
+      | ?vdo=https://vdo.ninja/?view=rearCam01&room=bikeRoom&password=secret                  | Reassembles unencoded nested query params and auto-connects        |
+      | ?stream=helmet_cam_99                                                                 | Auto-connects to stream ID "helmet_cam_99"                         |
+      | ?view=rearCam01&wss2=apibackup.vdo.ninja                                              | Auto-connects using direct "?view=" / "?room=" query parameters    |
+    When Rearview initializes on page load
+    Then Rearview should automatically dismiss the initial screen prompt and begin connecting to the specified VDO.Ninja stream
+    And if the launch URL included any "&password=" parameter, Rearview must scrub the plaintext password from the browser address bar via "history.replaceState" and strip it before persisting "vdoNinjaLink"
+    And if the URL parameter contains a malformed VDO.Ninja value, Rearview must keep the initial prompt open with the value pre-filled and display an actionable validation message
+
   Scenario: Parsing VDO.Ninja view links, room links, custom signaling hosts, and bare stream IDs
     Given the user enters a VDO.Ninja source on the initial screen prompt:
       | UserInputExample                                                      | ParsedViewerConfig                                                      |

@@ -14,8 +14,9 @@ Instead of plugging a physical USB camera or DisplayPort-In device directly into
 2. **Direct WebRTC `MediaStream` -> Three.js `VideoTexture` (No Cross-Origin `<iframe>` Trap):**
    - Standard HTML `<iframe>` embeds cannot be rendered inside an active stereo WebXR `immersive-ar` WebGL session and cannot be copied into WebGL textures due to browser Same-Origin Policy.
    - Using `@vdoninja/sdk` (`VDONinjaSDK` with `salt: 'vdo.ninja'`) negotiates the encrypted WebRTC peer connection directly in JavaScript and emits raw `MediaStreamTrack`s, feeding `<video>` -> `THREE.VideoTexture` -> `RearviewMirrorView` at native 30–60 fps with ultra-low P2P WebRTC latency.
-3. **Initial Screen Prompt + Per-User Cloud Firestore Pre-Fill:**
-   - Typing URLs on AR glasses can be tedious. When signed in with **Google Sign-In**, your sanitized `vdoNinjaLink` and preferred **Window Position** (`top-center`, `top-left`, `top-right`, `bottom-left`, `bottom-right`, or 6DoF `world-pin`) are stored strictly under `users/{uid}/settings/preferences` in Cloud Firestore — so you can set your VDO.Ninja link once on a phone/PC and have it **automatically pre-filled on the initial screen** on XREAL Aura.
+3. **Initial Screen Prompt, URL Query Launch (`?vdo=...`), & Per-User Cloud Firestore Pre-Fill:**
+   - You can pass a VDO.Ninja stream directly in the Rearview URL (e.g. `https://xrblocks-rearview.web.app/?vdo=https://vdo.ninja/?view=YOUR_STREAM_ID`, `?stream=YOUR_STREAM_ID`, or `?view=YOUR_STREAM_ID`) to skip the initial prompt and auto-connect immediately on launch (ideal for QR codes, bookmarks, or companion-phone launches).
+   - Otherwise, when signed in with **Google Sign-In**, your sanitized `vdoNinjaLink` and preferred **Window Position** (`top-center`, `top-left`, `top-right`, `bottom-left`, `bottom-right`, or 6DoF `world-pin`) are stored strictly under `users/{uid}/settings/preferences` in Cloud Firestore — so you can set your VDO.Ninja link once on a phone/PC and have it **automatically pre-filled on the initial screen** on XREAL Aura.
 
 ---
 
@@ -93,7 +94,7 @@ demos/rearview/
 ### 4. Boundaries
 
 - **Always do:**
-  - Prompt for the VDO.Ninja link on the initial screen (pre-filling saved `vdoNinjaLink` if available) and strip any `&password=` query parameters before persisting `vdoNinjaLink` to `localStorage` or Cloud Firestore.
+  - Prompt for the VDO.Ninja link on the initial screen (or auto-connect immediately when passed via a `?vdo=`, `?url=`, `?link=`, `?stream=`, `?view=`, or `?room=` URL query parameter), pre-fill saved `vdoNinjaLink` if available, scrub any URL-passed `&password=` via `history.replaceState`, and strip `&password=` before persisting `vdoNinjaLink` to `localStorage` or Cloud Firestore.
   - Use the official `@vdoninja/sdk` for VDO.Ninja signaling (direct raw WebSocket access to VDO.Ninja handshake servers is prohibited by upstream policy).
   - Delegate any `firestore.rules` updates to the `firestore-rules-author` subagent.
   - Keep XREAL Aura's central 60% FOV clear (`#000000` alpha-`0` surround) in all Visor slots and flag frozen WebRTC frames within `500 ms`.

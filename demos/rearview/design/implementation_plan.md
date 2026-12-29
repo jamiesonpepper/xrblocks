@@ -60,9 +60,10 @@ This plan updates **Rearview** (`demos/rearview/`, hosted on Firebase project **
 > - Using Steve Seguin's official `@vdoninja/sdk@1.6.2` (`VDONinjaSDK` with `salt: 'vdo.ninja'`) complies with VDO.Ninja's signaling policy, handles STUN/TURN traversal and ICE auto-recovery, and delivers native `MediaStreamTrack` objects directly to our `<video>` -> `THREE.VideoTexture` shader pipeline.
 
 > [!TIP]
-> **UX Decision: Initial Screen VDO.Ninja Prompt + Cloud Pre-Fill**
+> **UX Decision: Initial Screen VDO.Ninja Prompt, URL Query Auto-Connect (`?vdo=`), + Cloud Pre-Fill**
 >
-> - On launch, Rearview displays a clean, focused initial prompt card asking for the **VDO.Ninja View Link or Stream ID** (plus an optional password field and quick Window Position selector).
+> - Users can launch directly into a stream via URL parameters (`?vdo=<url_or_id>`, `?url=`, `?link=`, `?stream=`, or direct `?view=` / `?room=`), supporting both percent-encoded and unencoded nested VDO.Ninja URLs while scrubbing any `&password=` parameter from `window.history.replaceState`.
+> - When opened without a URL stream parameter, Rearview displays a clean, focused initial prompt card asking for the **VDO.Ninja View Link or Stream ID** (plus an optional password field and quick Window Position selector).
 > - Signing in with Google syncs the sanitized `vdoNinjaLink` (with any `&password=` query parameter stripped for security) to `users/{uid}/settings/preferences` in Cloud Firestore, pre-filling the prompt on XREAL Aura so the user only needs a single tap to connect.
 
 > [!WARNING]

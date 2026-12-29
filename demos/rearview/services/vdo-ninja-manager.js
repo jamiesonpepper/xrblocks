@@ -9,6 +9,200 @@
 
 const BARE_STREAM_ID_REGEX = /^[A-Za-z0-9_-]{1,64}$/;
 const PASSWORD_PARAM_KEYS = ['password', 'pw', 'p'];
+const LAUNCH_LINK_KEYS = [
+  'vdo',
+  'vdourl',
+  'vdoninjalink',
+  'stream',
+  'link',
+  'url',
+];
+const DIRECT_VDO_TRIGGER_KEYS = ['view', 'v', 'streamid', 'room', 'r', 'push'];
+const PASSTHROUGH_VDO_KEYS = [
+  'view',
+  'v',
+  'streamid',
+  's',
+  'push',
+  'room',
+  'r',
+  'password',
+  'pw',
+  'p',
+  'wss',
+  'wss2',
+  'host',
+  'hash',
+  'nopassword',
+  'scene',
+];
+
+function hasParamCI(params, targetName) {
+  const lower = targetName.toLowerCase();
+  for (const key of params.keys()) {
+    if (key.toLowerCase() === lower) return true;
+  }
+  return false;
+}
+
+function findEntryCI(params, candidateNames) {
+  const lowerSet = new Set(candidateNames.map((n) => n.toLowerCase()));
+  for (const [key, value] of params.entries()) {
+    if (lowerSet.has(key.toLowerCase()) && value && value.trim()) {
+      return {key, value};
+    }
+  }
+  return null;
+}
+
+function deleteParamsCI(params, candidateNames) {
+  const lowerSet = new Set(candidateNames.map((n) => n.toLowerCase()));
+  let deleted = false;
+  for (const key of [...params.keys()]) {
+    if (lowerSet.has(key.toLowerCase())) {
+      params.delete(key);
+      deleted = true;
+    }
+  }
+  return deleted;
+}
+
+/**
+ * Extracts a VDO.Ninja stream URL, room link, or stream ID passed via the host
+ * page's URL query string (`?vdo=`, `?url=`, `?link=`, `?stream=`, or direct
+ * `?view=` / `?room=`), gracefully reassembling unencoded nested VDO.Ninja
+ * `&` parameters and producing a password-scrubbed query string for
+ * `history.replaceState`.
+ * @param {string|unknown} searchString
+ */
+export function extractVdoLaunchParams(searchString) {
+  if (typeof searchString !== 'string') return null;
+  const trimmed = searchString.trim();
+  const rawQuery = trimmed.startsWith('?') ? trimmed.slice(1) : trimmed;
+  if (!rawQuery) return null;
+
+  const outerParams = new URLSearchParams(rawQuery);
+  const launchEntry = findEntryCI(outerParams, LAUNCH_LINK_KEYS);
+
+  if (launchEntry) {
+    const primaryKey = launchEntry.key;
+    const primaryVal = launchEntry.value.trim();
+    const urlCandidate = /^https?:\/\//i.test(primaryVal)
+      ? primaryVal
+      : /^[a-z0-9.-]+\.[a-z]{2,}\//i.test(primaryVal)
+        ? `https://${primaryVal}`
+        : null;
+
+    if (urlCandidate) {
+      try {
+        const innerUrl = new URL(urlCandidate);
+        for (const [k, v] of outerParams.entries()) {
+          if (k.toLowerCase() === primaryKey.toLowerCase()) continue;
+          if (
+            PASSTHROUGH_VDO_KEYS.includes(k.toLowerCase()) &&
+            !hasParamCI(innerUrl.searchParams, k)
+          ) {
+            innerUrl.searchParams.set(k, v);
+          }
+        }
+
+        const rawInput = innerUrl.toString();
+        const hadInnerPwd = PASSWORD_PARAM_KEYS.some((p) =>
+          hasParamCI(innerUrl.searchParams, p)
+        );
+        const cleanOuter = new URLSearchParams(outerParams);
+        const hadOuterPwd = deleteParamsCI(cleanOuter, PASSWORD_PARAM_KEYS);
+        for (const key of [...cleanOuter.keys()]) {
+          if (
+            key.toLowerCase() !== primaryKey.toLowerCase() &&
+            PASSTHROUGH_VDO_KEYS.includes(key.toLowerCase())
+          ) {
+            cleanOuter.delete(key);
+          }
+        }
+
+        const sanitizedInner = sanitizeVdoLinkForStorage(rawInput);
+        if (sanitizedInner) {
+          cleanOuter.set(primaryKey, sanitizedInner);
+        }
+        const qs = cleanOuter.toString();
+
+        return {
+          rawInput,
+          explicitPassword: '',
+          hadPasswordInUrl: hadInnerPwd || hadOuterPwd,
+          sanitizedSearch: qs ? `?${qs}` : '',
+        };
+      } catch {
+        // Fall through to non-URL handling so parseVdoNinjaInput surfaces a clean error
+      }
+    }
+
+    const extraVdoKeys = [
+      'room',
+      'r',
+      'wss',
+      'wss2',
+      'host',
+      'hash',
+      'nopassword',
+    ];
+    if (
+      BARE_STREAM_ID_REGEX.test(primaryVal) &&
+      findEntryCI(outerParams, extraVdoKeys)
+    ) {
+      const synthUrl = new URL('https://vdo.ninja/');
+      synthUrl.searchParams.set('view', primaryVal);
+      for (const [k, v] of outerParams.entries()) {
+        if (PASSTHROUGH_VDO_KEYS.includes(k.toLowerCase())) {
+          synthUrl.searchParams.set(k, v);
+        }
+      }
+      const cleanOuter = new URLSearchParams(outerParams);
+      const hadOuterPwd = deleteParamsCI(cleanOuter, PASSWORD_PARAM_KEYS);
+      const qs = cleanOuter.toString();
+      return {
+        rawInput: synthUrl.toString(),
+        explicitPassword: '',
+        hadPasswordInUrl: hadOuterPwd,
+        sanitizedSearch: qs ? `?${qs}` : '',
+      };
+    }
+
+    const pwdEntry = findEntryCI(outerParams, PASSWORD_PARAM_KEYS);
+    const cleanOuter = new URLSearchParams(outerParams);
+    const hadOuterPwd = deleteParamsCI(cleanOuter, PASSWORD_PARAM_KEYS);
+    const qs = cleanOuter.toString();
+
+    return {
+      rawInput: primaryVal,
+      explicitPassword: pwdEntry ? pwdEntry.value.trim() : '',
+      hadPasswordInUrl: hadOuterPwd,
+      sanitizedSearch: qs ? `?${qs}` : '',
+    };
+  }
+
+  if (findEntryCI(outerParams, DIRECT_VDO_TRIGGER_KEYS)) {
+    const synthUrl = new URL('https://vdo.ninja/');
+    for (const [k, v] of outerParams.entries()) {
+      if (PASSTHROUGH_VDO_KEYS.includes(k.toLowerCase())) {
+        synthUrl.searchParams.set(k, v);
+      }
+    }
+    const cleanOuter = new URLSearchParams(outerParams);
+    const hadOuterPwd = deleteParamsCI(cleanOuter, PASSWORD_PARAM_KEYS);
+    const qs = cleanOuter.toString();
+
+    return {
+      rawInput: synthUrl.toString(),
+      explicitPassword: '',
+      hadPasswordInUrl: hadOuterPwd,
+      sanitizedSearch: qs ? `?${qs}` : '',
+    };
+  }
+
+  return null;
+}
 
 /**
  * Strips any sensitive password parameters from a VDO.Ninja link before

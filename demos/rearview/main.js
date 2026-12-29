@@ -17,16 +17,17 @@ import {
   AuthPreferencesService,
   ROTATION_DEGREES,
   WINDOW_POSITIONS,
-} from './services/auth-preferences.js?v=4';
+} from './services/auth-preferences.js?v=5';
 import {
   StreamHealthMonitor,
   StreamHealthState,
-} from './services/stream-health-monitor.js?v=4';
+} from './services/stream-health-monitor.js?v=5';
 import {
   VdoNinjaStreamManager,
+  extractVdoLaunchParams,
   parseVdoNinjaInput,
-} from './services/vdo-ninja-manager.js?v=4';
-import {RearviewSpatialHud} from './xr/rearview-hud.js?v=4';
+} from './services/vdo-ninja-manager.js?v=5';
+import {RearviewSpatialHud} from './xr/rearview-hud.js?v=5';
 
 const els = {
   video: document.getElementById('rearview-video-source'),
@@ -900,16 +901,81 @@ function bindUiEvents() {
 
 // ---------- Bootstrap ----------
 
+function processLaunchUrlParams() {
+  const launch = extractVdoLaunchParams(window.location.search);
+  if (!launch) return null;
+
+  if (
+    launch.hadPasswordInUrl &&
+    typeof window.history?.replaceState === 'function'
+  ) {
+    const cleanUrl = `${window.location.pathname}${launch.sanitizedSearch}${window.location.hash}`;
+    window.history.replaceState(null, '', cleanUrl);
+  }
+
+  userEditedInitialLink = true;
+
+  let parsed;
+  try {
+    parsed = parseVdoNinjaInput(launch.rawInput, launch.explicitPassword);
+  } catch (err) {
+    if (els.initialVdoLink) {
+      els.initialVdoLink.value = launch.rawInput;
+    }
+    setFieldValidationError(
+      els.initialVdoLink,
+      els.initialVdoError,
+      els.initialVdoErrorText,
+      err?.message || 'Invalid VDO.Ninja URL parameter.'
+    );
+    els.initialVdoLink?.focus();
+    return null;
+  }
+
+  if (els.initialVdoLink) els.initialVdoLink.value = parsed.sanitizedLink;
+  if (els.dialogVdoLink) els.dialogVdoLink.value = parsed.sanitizedLink;
+  closeInitialPromptOverlay();
+
+  return {
+    rawInput: launch.rawInput,
+    explicitPassword: launch.explicitPassword,
+    sanitizedLink: parsed.sanitizedLink,
+    parsed,
+  };
+}
+
 document.addEventListener('DOMContentLoaded', async () => {
   setupDialogControls();
   bindUiEvents();
   hydrateDomFromPreferences(authPrefs.getPreferences());
 
-  // Prompt for the VDO.Ninja link immediately on the initial screen
-  els.initialVdoLink?.focus();
+  const autoLaunch = processLaunchUrlParams();
+  if (!autoLaunch && !els.initialPromptOverlay?.hidden) {
+    // Prompt for the VDO.Ninja link immediately on the initial screen
+    els.initialVdoLink?.focus();
+  }
 
   authPrefs.onChange((snapshot) => renderAuthStatus(snapshot));
   startHealthWatchdogLoop();
 
-  await Promise.all([initXRBlocks(), authPrefs.init()]);
+  const startupTasks = [initXRBlocks(), authPrefs.init()];
+  if (autoLaunch) {
+    startupTasks.push(
+      vdoManager
+        .connectFromInput(autoLaunch.rawInput, autoLaunch.explicitPassword)
+        .catch((err) => {
+          console.warn(
+            '[Rearview] URL parameter VDO.Ninja connection error:',
+            err?.message || err
+          );
+          announce(vdoManager.diagnosticMessage, true);
+        })
+    );
+  }
+
+  await Promise.all(startupTasks);
+
+  if (autoLaunch) {
+    authPrefs.updatePreferences({vdoNinjaLink: autoLaunch.sanitizedLink});
+  }
 });

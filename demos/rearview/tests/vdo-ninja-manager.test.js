@@ -3,6 +3,7 @@ import {describe, it} from 'node:test';
 
 import {
   VdoNinjaStreamManager,
+  extractVdoLaunchParams,
   parseVdoNinjaInput,
   sanitizeVdoLinkForStorage,
 } from '../services/vdo-ninja-manager.js';
@@ -118,6 +119,64 @@ describe('parseVdoNinjaInput & sanitizeVdoLinkForStorage', () => {
     assert.equal(clean.includes('alsoSecret'), false);
     assert.equal(clean.includes('view=cam1'), true);
     assert.equal(clean.includes('room=myRoom'), true);
+  });
+
+  it('extracts encoded and unencoded VDO.Ninja stream URLs, bare stream IDs, and direct ?view=/?room= launch parameters while scrubbing passwords', () => {
+    assert.equal(extractVdoLaunchParams(''), null);
+    assert.equal(extractVdoLaunchParams('?pos=top-left'), null);
+
+    // 1. Percent-encoded ?vdo= URL with password
+    const encoded = extractVdoLaunchParams(
+      `?vdo=${encodeURIComponent('https://vdo.ninja/?view=rearCam01&password=encSecret')}`
+    );
+    assert.ok(encoded);
+    const parsedEncoded = parseVdoNinjaInput(
+      encoded.rawInput,
+      encoded.explicitPassword
+    );
+    assert.deepEqual(parsedEncoded.streamIds, ['rearCam01']);
+    assert.equal(parsedEncoded.password, 'encSecret');
+    assert.equal(encoded.hadPasswordInUrl, true);
+    assert.equal(encoded.sanitizedSearch.includes('encSecret'), false);
+    assert.equal(encoded.sanitizedSearch.includes('rearCam01'), true);
+
+    // 2. Unencoded nested VDO.Ninja URL where &room= and &password= split into outer query params
+    const unencoded = extractVdoLaunchParams(
+      '?vdo=https://vdo.ninja/?view=rearCam02&room=bikeRoom&password=rawSecret&wss2=apibackup.vdo.ninja'
+    );
+    assert.ok(unencoded);
+    const parsedUnencoded = parseVdoNinjaInput(
+      unencoded.rawInput,
+      unencoded.explicitPassword
+    );
+    assert.deepEqual(parsedUnencoded.streamIds, ['rearCam02']);
+    assert.equal(parsedUnencoded.room, 'bikeRoom');
+    assert.equal(parsedUnencoded.password, 'rawSecret');
+    assert.equal(parsedUnencoded.host, 'wss://apibackup.vdo.ninja');
+    assert.equal(unencoded.hadPasswordInUrl, true);
+    assert.equal(unencoded.sanitizedSearch.includes('rawSecret'), false);
+
+    // 3. Shorthand ?stream= / ?url= / ?link= bare stream ID
+    const shorthand = extractVdoLaunchParams('?stream=helmet_cam_99');
+    assert.ok(shorthand);
+    const parsedShort = parseVdoNinjaInput(
+      shorthand.rawInput,
+      shorthand.explicitPassword
+    );
+    assert.deepEqual(parsedShort.streamIds, ['helmet_cam_99']);
+    assert.equal(shorthand.hadPasswordInUrl, false);
+
+    // 4. Direct ?view= or ?room= query parameters on Rearview URL
+    const directView = extractVdoLaunchParams(
+      '?view=direct_cam_7&wss2=apibackup.vdo.ninja'
+    );
+    assert.ok(directView);
+    const parsedDirect = parseVdoNinjaInput(
+      directView.rawInput,
+      directView.explicitPassword
+    );
+    assert.deepEqual(parsedDirect.streamIds, ['direct_cam_7']);
+    assert.equal(parsedDirect.host, 'wss://apibackup.vdo.ninja');
   });
 });
 
