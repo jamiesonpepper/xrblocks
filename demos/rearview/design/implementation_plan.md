@@ -1,8 +1,8 @@
-# Implementation Plan: Rearview (Pure WebXR + USB UVC Camera on XREAL Aura / ChromeXR + Firebase Hosting)
+# Implementation Plan: Rearview (Pure WebXR + USB UVC Camera on XREAL Aura + Firebase `xrblocks-rearview`)
 
 ## Overview
 
-This plan outlines a **100% standards-compliant, pure client-side WebXR architecture** for **Rearview** (`demos/rearview/`) built on **XR Blocks** and deployed as a standalone static HTTPS site on a **net-new Firebase Hosting project** (`https://<project-id>.web.app`). Serving Rearview wirelessly over Firebase Hosting's automatic HTTPS Secure Context satisfies ChromeXR's security requirements for both WebXR (`immersive-ar`) and `navigator.mediaDevices.getUserMedia()` while leaving **XREAL Aura's physical USB-C port completely free for the external UVC-compliant USB-C camera** — with **zero proprietary protocols, zero companion apps, and zero custom backend servers**.
+This plan defines a **100% standards-compliant, pure client-side WebXR architecture** for **Rearview** (`demos/rearview/`) built on **XR Blocks** and hosted on the net-new **Firebase** project **`xrblocks-rearview`** (`https://xrblocks-rearview.web.app`). It pairs wireless HTTPS Firebase Hosting (leaving XREAL Aura's physical USB-C port completely free for a standard **UVC-compliant USB-C camera**) with user-selectable spatial **Window Positioning**, optional **Firebase Google Authentication**, and strict per-UID **Cloud Firestore** preference persistence (`users/{uid}/settings/preferences`) modeled directly on the `aurallision` and `homexr` branches.
 
 ---
 
@@ -10,47 +10,43 @@ This plan outlines a **100% standards-compliant, pure client-side WebXR architec
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│           Firebase Hosting CDN (Net-New Firebase Project — Spark Tier)       │
+│         Firebase Project: xrblocks-rearview (Hosting + Auth + Firestore)     │
 │                                                                              │
-│  • URL: https://<project-id>.web.app (Zero-config TLS/HTTPS Secure Context)  │
-│  • Root: demos/rearview/ ("public": ".", standalone CDN ES Module importmap) │
-│  • Headers: Permissions-Policy: camera=(self), xr-spatial-tracking=(self)    │
-│             Cache-Control: no-cache, no-store, must-revalidate               │
-│  • Git Hygiene: .firebaserc & firebase.json gitignored (.example templates)  │
-└──────────────────────────────────────┬───────────────────────────────────────┘
-                                       │ (HTTPS over Wi-Fi — Frees USB-C Port!)
-                                       ▼
-┌──────────────────────────────────────────────────────────────────────────────┐
-│      XREAL Aura (ChromeXR) + USB-C UVC Camera (USB Video Class 0x0E)         │
-│                                                                              │
-│  • Standard USB-C UVC Webcam plugged directly into XREAL Aura USB-C port     │
-│  • Android XR Camera2 External Camera HAL / Desktop OS UVC Driver            │
-│  • Browser Native Permission Prompt: navigator.mediaDevices.getUserMedia()   │
-│  • Post-Grant Full Hardware Discovery: navigator.mediaDevices.enumerateDevices│
-│  • Hot-Plug Detection: navigator.mediaDevices 'devicechange' + track 'ended' │
-└──────────────────────────────────────┬───────────────────────────────────────┘
-                                       │ (100% Local GPU MediaStream — <50ms)
-                                       ▼
-┌──────────────────────────────────────────────────────────────────────────────┐
+│  • Firebase Hosting: https://xrblocks-rearview.web.app ("public": ".")       │
+│    - Serves standalone CDN ESM importmap + dynamic /__/firebase/init.json    │
+│    - Headers: Permissions-Policy: camera=(self), xr-spatial-tracking=(self)  │
+│               Cache-Control: no-cache, no-store, must-revalidate             │
+│    - Git Hygiene: .firebaserc & firebase.json gitignored (.example templates)│
+│  • Firebase Auth: Optional Google Sign-In (Google "G" UI; popup + redirect)  │
+│  • Cloud Firestore: users/{uid}/settings/preferences (Strict per-UID rules)  │
+└──────────────────────┬───────────────────────────────────────▲───────────────┘
+                       │ (HTTPS Delivery & Auth)               │ (Debounced Per-UID
+                       ▼                                       │  Preference Sync)
+┌──────────────────────────────────────────────────────────────┴───────────────┐
 │             Pure Client-Side XR Blocks Application (demos/rearview/)         │
 │                                                                              │
 │  ┌─────────────────────────────────┐   ┌──────────────────────────────────┐  │
-│  │ UsbCameraManager                │   │ StreamHealthMonitor (Safety)     │  │
-│  │ • Two-stage prompt + re-enum    │   │ • requestVideoFrameCallback +    │  │
-│  │ • Auto-prioritizes external USB │   │   currentTime advancement check  │  │
-│  │   over internal world/front cam │   │ • >500ms => STALE / FROZEN alert │  │
-│  │ • OverconstrainedError fallback │   │ • Track mute / USB unplug handler│  │
-│  │ • Binds xb.core.deviceCamera    │   │ • True hardware track.stop()     │  │
+│  │ AuthPreferencesService          │   │ UsbCameraManager (W3C UVC)       │  │
+│  │ • Dynamic /__/firebase/init.json│   │ • getUserMedia() browser prompt  │  │
+│  │ • Optional Google Sign-In       │   │ • Post-grant enumerateDevices()  │  │
+│  │ • Syncs windowPosition, size,   │   │ • Matches preferredCameraLabel   │  │
+│  │   mirror, rotation, cameraLabel │   │   or external USB/UVC heuristic  │  │
+│  │ • Instant localStorage guest UX │   │ • Hot-plug + track.stop() shutter│  │
 │  └────────────────┬────────────────┘   └─────────────────┬────────────────┘  │
 │                   ▼                                      ▼                   │
 │  ┌────────────────────────────────────────────────────────────────────────┐  │
-│  │ RearviewMirrorView & XREAL Aura Jetpack Glimmer Spatial HUD            │  │
+│  │ RearviewMirrorView, StreamHealthMonitor & XREAL Aura 70° Glimmer HUD   │  │
+│  │ • Selectable Window Position: Top-Center, Top-Left, Top-Right,         │  │
+│  │   Bottom-Left, Bottom-Right (Central 60% clear) OR 6DoF World-Pin      │  │
 │  │ • Pure #000000 transparent surround (0 light emission on Micro-OLED)   │  │
-│  │ • Optical Horizontal Mirror Flip (Default ON: Left-behind = Left-side) │  │
-│  │ • 90° Rotation Steps (0°/90°/180°/270°) + Daylight Contrast Boost      │  │
-│  │ • 70° FOV Peripheral Visor Slots (Central 60% sightline always clear)  │  │
-│  │ • 6DoF World-Anchored SpatialPanel Mode + Collapsible 3D Glimmer Menu  │  │
+│  │ • Optical Horizontal Mirror Flip (Default ON) + 90° Mount Rotation     │  │
+│  │ • 500ms requestVideoFrameCallback Frozen-Frame Safety Overlay          │  │
 │  └────────────────────────────────────────────────────────────────────────┘  │
+└──────────────────────────────────────▲───────────────────────────────────────┘
+                                       │ (100% Local GPU MediaStream — <50ms;
+                                       │  Zero video frames ever sent to cloud)
+┌──────────────────────────────────────┴───────────────────────────────────────┐
+│         XREAL Aura (ChromeXR) + Plug-and-Play UVC USB-C Camera (0x0E)        │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -59,75 +55,66 @@ This plan outlines a **100% standards-compliant, pure client-side WebXR architec
 ## Architecture Decisions
 
 > [!IMPORTANT]
-> **Hosting Decision: Standalone Static Firebase Hosting in a Net-New Project**
+> **Firebase Stack Decision: `xrblocks-rearview` (Hosting + Google Auth + Cloud Firestore)**
 >
-> - **Eliminates USB-C Port Contention & TLS Hassles:** Hosting on Firebase (`https://<project-id>.web.app`) gives ChromeXR on XREAL Aura a globally trusted HTTPS Secure Context over Wi-Fi, so you never have to tether XREAL Aura to a computer via USB `adb reverse` — keeping the physical USB-C port dedicated to your external USB-C webcam.
-> - **Self-Contained `demos/rearview/` Root (`"public": "."`):** Matching the `demos/aurallision/` pattern in this repo, `demos/rearview/index.html` uses a browser-native `<script type="importmap">` pointing to pinned HTTPS ESM CDNs (`xrblocks`, `xrblocks/addons/`, `three@0.182.0`, `@pmndrs/uikit`, `troika-three-text`) rather than `../../build/xrblocks.js`, allowing direct static deployment with zero bundler build step and free Spark-plan compatibility.
-> - **Security, Permissions-Policy & Cache Hygiene:** `firebase.json.example` sets `Permissions-Policy: camera=(self), xr-spatial-tracking=(self)`, `Cache-Control: no-cache, no-store, must-revalidate` on `.html/.js/.css` assets, and `hosting.ignore` rules excluding `design/**`, `tests/**`, `README.md`, and config templates from CDN upload. Local `.firebaserc` and `firebase.json` are gitignored so your project ID is never committed to public git history.
+> - **Dynamic Zero-Key Configuration (`/__/firebase/init.json`):** Matching `demos/aurallision/firebase-config.js`, Rearview loads its Firebase SDK config dynamically at runtime from `/__/firebase/init.json` (served natively by both Firebase Hosting and `firebase emulators:start --only hosting`). Local `.firebaserc` and `firebase.json` stay gitignored behind `.example` templates so zero keys or project secrets enter Git history.
+> - **Optional Google Sign-In + Instant Guest Fallback:** Matching `XRHome` and `Aurallision`, users see a Jetpack Glimmer **"Sign in with Google"** button (with the official Google `"G"` icon). Unauthenticated users can still use their USB camera immediately with `localStorage` settings, while signing in automatically loads/saves their layout to Cloud Firestore (`users/{uid}/settings/preferences`).
+> - **Popup-Compatible Security Headers:** `firebase.json.example` sets `Permissions-Policy: camera=(self), xr-spatial-tracking=(self)` and `Cache-Control: no-cache, no-store, must-revalidate` while omitting restrictive `Cross-Origin-Opener-Policy: same-origin` headers so `signInWithPopup` (with `signInWithRedirect` fallback) completes cleanly.
 
 > [!IMPORTANT]
-> **Hardware Decision: Pure USB Video Class (UVC) Only — No Proprietary Bridges**
+> **Security Decision: Strict Per-UID `firestore.rules` Isolation**
 >
-> - All proprietary protocols, cloud APIs, and local relay servers are excluded. Camera video never leaves the device.
-> - Rearview targets standard **UVC-compliant (USB Video Class 1.1 / 1.5) USB-C webcams and wearable mini cameras** (USB Interface Class `0x0E`), and surfaces a clear in-app diagnostic if only internal cameras enumerate.
-
-> [!NOTE]
-> **XR Blocks `XRDeviceCamera` Integration: Two-Stage Browser Prompt & Post-Grant Re-Enumeration**
->
-> - Inspection of `src/camera/XRDeviceCamera.ts` revealed three behaviors we handle cleanly in `UsbCameraManager`:
->   1. **Unlocking USB Labels:** ChromeXR hides device labels (`label: ""`) before `getUserMedia` permission is granted. `UsbCameraManager` awaits the initial browser prompt, immediately re-runs `navigator.mediaDevices.enumerateDevices()`, and syncs `xb.core.deviceCamera` so external USB cameras are identifiable by name.
->   2. **External USB Auto-Selection:** Default `facingMode: 'environment'` selects XREAL Aura's forward-facing world camera (or `SimulatorCamera` on desktop). Once labels are unlocked, `UsbCameraManager` prioritizes external USB/UVC labels (and remembers the user's choice in `localStorage`) via `deviceCamera.setDeviceId(usbDeviceId)`.
->   3. **Hot-Plug & Graceful Constraint Fallback:** Listens to `navigator.mediaDevices` `devicechange` events and retries `OverconstrainedError` automatically so compact USB cameras with non-standard resolutions always connect.
+> - `demos/rearview/firestore.rules` (authored via the specialist `firestore-rules-author` subagent) restricts access exclusively to `users/{uid}/settings/preferences` when `request.auth != null`, `sign_in_provider == 'google.com'`, `request.auth.uid == uid`, and `ownerUid == uid` (immutable).
+> - Enforces an exact field whitelist (`hasOnly`) and value constraints (`windowPosition` enum, `rotationDeg` in `[0, 90, 180, 270]`, bounded `worldAnchorOffset` floats, `preferredCameraLabel <= 128` chars), denies collection listing, and ensures zero camera media can ever be written to Firestore.
 
 > [!TIP]
-> **XREAL Aura Optical See-Through Tuning (`1920×1200` Micro-OLED, `70°` FOV)**
+> **Ergonomics Decision: User-Selectable Window Position (Pre-XR & In-XR Synced)**
 >
-> - On XREAL Aura's Sony Micro-OLED prism optics, `#000000` pixels emit zero photons (100% transparent). Rearview leaves the entire central 60% forward sightline empty and renders only the compact peripheral mirror and crisp white-outlined Jetpack Glimmer HUD controls within a `70°` diagonal FOV frustum.
+> - Users can select from **5 peripheral Head-Locked Visor positions** (`top-center`, `top-left`, `top-right`, `bottom-left`, `bottom-right` — all calibrated inside XREAL Aura's `70°` diagonal Micro-OLED FOV with central 60% clear and `#000000` zero-light surround) or **6DoF `world-pin` mode** (draggable room-anchored `xb.SpatialPanel` saving `worldAnchorOffset`), controlled from either the pre-XR bar or the hands-free 3D Glimmer menu and synced automatically to Firestore.
 
-> [!WARNING]
-> **Safety & Privacy Guardrails: `500 ms` Frame Watchdog & Hardware `track.stop()`**
+> [!NOTE]
+> **XR Blocks `XRDeviceCamera` Integration & `500 ms` Safety Guardrail**
 >
-> - `StreamHealthMonitor` uses `video.requestVideoFrameCallback()` (with `currentTime` fallback) to detect hung USB buses within `500 ms`, immediately desaturating the frozen frame with a `"FROZEN / CHECK USB"` border.
-> - Engaging **Privacy Shutter** calls `track.stop()` on the underlying `MediaStreamTrack`, powering down the USB camera's hardware sensor and activity LED until resumed.
+> - `UsbCameraManager` triggers ChromeXR's standard `getUserMedia()` prompt, re-enumerates `enumerateDevices()` post-grant to unlock full USB hardware labels, matches `preferredCameraLabel` from the user's Firestore preferences (or auto-selects external USB/UVC labels), handles `devicechange` hot-plugging, and executes true `track.stop()` on Privacy Shutter.
+> - `StreamHealthMonitor` monitors `requestVideoFrameCallback` / `currentTime` and triggers a desaturated `"FROZEN / CHECK USB"` warning within `500 ms` if frames stall.
 
 ---
 
 ## Dependency Graph
 
 ```text
-Task 1 (Firebase Hosting Templates + .gitignore + Standalone Scaffold)
+Task 1 (Firebase Templates, firebase-config.js & Strict Per-UID firestore.rules)
   │
-  ├──► Task 2 (StreamHealthMonitor + Mirror UV/Rotation Math + Vitest Tests)
+  ├──► Task 2 (AuthPreferencesService: Google Sign-In, Firestore Sync, Guest Fallback + Tests)
   │       │
-  │       ├──► Task 3 (UsbCameraManager: Browser Prompt, Re-Enum, Hot-Plug & Vitest Tests)
+  ├──► Task 3 (StreamHealthMonitor + Mirror UV/Rotation Math + Vitest Tests)
+  │       │
+  │       ├──► Task 4 (UsbCameraManager: Browser Prompt, Re-Enum, Preferred Label & Hot-Plug + Tests)
   │       │       │
-  │       └──► Task 4 (RearviewMirrorView: Flip, 90° Rotate, Contrast & Stale Shader)
+  │       └──► Task 5 (RearviewMirrorView, Selectable Window Position Glimmer HUD & Standalone App)
   │               │
-  │               └──► Task 5 (XREAL Aura 70° Visor HUD, World-Pin Panel & App Assembly)
-  │                       │
-  └───────────────────────┴──► Task 6 (Provision Net-New Firebase Project, Emulator Verify & Deploy)
+  └───────────────┴──► Task 6 (Provision 'xrblocks-rearview', Firestore DB & Auth, Verify & Deploy)
 ```
 
 ---
 
 ## Task List
 
-### Phase 1: Firebase Hosting Scaffold & Core Camera/Safety Services
+### Phase 1: Firebase Foundation, Security Rules & Core Services
 
-#### Task 1: Create Standalone Firebase Hosting Templates & Git Hygiene in `demos/rearview/`
+#### Task 1: Create Firebase Config Templates, `/__/firebase/init.json` Loader & Per-UID `firestore.rules`
 
-**Description:** Set up `demos/rearview/.gitignore`, `demos/rearview/.firebaserc.example`, and `demos/rearview/firebase.json.example` configured for standalone static deployment (`"public": "."`, `cleanUrls: true`, `Permissions-Policy: camera=(self), xr-spatial-tracking=(self)`, `Cache-Control: no-cache, no-store, must-revalidate` for `.html/.js/.css`, and `hosting.ignore` excluding `design/**`, `tests/**`, `README.md`, and config templates).
+**Description:** Create `demos/rearview/.gitignore`, `.firebaserc.example`, `firebase.json.example` (configuring `auth` Google Sign-In, `firestore`, and `hosting` with `Permissions-Policy`, `Cache-Control`, and `hosting.ignore`), `firestore.indexes.json`, `firebase-config.js` (runtime `/__/firebase/init.json` loader), and delegate `demos/rearview/firestore.rules` authoring to `firestore-rules-author` enforcing strict Google-authenticated per-UID schema rules on `users/{uid}/settings/preferences`.
 
 **Acceptance criteria:**
 
-- [ ] `demos/rearview/.gitignore` excludes `.firebaserc`, `firebase.json`, `.firebase/`, and `firebase-debug*.log`.
-- [ ] `firebase.json.example` includes explicit `Permissions-Policy`, `Cache-Control`, `X-Content-Type-Options`, `Referrer-Policy`, and `ignore` globs keeping `design/**` and `tests/**` off the public CDN.
-- [ ] JSON templates validate cleanly with Prettier.
+- [ ] `.gitignore` excludes `.firebaserc`, `firebase.json`, `.firebase/`, and debug logs; `firebase-config.js` contains zero hardcoded keys.
+- [ ] `firestore.rules` enforces `sign_in_provider == 'google.com'`, `request.auth.uid == uid`, immutable `ownerUid`, strict `hasOnly` field/type/enum validation for all Rearview preference fields, and denies collection listing and all other paths.
+- [ ] `firebase.json.example` excludes `firestore.rules`, `firestore.indexes.json`, `design/**`, and `tests/**` from Hosting CDN uploads.
 
 **Verification:**
 
-- [ ] `npx prettier --check "demos/rearview/*.example"` passes.
-- [ ] Copying `.example` files locally shows zero tracked secrets or `.firebaserc`/`firebase.json` entries in `git status`.
+- [ ] Audit `firestore.rules` against security checklist and verify JSON templates format cleanly.
 
 **Dependencies:** None
 
@@ -136,20 +123,47 @@ Task 1 (Firebase Hosting Templates + .gitignore + Standalone Scaffold)
 - `demos/rearview/.gitignore`
 - `demos/rearview/.firebaserc.example`
 - `demos/rearview/firebase.json.example`
+- `demos/rearview/firestore.indexes.json`
+- `demos/rearview/firestore.rules`
+- `demos/rearview/firebase-config.js`
 
-**Estimated scope:** Small (3 files)
+**Estimated scope:** Medium (6 small config/rules files)
 
 ---
 
-#### Task 2: Implement `StreamHealthMonitor` & Optical Orientation Math with Unit Tests
+#### Task 2: Implement `AuthPreferencesService` (Optional Google Sign-In & Per-UID Firestore Sync)
 
-**Description:** Build `demos/rearview/services/stream-health-monitor.js` to track live frame delivery (`requestVideoFrameCallback` + `video.currentTime` fallback + `MediaStreamTrack` `ended`/`mute` signals) across states (`IDLE`, `PROMPTING`, `LIVE`, `STALE` at `> 500 ms`, `DISCONNECTED`, `SHUTTER_PAUSED`), plus pure UV transform helpers for horizontal mirror (`MIRROR` vs `RAW`) and `0°/90°/180°/270°` physical mount rotation.
+**Description:** Build `demos/rearview/services/auth-preferences.js` handling Firebase Auth initialization (`GoogleAuthProvider`, `signInWithPopup` with `signInWithRedirect` fallback, `signOut`, `onAuthStateChanged`) and per-user Cloud Firestore persistence at `users/{uid}/settings/preferences` (`windowPosition`, `windowSize`, `mirrorHorizontal`, `rotationDeg`, `curvedPanel`, `glanceMode`, `daylightBoost`, `calmVisuals`, `preferredCameraLabel`, `worldAnchorOffset`), with debounced writes, schema validation, clean account-switch reset, and unauthenticated `localStorage` guest fallback.
 
 **Acceptance criteria:**
 
-- [ ] Transitions to `STALE` within `500 ms` when video frame callbacks stop advancing while track is live, and transitions to `DISCONNECTED` immediately when `track.readyState === 'ended'`.
-- [ ] Computes exact UV offset/repeat/rotation and swapped aspect ratios (`90°`/`270°`) for all 8 mirror + rotation combinations.
-- [ ] 100% unit-tested in Vitest without requiring a physical headset.
+- [ ] Unauthenticated sessions work immediately using validated `localStorage` preferences with zero Firestore network calls.
+- [ ] Signing in loads existing `users/{uid}/settings/preferences` (or seeds it if absent), applies preferences live, debounces updates with `ownerUid: user.uid` + `serverTimestamp()`, and resets cleanly on sign-out.
+- [ ] Unit tests cover schema sanitization, guest fallback, cloud load/save, and account switching.
+
+**Verification:**
+
+- [ ] Tests pass: `npx vitest run demos/rearview/tests/auth-preferences.test.js`
+
+**Dependencies:** Task 1
+
+**Files likely touched:**
+
+- `demos/rearview/services/auth-preferences.js`
+- `demos/rearview/tests/auth-preferences.test.js`
+
+**Estimated scope:** Small (2 files)
+
+---
+
+#### Task 3: Implement `StreamHealthMonitor` & Optical Orientation Math with Unit Tests
+
+**Description:** Build `demos/rearview/services/stream-health-monitor.js` tracking real video frame delivery (`requestVideoFrameCallback` + `video.currentTime` fallback + `MediaStreamTrack` `ended`/`mute` events) across states (`IDLE`, `PROMPTING`, `LIVE`, `STALE` at `> 500 ms`, `DISCONNECTED`, `SHUTTER_PAUSED`), plus pure UV transform helpers for horizontal mirror (`MIRROR` vs `RAW`) and `0°/90°/180°/270°` mount rotation.
+
+**Acceptance criteria:**
+
+- [ ] Flags `STALE` within `500 ms` of stalled frames and `DISCONNECTED` immediately on `track.readyState === 'ended'`.
+- [ ] Computes exact UV transforms and swapped aspect ratios (`90°`/`270°`) across all 8 mirror + rotation combinations.
 
 **Verification:**
 
@@ -166,24 +180,22 @@ Task 1 (Firebase Hosting Templates + .gitignore + Standalone Scaffold)
 
 ---
 
-#### Task 3: Build `UsbCameraManager` for Browser Permission Prompts, USB Prioritization & Hot-Plug
+#### Task 4: Build `UsbCameraManager` for Browser Prompts, Saved Camera Matching & Hot-Plug
 
-**Description:** Implement `demos/rearview/services/usb-camera-manager.js` wrapping `navigator.mediaDevices` and XR Blocks' `xb.core.deviceCamera`:
+**Description:** Implement `demos/rearview/services/usb-camera-manager.js` wrapping `navigator.mediaDevices` and `xb.core.deviceCamera`:
 
-- Triggers standard browser permission prompt (`getUserMedia`), handles `NotAllowedError` / `NotReadableError` / `OverconstrainedError` (automatic unconstrained retry), and re-enumerates `enumerateDevices()` post-grant to unlock full USB hardware labels.
-- Auto-selects external USB/UVC cameras over internal world/front cameras or synthetic `SimulatorCamera`, persists user preference by label in `localStorage`, and listens to `devicechange` for live USB-C hot-plugging and hardware-releasing Privacy Shutter (`track.stop()` + resume).
+- Triggers standard `getUserMedia()` prompt, retries `OverconstrainedError` automatically, re-enumerates `enumerateDevices()` post-grant to unlock full USB hardware labels, selects the user's saved `preferredCameraLabel` from `AuthPreferencesService` (or external USB/UVC label heuristic), listens to `devicechange` hot-plugging, and executes hardware-releasing `track.stop()` on Privacy Shutter.
 
 **Acceptance criteria:**
 
-- [ ] Re-enumerates devices after initial `getUserMedia` grant and selects external USB/UVC camera via `deviceId: {exact: id}`.
-- [ ] Retries automatically without resolution constraints if a compact UVC camera throws `OverconstrainedError`.
-- [ ] Fires clean state updates on `devicechange` hot-plug/unplug and fully stops `MediaStreamTrack`s when Privacy Shutter is engaged.
+- [ ] Re-enumerates post-grant, prioritizes saved `preferredCameraLabel` or external USB/UVC device over built-in world/front cameras, and updates saved preference when the user manually switches cameras.
+- [ ] Handles `devicechange` hot-plug/unplug and `OverconstrainedError` retry cleanly.
 
 **Verification:**
 
 - [ ] Tests pass: `npx vitest run demos/rearview/tests/usb-camera-manager.test.js`
 
-**Dependencies:** Task 2
+**Dependencies:** Task 2, Task 3
 
 **Files likely touched:**
 
@@ -194,89 +206,63 @@ Task 1 (Firebase Hosting Templates + .gitignore + Standalone Scaffold)
 
 ---
 
-### Checkpoint 1: Hosting Config & Core Services Ready
+### Checkpoint 1: Firebase Rules & Core Services Verified
 
-- [ ] `npx vitest run demos/rearview/tests` passes with zero errors.
-- [ ] Hosting configuration templates and `.gitignore` verified.
+- [ ] `npx vitest run demos/rearview/tests` passes all unit suites (`auth-preferences`, `stream-health-monitor`, `usb-camera-manager`).
+- [ ] `firestore.rules` audited and Hosting/Auth/Firestore templates verified.
 
 ---
 
-### Phase 2: XREAL Aura Spatial Mirror, Glimmer HUD & Standalone Web App
+### Phase 2: Selectable Window Position Spatial HUD & Standalone App
 
-#### Task 4: Implement `RearviewMirrorView` (Optical Mirror Shader, 90° Mount Rotation, Daylight Boost & Stale Overlay)
+#### Task 5: Build `RearviewMirrorView`, Selectable Window Position Glimmer HUD & Standalone Web App
 
-**Description:** Create `demos/rearview/xr/rearview-mirror-view.js` extending `xb.VideoView` (incorporating anisotropic mipmap `textureGrad` sharpening):
+**Description:** Implement `demos/rearview/xr/rearview-mirror-view.js`, `xr/rearview-hud.js`, `index.html` (standalone CDN ESM `importmap` including `firebase/app`, `firebase/auth`, `firebase/firestore`, and `xrblocks`), `styles.css`, `main.js`, and `README.md`:
 
-- GPU fragment shader uniforms for instant horizontal mirror (`uMirror = true` default), `0°/90°/180°/270°` UV rotation, optional curved geometry, **Daylight Contrast Boost** for bright ambient lighting on optical see-through lenses, and desaturated high-contrast visual dimming when `StreamHealthMonitor` reports `STALE` or `DISCONNECTED`.
+- **Selectable Window Position Picker (Pre-XR & In-XR 3D Glimmer Menu):** Choose between `Top-Center`, `Top-Left`, `Top-Right`, `Bottom-Left`, `Bottom-Right` (calibrated within XREAL Aura's `70°` FOV with `#000000` transparent surround and central 60% clear) or `World-Pin` (draggable 6DoF `xb.SpatialPanel` persisting `worldAnchorOffset`).
+- **Google Sign-In UI:** Pre-XR Jetpack Glimmer header card with official Google `"G"` Sign-In button, signed-in user pill + cloud sync indicator, `Sign out`, **"Connect USB Camera"** button, and live **MediaDevices Inspector**.
+- **Optical Mirror & Safety Shader:** Horizontal mirror flip (`MIRROR` default), `90°` rotation steps, Daylight Contrast Boost, Glance-to-Expand, Privacy Shutter, and `500 ms` desaturated `FROZEN` warning overlay.
 
 **Acceptance criteria:**
 
-- [ ] Defaults to horizontally mirrored view (`MIRROR`) and flips/rotates instantaneously with zero stream interruption.
-- [ ] Preserves true video aspect ratio across both landscape (`0°/180°`) and portrait (`90°/270°`) mount rotations.
-- [ ] Applies unmistakable visual desaturation when marked `STALE` so frozen frames cannot look live.
+- [ ] Runs 100% standalone from `demos/rearview/` with zero parent `../../build/` dependencies.
+- [ ] Selecting any window position or display toggle immediately updates the 3D scene and syncs to Firestore (when signed in) or `localStorage` (guest).
 
 **Verification:**
 
-- [ ] Visual verification in browser simulator across all mirror, rotation, curvature, contrast, and stale states.
+- [ ] `npx vitest run demos/rearview/tests` passes.
+- [ ] Local emulator check (`http://localhost:5000`) verifies standalone module loading, window position switching, USB camera prompt, mirror flip, and frozen-frame alert.
 
-**Dependencies:** Task 2
+**Dependencies:** Task 1, Task 2, Task 3, Task 4
 
 **Files likely touched:**
 
 - `demos/rearview/xr/rearview-mirror-view.js`
-
-**Estimated scope:** Small (1 file)
-
----
-
-#### Task 5: Build XREAL Aura `70°` FOV Visor HUD, Standalone CDN `index.html` & Pre-XR USB Inspector
-
-**Description:** Build `demos/rearview/xr/rearview-hud.js`, `index.html` (with self-contained HTTPS ESM CDN `importmap` for standalone Firebase Hosting), `styles.css`, `main.js`, and `README.md`:
-
-- **Visor Dock Mode:** 4 peripheral slots (`Top-Center`, `Top-Left`, `Top-Right`, `Bottom-Right`) strictly outside the central 60% forward FOV safe zone with pure `#000000` / alpha `0` surround, smooth lazy-follow head damping, and optional Glance-to-Expand (`< 0.35 m` pointer/gaze proximity + `600 ms` hysteresis).
-- **World-Pin Mode:** Detachable 6DoF `xb.SpatialPanel` draggable anywhere in room space + 1-pinch `Recall to Visor`.
-- **Collapsible 3D Glimmer Menu (`Menu ▴`):** Hands-free pinch/ray/keyboard buttons for `Switch Camera`, `Mirror / Raw`, `Rotate 90°`, `Visor Slot / World Pin`, `Size / Daylight Boost`, and `Privacy Shutter`, plus pre-XR **"Connect USB Camera"** gesture button and live **MediaDevices Inspector**.
-
-**Acceptance criteria:**
-
-- [ ] Runs 100% standalone from `demos/rearview/` with zero references to `../../build/` outside the Hosting directory.
-- [ ] Viewport surround is pure `#000000` / alpha `0` (zero additive light spill on XREAL Aura) and central 60% FOV is unobstructed across all Visor slots.
-
-**Verification:**
-
-- [ ] `npx vitest run demos/rearview/tests` and `npm run format:check` pass.
-- [ ] Serve via local Firebase Hosting Emulator (`http://localhost:5000`) and verify zero 404s, clean ESM importmap loading, live USB camera prompt, switching, mirror flip, rotation, and Privacy Shutter.
-
-**Dependencies:** Task 1, Task 3, Task 4
-
-**Files likely touched:**
-
+- `demos/rearview/xr/rearview-hud.js`
 - `demos/rearview/index.html`
 - `demos/rearview/styles.css`
 - `demos/rearview/main.js`
-- `demos/rearview/xr/rearview-hud.js`
 - `demos/rearview/README.md`
 
-**Estimated scope:** Medium (5 files)
+**Estimated scope:** Medium (6 files — can be landed in two clean commits: 3D XR views first, then entry HTML/CSS/controller)
 
 ---
 
-### Phase 3: Net-New Firebase Project Provisioning & Live HTTPS Deployment
+### Phase 3: Provision `xrblocks-rearview` & Live Firebase Deployment
 
-#### Task 6: Provision Net-New Firebase Project, Verify in Hosting Emulator & Deploy Live HTTPS Site
+#### Task 6: Provision Net-New Project `xrblocks-rearview` (Hosting, Firestore & Google Auth) & Deploy Live
 
-**Description:** Using Firebase MCP / `npx -y firebase-tools@latest`, check Firebase authentication, create the user-approved net-new Firebase project (`projects:create <project-id>`), hydrate local gitignored `demos/rearview/.firebaserc` and `demos/rearview/firebase.json`, test via Firebase Hosting Emulator (`http://localhost:5000`), and deploy live to Firebase Hosting (`npx -y firebase-tools@latest deploy --only hosting`).
+**Description:** Create the net-new Firebase project **`xrblocks-rearview`**, provision the Cloud Firestore database instance (checking/selecting edition and region per `firebase-firestore` workflow), configure Google Sign-In Authentication, hydrate local gitignored `demos/rearview/.firebaserc` and `demos/rearview/firebase.json`, test with Firebase Hosting Emulator (`http://localhost:5000`), and deploy live (`npx -y firebase-tools@latest deploy --only hosting,firestore,auth`).
 
 **Acceptance criteria:**
 
-- [ ] Net-new Firebase project is created and bound locally in gitignored `demos/rearview/.firebaserc`.
-- [ ] `npx -y firebase-tools@latest deploy --only hosting` succeeds and publishes Rearview at `https://<project-id>.web.app` (excluding `design/**` and `tests/**`).
-- [ ] Live HTTPS response includes `Permissions-Policy: camera=(self), xr-spatial-tracking=(self)` and `Cache-Control: no-cache, no-store, must-revalidate`, and `git status` shows zero untracked/leaked Firebase project files.
+- [ ] Project `xrblocks-rearview` is provisioned with Hosting, Cloud Firestore (`firestore.rules`), and Google Sign-In enabled.
+- [ ] Live site at `https://xrblocks-rearview.web.app` serves `/__/firebase/init.json`, loads with zero console errors, enforces `Permissions-Policy: camera=(self), xr-spatial-tracking=(self)`, supports Google Sign-In + per-UID preference persistence, and prompts cleanly for USB UVC cameras.
+- [ ] `git status` confirms local `.firebaserc`, `firebase.json`, and `.firebase/` remain untracked.
 
 **Verification:**
 
-- [ ] Live HTTPS site loads cleanly with zero console or network errors and triggers the standard browser camera permission prompt.
-- [ ] `git status` confirms `.firebaserc`, `firebase.json`, and `.firebase/` are properly ignored.
+- [ ] Live verification on `https://xrblocks-rearview.web.app` + `git status` cleanliness check.
 
 **Dependencies:** Task 5
 
@@ -285,30 +271,22 @@ Task 1 (Firebase Hosting Templates + .gitignore + Standalone Scaffold)
 - `demos/rearview/.firebaserc` _(local only — gitignored)_
 - `demos/rearview/firebase.json` _(local only — gitignored)_
 
-**Estimated scope:** Small (local gitignored config + remote Hosting deploy)
+**Estimated scope:** Small (cloud provisioning + deploy)
 
 ---
 
-### Checkpoint 2: Live on Firebase Hosting & Ready for XREAL Aura
+### Checkpoint 2: Live on `https://xrblocks-rearview.web.app`
 
-- [ ] `https://<project-id>.web.app` is live over trusted HTTPS, pure client-side XR Blocks loads cleanly, and all unit tests pass.
+- [ ] All unit tests, Firestore security rules, Google Sign-In preference sync, selectable window positions, and live HTTPS Hosting checks pass.
 
 ---
 
 ## Risks and Mitigations
 
-| Risk | Impact | Mitigation |
-| :--- | :--- | :--- |
-| **Parent workspace files (`../../build/xrblocks.js`) are outside `demos/rearview/` Firebase Hosting root** | High | Use a self-contained browser `<script type="importmap">` pinned to HTTPS ESM CDNs (`jsdelivr` / `esm.sh`) matching `demos/aurallision/index.html`, verified in `firebase emulators:start --only hosting` before deploy. |
-| **Desired Firebase `<project-id>` already taken globally on GCP/Firebase** | Low | Confirm desired `<project-id>` (6–30 lowercase letters/digits/hyphens) with user before running `projects:create`, and append a suffix if globally claimed. |
-| **Stale ES modules cached by ChromeXR while iterating on glasses** | Medium | Serve `Cache-Control: no-cache, no-store, must-revalidate` on `.html`, `.js`, and `.css` assets in `firebase.json` plus cache-busted query strings on local CSS/JS entrypoints. |
-| **Charge-only USB cables or non-UVC devices fail to enumerate as `videoinput`** | Medium | Require a data-capable USB-C connection and UVC-compliant camera hardware; surface an in-app diagnostic when only internal cameras enumerate. |
-| **Android XR / ChromeXR `ExternalCameraProvider` HAL availability on XREAL Aura Compute Puck USB-C port** | High | Include a live **MediaDevices Inspector** on the page so you can verify immediately on the hosted HTTPS URL which `videoinput` devices ChromeXR exposes when plugging into the Puck. |
-
----
-
-## Open Questions for Review
-
-1. **Firebase Project ID:** What globally-unique Firebase Project ID (6–30 lowercase characters, digits, and hyphens — e.g., `xrblocks-rearview` or `xreal-aura-rearview`) and display name would you like me to use when creating the net-new Firebase project?
-2. **Default Visor Slot on XREAL Aura:** Should the spatial rearview mirror default to **Top-Center** (overhead automotive style) or **Top-Right / Top-Left** peripheral corner within XREAL Aura's `70°` FOV?
-3. **Ready to Implement & Deploy:** Once you confirm those two preferences, I can proceed directly through Tasks 1–6 and deploy the live HTTPS site!
+| Risk                                                                                   | Impact | Mitigation                                                                                                                                                                                                                   |
+| :------------------------------------------------------------------------------------- | :----- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Google Sign-In `signInWithPopup` blocked or awkward inside immersive XR browser**    | Medium | Offer pre-XR one-tap Google Sign-In before entering AR (persisting session automatically into `immersive-ar`), plus automatic `signInWithRedirect` fallback if popups are blocked, while never blocking guest camera access. |
+| **Cross-Origin-Opener-Policy breaking Google OAuth popup callbacks**                   | Medium | Omit restrictive `COOP: same-origin` headers on Firebase Hosting while keeping `Permissions-Policy` and `nosniff` enabled.                                                                                                   |
+| **USB `deviceId` hashes vary across browsers/origins**                                 | Low    | Persist `preferredCameraLabel` (the USB hardware name unlocked after `getUserMedia`) in Firestore rather than ephemeral `deviceId` hashes, matching it dynamically after enumeration.                                        |
+| **Project ID `xrblocks-rearview` collision or Firestore region prompt**                | Low    | Check availability during `projects:create xrblocks-rearview` and default Firestore location to `us-central1` (matching `aurallision`) unless another region is requested.                                                   |
+| **Android XR / ChromeXR `ExternalCameraProvider` HAL availability on XREAL Aura Puck** | High   | Include a live **MediaDevices Inspector** on `https://xrblocks-rearview.web.app` so every `videoinput` camera exposed by ChromeXR on the Puck is immediately visible.                                                        |

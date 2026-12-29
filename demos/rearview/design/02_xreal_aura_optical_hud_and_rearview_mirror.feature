@@ -22,15 +22,19 @@ Feature: XREAL Aura Optical See-Through HUD, True Rearview Mirror Flip, and Spat
     When the user toggles "Raw View" (for reading signs or text behind them) or cycles "Rotate 90°" (0°, 90°, 180°, 270°)
     Then the video texture UV matrix and panel aspect ratio should update instantaneously on the GPU without re-prompting or restarting the USB "MediaStream"
 
-  Scenario: Peripheral Visor Dock slots tailored for a 70-degree optical see-through FOV
-    Given the user is in Head-Locked Visor Dock Mode (default)
-    Then Rearview should position the mirror inside XREAL Aura's comfortable 70-degree diagonal FOV while keeping the central 60% forward sightline completely clear:
-      | VisorSlot       | SpatialPlacementInFOV                                               |
-      | top-center      | Classic overhead automotive rearview mirror in upper peripheral band|
-      | top-left        | Upper-left peripheral corner mirror                                 |
-      | top-right       | Upper-right peripheral corner mirror                                |
-      | bottom-right    | Lower-right peripheral glanceable monitor                           |
-    And head-locked tracking should apply smooth lazy-follow damping to absorb walking micro-jitter without introducing nauseating lag
+  Scenario: User-selectable Window Position across 70-degree peripheral Visor slots and World-Pin mode
+    Given Rearview provides a Window Position selector in both the pre-XR settings panel and the in-XR 3D Jetpack Glimmer menu
+    When the user selects a Rearview window placement option:
+      | WindowPosition  | SpatialPlacementInFOV                                                       |
+      | top-center      | Classic overhead automotive rearview mirror in upper peripheral band        |
+      | top-left        | Upper-left peripheral corner mirror                                         |
+      | top-right       | Upper-right peripheral corner mirror                                        |
+      | bottom-left     | Lower-left peripheral glanceable monitor                                    |
+      | bottom-right    | Lower-right peripheral glanceable monitor                                   |
+      | world-pin       | Detached 6DoF spatial window anchored at a draggable pose in physical space |
+    Then Rearview should immediately move the rearview window to the chosen position inside XREAL Aura's 70-degree diagonal FOV
+    And all five Visor Dock positions must keep the central 60% forward sightline completely clear with smooth lazy-follow head damping
+    And if the user is signed in with Firebase Authentication, the selected "windowPosition" (and any custom 3D "worldAnchorOffset") should automatically persist to their per-user Cloud Firestore preferences document
 
   Scenario: Detaching into a 3D World-Anchored Spatial Panel and recalling to Visor
     Given XREAL Aura provides 6DoF spatial tracking via its world-facing SLAM cameras
