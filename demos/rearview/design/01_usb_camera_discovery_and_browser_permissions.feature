@@ -5,9 +5,10 @@ Feature: Standards-Compliant USB Camera Discovery, Browser Permission Prompts, a
   So that I can stream any compliant external USB webcam directly into WebXR without proprietary apps or relay servers
 
   Background:
-    Given Rearview is served from a Secure Context (HTTPS or localhost) in ChromeXR or a WebXR-compliant browser
+    Given Rearview is served over trusted HTTPS from Firebase Hosting ("https://<project-id>.web.app") or locally via the Firebase Hosting Emulator ("http://localhost:5000") with "Permissions-Policy: camera=(self), xr-spatial-tracking=(self)"
+    And wireless HTTPS delivery leaves the XREAL Aura USB-C port untethered and available for the external USB-C UVC camera
     And Rearview initializes XR Blocks with camera and UI support ("options.enableCamera()" and "options.enableUI()")
-    And zero proprietary protocols or external backend servers are running
+    And zero proprietary protocols or custom backend relay servers are running
 
   Scenario: Triggering the native browser camera permission prompt and unlocking USB device labels
     Given the user opens Rearview for the first time with a UVC-compliant USB-C camera connected

@@ -1,8 +1,8 @@
-# Implementation Plan: Rearview (Pure WebXR + USB UVC Camera on XREAL Aura / ChromeXR)
+# Implementation Plan: Rearview (Pure WebXR + USB UVC Camera on XREAL Aura / ChromeXR + Firebase Hosting)
 
 ## Overview
 
-This plan outlines a **100% standards-compliant, pure client-side WebXR architecture** for **Rearview** (`demos/rearview/`) built on **XR Blocks**. It connects to any **UVC-compliant (USB Video Class) USB-C camera** via native ChromeXR browser permission prompts (`navigator.mediaDevices.getUserMedia` + `enumerateDevices`) and renders a low-latency spatial rearview mirror optimized for **XREAL Aura** optical see-through glasses (`1920×1200` Sony Micro-OLED, `70°` diagonal FOV, Android XR) as well as standard WebXR headsets and desktop browsers — with **zero proprietary protocols, zero companion apps, and zero backend servers**.
+This plan outlines a **100% standards-compliant, pure client-side WebXR architecture** for **Rearview** (`demos/rearview/`) built on **XR Blocks** and deployed as a standalone static HTTPS site on a **net-new Firebase Hosting project** (`https://<project-id>.web.app`). Serving Rearview wirelessly over Firebase Hosting's automatic HTTPS Secure Context satisfies ChromeXR's security requirements for both WebXR (`immersive-ar`) and `navigator.mediaDevices.getUserMedia()` while leaving **XREAL Aura's physical USB-C port completely free for the external UVC-compliant USB-C camera** — with **zero proprietary protocols, zero companion apps, and zero custom backend servers**.
 
 ---
 
@@ -10,24 +10,26 @@ This plan outlines a **100% standards-compliant, pure client-side WebXR architec
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│                 Physical USB-C Camera Hardware (UVC 1.1 / 1.5)               │
+│           Firebase Hosting CDN (Net-New Firebase Project — Spark Tier)       │
 │                                                                              │
-│  • Standard USB-C UVC Webcam / Wearable Clip Camera (USB Class 0x0E)         │
-│  • Connected directly to XREAL Aura Compute Puck USB-C / Host USB-C port     │
-│  • Note: Charge-only cameras without USB D+/D- data lines (like Javiscam     │
-│    UBox E11) cannot enumerate over USB; any standard UVC webcam works.       │
+│  • URL: https://<project-id>.web.app (Zero-config TLS/HTTPS Secure Context)  │
+│  • Root: demos/rearview/ ("public": ".", standalone CDN ES Module importmap) │
+│  • Headers: Permissions-Policy: camera=(self), xr-spatial-tracking=(self)    │
+│             Cache-Control: no-cache, no-store, must-revalidate               │
+│  • Git Hygiene: .firebaserc & firebase.json gitignored (.example templates)  │
 └──────────────────────────────────────┬───────────────────────────────────────┘
-                                       │ (Standard USB Video Class — No Drivers/Apps)
+                                       │ (HTTPS over Wi-Fi — Frees USB-C Port!)
                                        ▼
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│            Host OS Camera HAL & ChromeXR W3C MediaDevices Layer              │
+│      XREAL Aura (ChromeXR) + USB-C UVC Camera (USB Video Class 0x0E)         │
 │                                                                              │
+│  • Standard USB-C UVC Webcam plugged directly into XREAL Aura USB-C port     │
 │  • Android XR Camera2 External Camera HAL / Desktop OS UVC Driver            │
 │  • Browser Native Permission Prompt: navigator.mediaDevices.getUserMedia()   │
 │  • Post-Grant Full Hardware Discovery: navigator.mediaDevices.enumerateDevices│
 │  • Hot-Plug Detection: navigator.mediaDevices 'devicechange' + track 'ended' │
 └──────────────────────────────────────┬───────────────────────────────────────┘
-                                       │ (Direct GPU MediaStream — <50ms Latency)
+                                       │ (100% Local GPU MediaStream — <50ms)
                                        ▼
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │             Pure Client-Side XR Blocks Application (demos/rearview/)         │
@@ -57,15 +59,22 @@ This plan outlines a **100% standards-compliant, pure client-side WebXR architec
 ## Architecture Decisions
 
 > [!IMPORTANT]
+> **Hosting Decision: Standalone Static Firebase Hosting in a Net-New Project**
+>
+> - **Eliminates USB-C Port Contention & TLS Hassles:** Hosting on Firebase (`https://<project-id>.web.app`) gives ChromeXR on XREAL Aura a globally trusted HTTPS Secure Context over Wi-Fi, so you never have to tether XREAL Aura to a computer via USB `adb reverse` — keeping the physical USB-C port dedicated to your external USB-C webcam.
+> - **Self-Contained `demos/rearview/` Root (`"public": "."`):** Matching the `demos/aurallision/` pattern in this repo, `demos/rearview/index.html` uses a browser-native `<script type="importmap">` pointing to pinned HTTPS ESM CDNs (`xrblocks`, `xrblocks/addons/`, `three@0.182.0`, `@pmndrs/uikit`, `troika-three-text`) rather than `../../build/xrblocks.js`, allowing direct static deployment with zero bundler build step and free Spark-plan compatibility.
+> - **Security, Permissions-Policy & Cache Hygiene:** `firebase.json.example` sets `Permissions-Policy: camera=(self), xr-spatial-tracking=(self)`, `Cache-Control: no-cache, no-store, must-revalidate` on `.html/.js/.css` assets, and `hosting.ignore` rules excluding `design/**`, `tests/**`, `README.md`, and config templates from CDN upload. Local `.firebaserc` and `firebase.json` are gitignored so your project ID is never committed to public git history.
+
+> [!IMPORTANT]
 > **Hardware Decision: Pure USB Video Class (UVC) Only — No Proprietary Bridges**
 >
-> - Per your requirements, all proprietary protocols, cloud APIs, and local Python relay servers have been completely removed.
-> - Because our live USB hardware scan proved the **Javiscam UBox E11** has a charge-only USB port (`5V`/`GND` only, no `D+`/`D-` data pins or UVC descriptors), it cannot be queried over USB by any OS or browser. Rearview instead targets **any standard UVC-compliant USB-C webcam / wearable mini camera**, and surfaces a clear diagnostic message if only internal cameras are detected when a non-UVC/charge-only cable is plugged in.
+> - All proprietary protocols, cloud APIs, and local relay servers are excluded. Camera video never leaves the device.
+> - Because our live USB hardware scan confirmed the **Javiscam UBox E11** has a charge-only USB port (`5V`/`GND` only, no `D+`/`D-` data pins or UVC descriptors), it cannot be queried over USB by any OS or browser. Rearview targets **any standard UVC-compliant USB-C webcam / wearable mini camera**, and surfaces a clear in-app diagnostic if only internal cameras enumerate.
 
 > [!NOTE]
 > **XR Blocks `XRDeviceCamera` Integration: Two-Stage Browser Prompt & Post-Grant Re-Enumeration**
 >
-> - Inspection of `src/camera/XRDeviceCamera.ts` revealed three behaviors we handle cleanly in `UsbCameraManager` without needing invasive core hacks:
+> - Inspection of `src/camera/XRDeviceCamera.ts` revealed three behaviors we handle cleanly in `UsbCameraManager`:
 >   1. **Unlocking USB Labels:** ChromeXR hides device labels (`label: ""`) before `getUserMedia` permission is granted. `UsbCameraManager` awaits the initial browser prompt, immediately re-runs `navigator.mediaDevices.enumerateDevices()`, and syncs `xb.core.deviceCamera` so external USB cameras are identifiable by name.
 >   2. **External USB Auto-Selection:** Default `facingMode: 'environment'` selects XREAL Aura's forward-facing world camera (or `SimulatorCamera` on desktop). Once labels are unlocked, `UsbCameraManager` prioritizes external USB/UVC labels (and remembers the user's choice in `localStorage`) via `deviceCamera.setDeviceId(usbDeviceId)`.
 >   3. **Hot-Plug & Graceful Constraint Fallback:** Listens to `navigator.mediaDevices` `devicechange` events and retries `OverconstrainedError` automatically so compact USB cameras with non-standard resolutions always connect.
@@ -73,37 +82,66 @@ This plan outlines a **100% standards-compliant, pure client-side WebXR architec
 > [!TIP]
 > **XREAL Aura Optical See-Through Tuning (`1920×1200` Micro-OLED, `70°` FOV)**
 >
-> - On XREAL Aura's Sony Micro-OLED prism optics, `#000000` pixels emit zero photons (100% transparent). Rearview leaves the entire central 60% forward sightline empty and renders only the compact peripheral mirror and crisp white-outlined Jetpack Glimmer HUD controls, calibrated specifically within a `70°` diagonal FOV frustum so edges are never clipped.
+> - On XREAL Aura's Sony Micro-OLED prism optics, `#000000` pixels emit zero photons (100% transparent). Rearview leaves the entire central 60% forward sightline empty and renders only the compact peripheral mirror and crisp white-outlined Jetpack Glimmer HUD controls within a `70°` diagonal FOV frustum.
 
 > [!WARNING]
 > **Safety & Privacy Guardrails: `500 ms` Frame Watchdog & Hardware `track.stop()`**
 >
 > - `StreamHealthMonitor` uses `video.requestVideoFrameCallback()` (with `currentTime` fallback) to detect hung USB buses within `500 ms`, immediately desaturating the frozen frame with a `"FROZEN / CHECK USB"` border.
-> - Engaging **Privacy Shutter** calls `track.stop()` on the underlying `MediaStreamTrack` (not just hiding the mesh), turning off the USB camera's hardware sensor and LED until resumed.
+> - Engaging **Privacy Shutter** calls `track.stop()` on the underlying `MediaStreamTrack`, powering down the USB camera's hardware sensor and activity LED until resumed.
 
 ---
 
 ## Dependency Graph
 
 ```text
-Task 1 (StreamHealthMonitor + Mirror UV/Rotation Math + Vitest Tests)
+Task 1 (Firebase Hosting Templates + .gitignore + Standalone Scaffold)
   │
-  ├──► Task 2 (UsbCameraManager: Browser Prompt, Post-Grant Re-Enum, Hot-Plug & Vitest Tests)
+  ├──► Task 2 (StreamHealthMonitor + Mirror UV/Rotation Math + Vitest Tests)
   │       │
-  │       └──► Task 4 (XREAL Aura Glimmer Visor HUD, World-Pin Panel & Hands-Free Menu)
+  │       ├──► Task 3 (UsbCameraManager: Browser Prompt, Re-Enum, Hot-Plug & Vitest Tests)
+  │       │       │
+  │       └──► Task 4 (RearviewMirrorView: Flip, 90° Rotate, Contrast & Stale Shader)
   │               │
-  └──► Task 3 (RearviewMirrorView: Custom VideoView Shader for Flip, 90° Rotate, Contrast & Stale State)
-                  │
-                  └──► Task 5 (Unified App Bootstrap, Pre-XR Diagnostics Bar & End-to-End Verification)
+  │               └──► Task 5 (XREAL Aura 70° Visor HUD, World-Pin Panel & App Assembly)
+  │                       │
+  └───────────────────────┴──► Task 6 (Provision Net-New Firebase Project, Emulator Verify & Deploy)
 ```
 
 ---
 
 ## Task List
 
-### Phase 1: Core Camera Discovery & Safety Logic
+### Phase 1: Firebase Hosting Scaffold & Core Camera/Safety Services
 
-#### Task 1: Implement `StreamHealthMonitor` & Optical Orientation Math with Unit Tests
+#### Task 1: Create Standalone Firebase Hosting Templates & Git Hygiene in `demos/rearview/`
+
+**Description:** Set up `demos/rearview/.gitignore`, `demos/rearview/.firebaserc.example`, and `demos/rearview/firebase.json.example` configured for standalone static deployment (`"public": "."`, `cleanUrls: true`, `Permissions-Policy: camera=(self), xr-spatial-tracking=(self)`, `Cache-Control: no-cache, no-store, must-revalidate` for `.html/.js/.css`, and `hosting.ignore` excluding `design/**`, `tests/**`, `README.md`, and config templates).
+
+**Acceptance criteria:**
+
+- [ ] `demos/rearview/.gitignore` excludes `.firebaserc`, `firebase.json`, `.firebase/`, and `firebase-debug*.log`.
+- [ ] `firebase.json.example` includes explicit `Permissions-Policy`, `Cache-Control`, `X-Content-Type-Options`, `Referrer-Policy`, and `ignore` globs keeping `design/**` and `tests/**` off the public CDN.
+- [ ] JSON templates validate cleanly with Prettier.
+
+**Verification:**
+
+- [ ] `npx prettier --check "demos/rearview/*.example"` passes.
+- [ ] Copying `.example` files locally shows zero tracked secrets or `.firebaserc`/`firebase.json` entries in `git status`.
+
+**Dependencies:** None
+
+**Files likely touched:**
+
+- `demos/rearview/.gitignore`
+- `demos/rearview/.firebaserc.example`
+- `demos/rearview/firebase.json.example`
+
+**Estimated scope:** Small (3 files)
+
+---
+
+#### Task 2: Implement `StreamHealthMonitor` & Optical Orientation Math with Unit Tests
 
 **Description:** Build `demos/rearview/services/stream-health-monitor.js` to track live frame delivery (`requestVideoFrameCallback` + `video.currentTime` fallback + `MediaStreamTrack` `ended`/`mute` signals) across states (`IDLE`, `PROMPTING`, `LIVE`, `STALE` at `> 500 ms`, `DISCONNECTED`, `SHUTTER_PAUSED`), plus pure UV transform helpers for horizontal mirror (`MIRROR` vs `RAW`) and `0°/90°/180°/270°` physical mount rotation.
 
@@ -116,7 +154,6 @@ Task 1 (StreamHealthMonitor + Mirror UV/Rotation Math + Vitest Tests)
 **Verification:**
 
 - [ ] Tests pass: `npx vitest run demos/rearview/tests/stream-health-monitor.test.js`
-- [ ] Linter passes: `npm run lint`
 
 **Dependencies:** None
 
@@ -129,7 +166,7 @@ Task 1 (StreamHealthMonitor + Mirror UV/Rotation Math + Vitest Tests)
 
 ---
 
-#### Task 2: Build `UsbCameraManager` for Browser Permission Prompts, USB Prioritization & Hot-Plug
+#### Task 3: Build `UsbCameraManager` for Browser Permission Prompts, USB Prioritization & Hot-Plug
 
 **Description:** Implement `demos/rearview/services/usb-camera-manager.js` wrapping `navigator.mediaDevices` and XR Blocks' `xb.core.deviceCamera`:
 
@@ -145,9 +182,8 @@ Task 1 (StreamHealthMonitor + Mirror UV/Rotation Math + Vitest Tests)
 **Verification:**
 
 - [ ] Tests pass: `npx vitest run demos/rearview/tests/usb-camera-manager.test.js`
-- [ ] Linter passes: `npm run lint`
 
-**Dependencies:** Task 1
+**Dependencies:** Task 2
 
 **Files likely touched:**
 
@@ -158,19 +194,20 @@ Task 1 (StreamHealthMonitor + Mirror UV/Rotation Math + Vitest Tests)
 
 ---
 
-### Checkpoint 1: Camera & Safety Services Verified
+### Checkpoint 1: Hosting Config & Core Services Ready
 
-- [ ] `npx vitest run demos/rearview/tests` and `npm run lint` pass with zero warnings/errors.
+- [ ] `npx vitest run demos/rearview/tests` passes with zero errors.
+- [ ] Hosting configuration templates and `.gitignore` verified.
 
 ---
 
-### Phase 2: XREAL Aura Spatial Mirror & Glimmer HUD
+### Phase 2: XREAL Aura Spatial Mirror, Glimmer HUD & Standalone Web App
 
-#### Task 3: Implement `RearviewMirrorView` (Optical Mirror Shader, 90° Mount Rotation, Daylight Boost & Stale Overlay)
+#### Task 4: Implement `RearviewMirrorView` (Optical Mirror Shader, 90° Mount Rotation, Daylight Boost & Stale Overlay)
 
-**Description:** Create `demos/rearview/xr/rearview-mirror-view.js` extending `xb.VideoView` (and incorporating the anisotropic mipmap `textureGrad` sharpness technique from `samples/virtual_screens/js/WindowView.js`):
+**Description:** Create `demos/rearview/xr/rearview-mirror-view.js` extending `xb.VideoView` (incorporating anisotropic mipmap `textureGrad` sharpening):
 
-- GPU fragment shader uniforms for instant horizontal mirror (`uMirror = true` default), `0°/90°/180°/270°` UV rotation, optional curved geometry, **Daylight Contrast Boost** for bright environments with optical see-through lenses, and desaturated high-contrast visual dimming when `StreamHealthMonitor` reports `STALE` or `DISCONNECTED`.
+- GPU fragment shader uniforms for instant horizontal mirror (`uMirror = true` default), `0°/90°/180°/270°` UV rotation, optional curved geometry, **Daylight Contrast Boost** for bright ambient lighting on optical see-through lenses, and desaturated high-contrast visual dimming when `StreamHealthMonitor` reports `STALE` or `DISCONNECTED`.
 
 **Acceptance criteria:**
 
@@ -180,10 +217,9 @@ Task 1 (StreamHealthMonitor + Mirror UV/Rotation Math + Vitest Tests)
 
 **Verification:**
 
-- [ ] `npm run lint` passes.
-- [ ] Visual check in browser simulator with live webcam feed across all mirror, rotation, curvature, and stale states.
+- [ ] Visual verification in browser simulator across all mirror, rotation, curvature, contrast, and stale states.
 
-**Dependencies:** Task 1
+**Dependencies:** Task 2
 
 **Files likely touched:**
 
@@ -193,88 +229,86 @@ Task 1 (StreamHealthMonitor + Mirror UV/Rotation Math + Vitest Tests)
 
 ---
 
-#### Task 4: Build XREAL Aura `70°` FOV Peripheral Visor Dock, 6DoF World-Pin Panel & Hands-Free 3D Glimmer Menu
+#### Task 5: Build XREAL Aura `70°` FOV Visor HUD, Standalone CDN `index.html` & Pre-XR USB Inspector
 
-**Description:** Create `demos/rearview/xr/rearview-hud.js` implementing the Jetpack Glimmer spatial interface calibrated for XREAL Aura's `70°` diagonal FOV and additive Micro-OLED transparency:
+**Description:** Build `demos/rearview/xr/rearview-hud.js`, `index.html` (with self-contained HTTPS ESM CDN `importmap` for standalone Firebase Hosting), `styles.css`, `main.js`, and `README.md`:
 
-- **Visor Dock Mode:** 4 peripheral slots (`Top-Center`, `Top-Left`, `Top-Right`, `Bottom-Right`) strictly outside the central 60% forward FOV safe zone, with smooth lazy-follow head damping and optional Glance-to-Expand (`< 0.35 m` pointer/gaze proximity + `600 ms` hysteresis).
+- **Visor Dock Mode:** 4 peripheral slots (`Top-Center`, `Top-Left`, `Top-Right`, `Bottom-Right`) strictly outside the central 60% forward FOV safe zone with pure `#000000` / alpha `0` surround, smooth lazy-follow head damping, and optional Glance-to-Expand (`< 0.35 m` pointer/gaze proximity + `600 ms` hysteresis).
 - **World-Pin Mode:** Detachable 6DoF `xb.SpatialPanel` draggable anywhere in room space + 1-pinch `Recall to Visor`.
-- **Collapsible 3D Glimmer Menu (`Menu ▴`):** Hands-free pinch/ray/keyboard buttons for `Switch Camera`, `Mirror / Raw`, `Rotate 90°`, `Visor Slot / World Pin`, `Size / Daylight Boost`, and `Privacy Shutter`, honoring `prefers-reduced-motion`.
+- **Collapsible 3D Glimmer Menu (`Menu ▴`):** Hands-free pinch/ray/keyboard buttons for `Switch Camera`, `Mirror / Raw`, `Rotate 90°`, `Visor Slot / World Pin`, `Size / Daylight Boost`, and `Privacy Shutter`, plus pre-XR **"Connect USB Camera"** gesture button and live **MediaDevices Inspector**.
 
 **Acceptance criteria:**
 
-- [ ] Viewport surround is pure `#000000` / alpha `0` (zero additive light spill on optical see-through glasses) and central 60% FOV is unobstructed in all Visor slots.
-- [ ] All controls are operable hands-free in 3D XR space via pinch/ray as well as keyboard shortcuts in desktop simulator.
+- [ ] Runs 100% standalone from `demos/rearview/` with zero references to `../../build/` outside the Hosting directory.
+- [ ] Viewport surround is pure `#000000` / alpha `0` (zero additive light spill on XREAL Aura) and central 60% FOV is unobstructed across all Visor slots.
 
 **Verification:**
 
-- [ ] `npm run lint` passes.
-- [ ] Simulator check verifying slot cycling, World-Pin detach/recall, Glance-to-Expand debounce, and reduced-motion behavior.
+- [ ] `npx vitest run demos/rearview/tests` and `npm run format:check` pass.
+- [ ] Serve via local Firebase Hosting Emulator (`http://localhost:5000`) and verify zero 404s, clean ESM importmap loading, live USB camera prompt, switching, mirror flip, rotation, and Privacy Shutter.
 
-**Dependencies:** Task 2, Task 3
-
-**Files likely touched:**
-
-- `demos/rearview/xr/rearview-hud.js`
-
-**Estimated scope:** Small (1 file)
-
----
-
-### Phase 3: Unified App Assembly & Verification
-
-#### Task 5: Assemble Unified `demos/rearview/` Web App, Pre-XR USB Diagnostics & Documentation
-
-**Description:** Wire together `demos/rearview/index.html`, `styles.css`, `main.js`, and `demos/rearview/README.md`:
-
-- Pre-XR top bar with explicit **"Connect USB Camera"** button (ensuring a clean user-gesture trigger for ChromeXR's browser permission prompt), live enumerated camera dropdown, clear non-UVC / Android External Camera HAL troubleshooting diagnostics, and **"Enter AR (XREAL Aura / WebXR)"** launch flow.
-
-**Acceptance criteria:**
-
-- [ ] Launching `demos/rearview/` prompts cleanly for browser camera permission, lists connected USB cameras with full hardware names, streams live video into the spatial rearview mirror, and transitions seamlessly into `immersive-ar`.
-- [ ] All Vitest unit tests, ESLint checks, and build checks pass.
-
-**Verification:**
-
-- [ ] `npx vitest run demos/rearview/tests`
-- [ ] `npm run lint`
-- [ ] `npm run build`
-- [ ] Live browser verification on `localhost` with real USB camera permission prompt, switching, mirror flip, rotation, Privacy Shutter, and simulated track disconnect.
-
-**Dependencies:** Task 4
+**Dependencies:** Task 1, Task 3, Task 4
 
 **Files likely touched:**
 
 - `demos/rearview/index.html`
 - `demos/rearview/styles.css`
 - `demos/rearview/main.js`
+- `demos/rearview/xr/rearview-hud.js`
 - `demos/rearview/README.md`
 
-**Estimated scope:** Medium (4 files)
+**Estimated scope:** Medium (5 files)
 
 ---
 
-### Checkpoint 2: Complete & Ready for XREAL Aura Hardware Test
+### Phase 3: Net-New Firebase Project Provisioning & Live HTTPS Deployment
 
-- [ ] Pure client-side XR Blocks app runs with zero proprietary dependencies or backend servers.
-- [ ] All unit tests, lint checks, and browser webcam verification checks pass.
+#### Task 6: Provision Net-New Firebase Project, Verify in Hosting Emulator & Deploy Live HTTPS Site
+
+**Description:** Using Firebase MCP / `npx -y firebase-tools@latest`, check Firebase authentication, create the user-approved net-new Firebase project (`projects:create <project-id>`), hydrate local gitignored `demos/rearview/.firebaserc` and `demos/rearview/firebase.json`, test via Firebase Hosting Emulator (`http://localhost:5000`), and deploy live to Firebase Hosting (`npx -y firebase-tools@latest deploy --only hosting`).
+
+**Acceptance criteria:**
+
+- [ ] Net-new Firebase project is created and bound locally in gitignored `demos/rearview/.firebaserc`.
+- [ ] `npx -y firebase-tools@latest deploy --only hosting` succeeds and publishes Rearview at `https://<project-id>.web.app` (excluding `design/**` and `tests/**`).
+- [ ] Live HTTPS response includes `Permissions-Policy: camera=(self), xr-spatial-tracking=(self)` and `Cache-Control: no-cache, no-store, must-revalidate`, and `git status` shows zero untracked/leaked Firebase project files.
+
+**Verification:**
+
+- [ ] Live HTTPS site loads cleanly with zero console or network errors and triggers the standard browser camera permission prompt.
+- [ ] `git status` confirms `.firebaserc`, `firebase.json`, and `.firebase/` are properly ignored.
+
+**Dependencies:** Task 5
+
+**Files likely touched:**
+
+- `demos/rearview/.firebaserc` _(local only — gitignored)_
+- `demos/rearview/firebase.json` _(local only — gitignored)_
+
+**Estimated scope:** Small (local gitignored config + remote Hosting deploy)
+
+---
+
+### Checkpoint 2: Live on Firebase Hosting & Ready for XREAL Aura
+
+- [ ] `https://<project-id>.web.app` is live over trusted HTTPS, pure client-side XR Blocks loads cleanly, and all unit tests pass.
 
 ---
 
 ## Risks and Mitigations
 
-| Risk                                                                                                      | Impact | Mitigation                                                                                                                                                                                                                                                                                                                               |
-| :-------------------------------------------------------------------------------------------------------- | :----- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Non-UVC USB cameras (e.g., Javiscam UBox E11) have charge-only USB ports with no `D+`/`D-` data lines** | High   | Document clearly that UVC-compliant USB-C hardware is required; surface an explicit in-app diagnostic when only internal cameras enumerate so the user knows immediately whether a plugged USB camera exposed a UVC interface.                                                                                                           |
-| **Android XR / ChromeXR `ExternalCameraProvider` HAL availability on XREAL Aura Compute Puck USB-C port** | High   | Include a live in-app **Enumerated MediaDevices Inspector** showing every `videoinput` device exposed by ChromeXR on the XREAL Aura Puck (note: on the Puck, one USB-C port drives the glasses while the second is Charging/DP-In, so verifying USB OTG host + External Camera HAL enumeration in ChromeXR is surfaced right on screen). |
-| **Chromium blanks `MediaDeviceInfo.label` before `getUserMedia` grant**                                   | Medium | Implement explicit two-stage permission -> `enumerateDevices()` re-scan in `UsbCameraManager` before running external-USB auto-selection.                                                                                                                                                                                                |
-| **XREAL Aura `70°` diagonal FOV clips panels placed too far into periphery**                              | Medium | Constrain Visor Dock angular offsets within a safe `±22°` horizontal / `±14°` vertical peripheral band inside the `70°` frustum, with user-adjustable distance and scale presets.                                                                                                                                                        |
-| **Bright outdoor ambient light washes out dark video regions on optical see-through prisms**              | Medium | Provide a 1-tap **Daylight Contrast Boost** shader mode and opaque Glimmer backing behind HUD labels to complement XREAL Aura's 5-level electrochromic dimming.                                                                                                                                                                          |
+| Risk                                                                                                       | Impact | Mitigation                                                                                                                                                                                                              |
+| :--------------------------------------------------------------------------------------------------------- | :----- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Parent workspace files (`../../build/xrblocks.js`) are outside `demos/rearview/` Firebase Hosting root** | High   | Use a self-contained browser `<script type="importmap">` pinned to HTTPS ESM CDNs (`jsdelivr` / `esm.sh`) matching `demos/aurallision/index.html`, verified in `firebase emulators:start --only hosting` before deploy. |
+| **Desired Firebase `<project-id>` already taken globally on GCP/Firebase**                                 | Low    | Confirm desired `<project-id>` (6–30 lowercase letters/digits/hyphens) with user before running `projects:create`, and append a suffix if globally claimed.                                                             |
+| **Stale ES modules cached by ChromeXR while iterating on glasses**                                         | Medium | Serve `Cache-Control: no-cache, no-store, must-revalidate` on `**/*.@(html                                                                                                                                              | js  | css)`in`firebase.json` plus cache-busted query strings on local CSS/JS entrypoints. |
+| **Non-UVC USB cameras (e.g., Javiscam UBox E11) have charge-only USB ports with no `D+`/`D-` data lines**  | High   | Require standard UVC-compliant USB-C camera hardware; surface an in-app diagnostic when only internal cameras enumerate.                                                                                                |
+| **Android XR / ChromeXR `ExternalCameraProvider` HAL availability on XREAL Aura Compute Puck USB-C port**  | High   | Include a live **MediaDevices Inspector** on the page so you can verify immediately on the hosted HTTPS URL which `videoinput` devices ChromeXR exposes when plugging into the Puck.                                    |
 
 ---
 
 ## Open Questions for Review
 
-1. **UVC Replacement Camera:** Since the UBox E11's USB port is hardware-wired for 5V charging only (no USB data pins or UVC support), do you already have another standard USB-C UVC webcam handy to test on your XREAL Aura Compute Puck (and/or this PC's built-in `HD User Facing` camera for initial layout testing)?
-2. **Default Visor Slot on XREAL Aura:** Which default peripheral position do you prefer when entering AR on your XREAL Aura glasses — **Top-Center** (like a car's overhead rearview mirror) or **Top-Right / Top-Left** corner?
-3. **Ready to Implement:** If this pure browser + XR Blocks spec looks good, say the word and I will implement Tasks 1–5!
+1. **Firebase Project ID:** What globally-unique Firebase Project ID (6–30 lowercase characters, digits, and hyphens — e.g., `xrblocks-rearview` or `xreal-aura-rearview`) and display name would you like me to use when creating the net-new Firebase project?
+2. **Default Visor Slot on XREAL Aura:** Should the spatial rearview mirror default to **Top-Center** (overhead automotive style) or **Top-Right / Top-Left** peripheral corner within XREAL Aura's `70°` FOV?
+3. **Ready to Implement & Deploy:** Once you confirm those two preferences, I can proceed directly through Tasks 1–6 and deploy the live HTTPS site!
