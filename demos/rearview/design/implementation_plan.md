@@ -1,8 +1,8 @@
-# Implementation Plan: Rearview (UBox E11 -> WebXR Spatial Mirror)
+# Implementation Plan: Rearview (Pure WebXR + USB UVC Camera on XREAL Aura / ChromeXR)
 
 ## Overview
 
-This document defines the architecture and phased implementation plan for **Rearview** (`demos/rearview/`), an **XR Blocks** WebXR application and local Python camera-ingest bridge that streams live video from a USB-powered **Javiscam UBox E11** camera into **WebXR passthrough headsets**, **AR smart glasses**, and **desktop/mobile browsers** without requiring the proprietary UBox app during operation.
+This plan outlines a **100% standards-compliant, pure client-side WebXR architecture** for **Rearview** (`demos/rearview/`) built on **XR Blocks**. It connects to any **UVC-compliant (USB Video Class) USB-C camera** via native ChromeXR browser permission prompts (`navigator.mediaDevices.getUserMedia` + `enumerateDevices`) and renders a low-latency spatial rearview mirror optimized for **XREAL Aura** optical see-through glasses (`1920×1200` Sony Micro-OLED, `70°` diagonal FOV, Android XR) as well as standard WebXR headsets and desktop browsers — with **zero proprietary protocols, zero companion apps, and zero backend servers**.
 
 ---
 
@@ -10,54 +10,44 @@ This document defines the architecture and phased implementation plan for **Rear
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│                     Physical Rear-Facing Camera Layer                        │
+│                 Physical USB-C Camera Hardware (UVC 1.1 / 1.5)               │
 │                                                                              │
-│  ┌────────────────────────────────────────────────────────────────────────┐  │
-│  │ Javiscam UBox E11 (Ingenic T23 + 2.4 GHz Wi-Fi)                        │  │
-│  │  • USB Cable ────────► Continuous 5V DC Power ONLY (No USB D+/D- UVC)  │  │
-│  │  • Wireless Video ───► Path A: UBox P4P UDP (Cipher + KCP/RDT NALs)    │  │
-│  │                        Path B: LAN SHM Reverse-TCP (:5555 Raw H.264)   │  │
-│  └───────────────────────────────┬────────────────────────────────────────┘  │
-│                                  │ (2.4 GHz Wi-Fi LAN — No UBox App Running) │
-└──────────────────────────────────┼───────────────────────────────────────────┘
-                                   ▼
+│  • Standard USB-C UVC Webcam / Wearable Clip Camera (USB Class 0x0E)         │
+│  • Connected directly to XREAL Aura Compute Puck USB-C / Host USB-C port     │
+│  • Note: Charge-only cameras without USB D+/D- data lines (like Javiscam     │
+│    UBox E11) cannot enumerate over USB; any standard UVC webcam works.       │
+└──────────────────────────────────────┬───────────────────────────────────────┘
+                                       │ (Standard USB Video Class — No Drivers/Apps)
+                                       ▼
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│               Local Host PC — Python Rearview Bridge (:8765)                 │
+│            Host OS Camera HAL & ChromeXR W3C MediaDevices Layer              │
 │                                                                              │
-│  ┌──────────────────────────┐    ┌────────────────────────────────────────┐  │
-│  │ Pluggable Ingest Adapters│    │ Low-Latency Codec & Frame Normalizer   │  │
-│  │ 1. UBoxP4PAdapter        │───►│ • Pass-through H.264/HEVC Annex-B when │  │
-│  │    (0x1301 + Relay Wake, │    │   supported by headset VideoDecoder    │  │
-│  │     P4P Keepalive)       │    │ • Zero-latency PyAV/FFmpeg fallback to │  │
-│  │ 2. UBoxShmAdapter (:5555)│    │   H.264 Baseline / VP8 when needed     │  │
-│  │ 3. UvcFallbackAdapter    │    │ • Queue cap <= 3 frames (drop stale)   │  │
-│  └──────────────────────────┘    └───────────────────┬────────────────────┘  │
-│                                                      │                       │
-│                                   WebSocket Multiplexer (JSON-RPC + Binary)  │
-└──────────────────────────────────────────────────────┼───────────────────────┘
-                                                       │
-               ┌───────────────────────────────────────┴────────────────┐
-               │ Wired USB: adb reverse tcp:8765 tcp:8765 (localhost)   │
-               │ Wireless:  wss://<lan-ip>:8765 (HTTPS Secure Context)  │
-               ▼                                                        ▼
+│  • Android XR Camera2 External Camera HAL / Desktop OS UVC Driver            │
+│  • Browser Native Permission Prompt: navigator.mediaDevices.getUserMedia()   │
+│  • Post-Grant Full Hardware Discovery: navigator.mediaDevices.enumerateDevices│
+│  • Hot-Plug Detection: navigator.mediaDevices 'devicechange' + track 'ended' │
+└──────────────────────────────────────┬───────────────────────────────────────┘
+                                       │ (Direct GPU MediaStream — <50ms Latency)
+                                       ▼
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│            Unified XR Blocks WebXR Client (demos/rearview/)                  │
+│             Pure Client-Side XR Blocks Application (demos/rearview/)         │
 │                                                                              │
-│  ┌──────────────────────────────┐     ┌───────────────────────────────────┐  │
-│  │ WebCodecs Decode Pipeline    │     │ StreamHealthMonitor (Safety)      │  │
-│  │ • VideoDecoder (realtime)    │────►│ • Tracks frame arrival delta      │  │
-│  │ • Keyframe gate & auto-sync  │     │ • >500ms => STALE / FROZEN overlay│  │
-│  │ • Canvas -> xb.VideoStream   │     │ • Live FPS & latency telemetry    │  │
-│  └──────────────┬───────────────┘     └─────────────────┬─────────────────┘  │
-│                 ▼                                       ▼                    │
+│  ┌─────────────────────────────────┐   ┌──────────────────────────────────┐  │
+│  │ UsbCameraManager                │   │ StreamHealthMonitor (Safety)     │  │
+│  │ • Two-stage prompt + re-enum    │   │ • requestVideoFrameCallback +    │  │
+│  │ • Auto-prioritizes external USB │   │   currentTime advancement check  │  │
+│  │   over internal world/front cam │   │ • >500ms => STALE / FROZEN alert │  │
+│  │ • OverconstrainedError fallback │   │ • Track mute / USB unplug handler│  │
+│  │ • Binds xb.core.deviceCamera    │   │ • True hardware track.stop()     │  │
+│  └────────────────┬────────────────┘   └─────────────────┬────────────────┘  │
+│                   ▼                                      ▼                   │
 │  ┌────────────────────────────────────────────────────────────────────────┐  │
-│  │ Spatial Rearview Mirror & Jetpack Glimmer HUD (Headset / Glasses / Sim)│  │
+│  │ RearviewMirrorView & XREAL Aura Jetpack Glimmer Spatial HUD            │  │
+│  │ • Pure #000000 transparent surround (0 light emission on Micro-OLED)   │  │
 │  │ • Optical Horizontal Mirror Flip (Default ON: Left-behind = Left-side) │  │
-│  │ • 90° Rotation Compensation (0° / 90° / 180° / 270° mount angles)      │  │
-│  │ • Head-Locked Peripheral Visor Slots (Top-Center/L/R, Bottom-R;        │  │
-│  │   Central 60% FOV always clear; smooth lazy-follow damping)            │  │
-│  │ • World-Anchored Spatial Panel Mode (Curved/Flat + sharpness shader)   │  │
-│  │ • Collapsible 3D Glimmer Controls + One-Pinch Privacy Shutter          │  │
+│  │ • 90° Rotation Steps (0°/90°/180°/270°) + Daylight Contrast Boost      │  │
+│  │ • 70° FOV Peripheral Visor Slots (Central 60% sightline always clear)  │  │
+│  │ • 6DoF World-Anchored SpatialPanel Mode + Collapsible 3D Glimmer Menu  │  │
 │  └────────────────────────────────────────────────────────────────────────┘  │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -67,69 +57,65 @@ This document defines the architecture and phased implementation plan for **Rear
 ## Architecture Decisions
 
 > [!IMPORTANT]
-> **Hardware Finding: UBox E11 USB Port Is Power-Only (VERIFIED ON HOST)**
+> **Hardware Decision: Pure USB Video Class (UVC) Only — No Proprietary Bridges**
 >
-> - Live Windows WMI `Win32_PnPEntity` and `Kernel-PnP` arrival scans confirmed the UBox E11 does **not** enumerate on USB (`D+`/`D-` are unconnected; no UVC, Mass Storage, or serial interface exists).
-> - **Decision:** Keep the USB cable connected for **continuous 5V DC power** so the camera never drains its battery while awake, and ingest video wirelessly on the local 2.4 GHz network via our Python bridge.
+> - Per your requirements, all proprietary protocols, cloud APIs, and local Python relay servers have been completely removed.
+> - Because our live USB hardware scan proved the **Javiscam UBox E11** has a charge-only USB port (`5V`/`GND` only, no `D+`/`D-` data pins or UVC descriptors), it cannot be queried over USB by any OS or browser. Rearview instead targets **any standard UVC-compliant USB-C webcam / wearable mini camera**, and surfaces a clear diagnostic message if only internal cameras are detected when a non-UVC/charge-only cable is plugged in.
 
 > [!NOTE]
-> **Ingest Strategy: Pluggable Adapter Pattern (`ubox-p4p` + `ubox-shm` + `uvc`)**
+> **XR Blocks `XRDeviceCamera` Integration: Two-Stage Browser Prompt & Post-Grant Re-Enumeration**
 >
-> - **Why:** UBox cameras lack RTSP/ONVIF. Supporting `UBoxP4PAdapter` (zero camera modification, uses 20-char `UBOX_UID` + password with the reverse-engineered P4P cipher, `0x1301` UDP broadcast wake, and KCP+RDT NAL demuxing), `UBoxShmAdapter` (100% offline reverse-TCP `:5555` shared-memory H.264 tap), and `UvcFallbackAdapter` (any local webcam or synthetic test stream) lets us build, test, and verify the entire WebXR stack immediately while supporting both stock and SD-customized UBox E11 units.
-
-> [!NOTE]
-> **Transport Decision: TCP WebSockets + WebCodecs (`VideoDecoder`)**
->
-> - **Why:** Extending the proven pattern from `samples/virtual_screens`, TCP WebSockets work seamlessly over **both** wired `adb reverse tcp:8765 tcp:8765` (where UDP WebRTC fails without TURN) **and** local Wi-Fi `wss://`. Hardware-accelerated `VideoDecoder` keeps headset CPU/thermal overhead minimal and achieves `< 200 ms` local latency.
+> - Inspection of `src/camera/XRDeviceCamera.ts` revealed three behaviors we handle cleanly in `UsbCameraManager` without needing invasive core hacks:
+>   1. **Unlocking USB Labels:** ChromeXR hides device labels (`label: ""`) before `getUserMedia` permission is granted. `UsbCameraManager` awaits the initial browser prompt, immediately re-runs `navigator.mediaDevices.enumerateDevices()`, and syncs `xb.core.deviceCamera` so external USB cameras are identifiable by name.
+>   2. **External USB Auto-Selection:** Default `facingMode: 'environment'` selects XREAL Aura's forward-facing world camera (or `SimulatorCamera` on desktop). Once labels are unlocked, `UsbCameraManager` prioritizes external USB/UVC labels (and remembers the user's choice in `localStorage`) via `deviceCamera.setDeviceId(usbDeviceId)`.
+>   3. **Hot-Plug & Graceful Constraint Fallback:** Listens to `navigator.mediaDevices` `devicechange` events and retries `OverconstrainedError` automatically so compact USB cameras with non-standard resolutions always connect.
 
 > [!TIP]
-> **Ergonomics Decision: True Optical Mirror Default + Peripheral Safe Zone**
+> **XREAL Aura Optical See-Through Tuning (`1920×1200` Micro-OLED, `70°` FOV)**
 >
-> - Un-mirrored rear cameras invert left/right spatial intuition. `RearviewMirrorView` flips horizontal texture UVs (`u' = 1.0 - u`) by default (`MIRROR` badge visible) with a 1-tap toggle to `RAW` for reading backward text, plus `90°` rotation steps for flexible physical camera clips/mounts.
-> - In Head-Locked Visor Mode, the mirror docks strictly outside the central 60% FOV using Jetpack Glimmer high-contrast borders suitable for both optical AR waveguides and video passthrough headsets.
+> - On XREAL Aura's Sony Micro-OLED prism optics, `#000000` pixels emit zero photons (100% transparent). Rearview leaves the entire central 60% forward sightline empty and renders only the compact peripheral mirror and crisp white-outlined Jetpack Glimmer HUD controls, calibrated specifically within a `70°` diagonal FOV frustum so edges are never clipped.
 
 > [!WARNING]
-> **Safety Decision: 500 ms Frozen-Frame Guardrail**
+> **Safety & Privacy Guardrails: `500 ms` Frame Watchdog & Hardware `track.stop()`**
 >
-> - A stalled rearview texture creates a hazardous illusion of an empty blind spot. `StreamHealthMonitor` checks `now - lastDecodedFrameAt` every XR `update()` tick and immediately desaturates the frame with a `"FROZEN — RECONNECTING"` Glimmer border if `> 500 ms` elapses without a fresh frame.
+> - `StreamHealthMonitor` uses `video.requestVideoFrameCallback()` (with `currentTime` fallback) to detect hung USB buses within `500 ms`, immediately desaturating the frozen frame with a `"FROZEN / CHECK USB"` border.
+> - Engaging **Privacy Shutter** calls `track.stop()` on the underlying `MediaStreamTrack` (not just hiding the mesh), turning off the USB camera's hardware sensor and LED until resumed.
 
 ---
 
 ## Dependency Graph
 
 ```text
-Task 1 (Protocol Contract & Health Monitor Core + Unit Tests)
+Task 1 (StreamHealthMonitor + Mirror UV/Rotation Math + Vitest Tests)
   │
-  ├──► Task 2 (Python Bridge Server + UVC/Test-Pattern Adapter)
+  ├──► Task 2 (UsbCameraManager: Browser Prompt, Post-Grant Re-Enum, Hot-Plug & Vitest Tests)
   │       │
-  │       └──► Task 3 (UBox E11 P4P & LAN SHM Ingest Adapters + Keepalive)
-  │
-  └──► Task 4 (WebCodecs Stream Client + Optical Mirror VideoView)
-          │
-          └──► Task 5 (Visor Dock / World-Pin Spatial HUD & Glimmer Controls)
+  │       └──► Task 4 (XREAL Aura Glimmer Visor HUD, World-Pin Panel & Hands-Free Menu)
+  │               │
+  └──► Task 3 (RearviewMirrorView: Custom VideoView Shader for Flip, 90° Rotate, Contrast & Stale State)
                   │
-                  └──► Task 6 (End-to-End Integration, Latency Tuning & Docs)
+                  └──► Task 5 (Unified App Bootstrap, Pre-XR Diagnostics Bar & End-to-End Verification)
 ```
 
 ---
 
 ## Task List
 
-### Phase 1: Foundation & Local Bridge Pipeline
+### Phase 1: Core Camera Discovery & Safety Logic
 
-#### Task 1: Define Stream Protocol Contract, Mirror Transform Math & `StreamHealthMonitor`
+#### Task 1: Implement `StreamHealthMonitor` & Optical Orientation Math with Unit Tests
 
-**Description:** Create the shared binary frame header specification, stream state machine (`StreamHealthMonitor`), and UV orientation math helper (horizontal mirror + `0°/90°/180°/270°` mount rotation) along with unit tests in Vitest.
+**Description:** Build `demos/rearview/services/stream-health-monitor.js` to track live frame delivery (`requestVideoFrameCallback` + `video.currentTime` fallback + `MediaStreamTrack` `ended`/`mute` signals) across states (`IDLE`, `PROMPTING`, `LIVE`, `STALE` at `> 500 ms`, `DISCONNECTED`, `SHUTTER_PAUSED`), plus pure UV transform helpers for horizontal mirror (`MIRROR` vs `RAW`) and `0°/90°/180°/270°` physical mount rotation.
 
 **Acceptance criteria:**
 
-- [ ] `StreamHealthMonitor` transitions cleanly across `CONNECTING`, `WAKING`, `LIVE`, `STALE` (`> 500 ms` without frame), `PAUSED`, and `OFFLINE` (`> 3000 ms` or socket close).
-- [ ] Binary packet parser encodes/decodes `[headerVersion, frameType (key/delta), codecId, width, height, timestampMs, payload]` cleanly with zero-copy `Uint8Array` views.
-- [ ] Orientation helper computes exact UV scale/offset and aspect ratio swap for `90°`/`270°` rotations + horizontal mirror toggle.
+- [ ] Transitions to `STALE` within `500 ms` when video frame callbacks stop advancing while track is live, and transitions to `DISCONNECTED` immediately when `track.readyState === 'ended'`.
+- [ ] Computes exact UV offset/repeat/rotation and swapped aspect ratios (`90°`/`270°`) for all 8 mirror + rotation combinations.
+- [ ] 100% unit-tested in Vitest without requiring a physical headset.
 
 **Verification:**
 
-- [ ] Unit tests pass: `npx vitest run demos/rearview/tests`
+- [ ] Tests pass: `npx vitest run demos/rearview/tests/stream-health-monitor.test.js`
 - [ ] Linter passes: `npm run lint`
 
 **Dependencies:** None
@@ -137,135 +123,123 @@ Task 1 (Protocol Contract & Health Monitor Core + Unit Tests)
 **Files likely touched:**
 
 - `demos/rearview/services/stream-health-monitor.js`
-- `demos/rearview/services/frame-protocol.js`
 - `demos/rearview/tests/stream-health-monitor.test.js`
-- `demos/rearview/tests/bridge-framing.test.js`
 
-**Estimated scope:** Medium (4 files)
+**Estimated scope:** Small (2 files)
 
 ---
 
-#### Task 2: Build Python Rearview Bridge Server & Universal UVC / Test-Pattern Adapter
+#### Task 2: Build `UsbCameraManager` for Browser Permission Prompts, USB Prioritization & Hot-Plug
 
-**Description:** Implement `demos/rearview/server/main.py` (WebSocket JSON-RPC + binary frame broadcaster on `:8765` with backpressure queue capping `<= 3` frames), USB diagnostic checker (`--check-usb`), and `UvcFallbackAdapter` (supporting local webcam or synthetic moving rearview test pattern with embedded millisecond clock for glass-to-glass latency measurement).
+**Description:** Implement `demos/rearview/services/usb-camera-manager.js` wrapping `navigator.mediaDevices` and XR Blocks' `xb.core.deviceCamera`:
+
+- Triggers standard browser permission prompt (`getUserMedia`), handles `NotAllowedError` / `NotReadableError` / `OverconstrainedError` (automatic unconstrained retry), and re-enumerates `enumerateDevices()` post-grant to unlock full USB hardware labels.
+- Auto-selects external USB/UVC cameras over internal world/front cameras or synthetic `SimulatorCamera`, persists user preference by label in `localStorage`, and listens to `devicechange` for live USB-C hot-plugging and hardware-releasing Privacy Shutter (`track.stop()` + resume).
 
 **Acceptance criteria:**
 
-- [ ] Running `python demos/rearview/server/main.py --adapter test-pattern` streams real-time H.264/VP8 encoded chunks over `:8765` with keyframe-on-subscribe support.
-- [ ] Running `--check-usb` lists local UVC capture devices and prints clear guidance that the UBox E11 USB connection is 5V power-only.
-- [ ] Slow consumers exceeding 3 queued frames automatically drop stale delta frames and re-sync on the next keyframe.
+- [ ] Re-enumerates devices after initial `getUserMedia` grant and selects external USB/UVC camera via `deviceId: {exact: id}`.
+- [ ] Retries automatically without resolution constraints if a compact UVC camera throws `OverconstrainedError`.
+- [ ] Fires clean state updates on `devicechange` hot-plug/unplug and fully stops `MediaStreamTrack`s when Privacy Shutter is engaged.
 
 **Verification:**
 
-- [ ] Python bridge unit/smoke test passes: `python -m pytest demos/rearview/server/tests`
-- [ ] Manual check: Connect via WebSocket test command and confirm keyframe + delta stream arrival at 30 fps.
+- [ ] Tests pass: `npx vitest run demos/rearview/tests/usb-camera-manager.test.js`
+- [ ] Linter passes: `npm run lint`
 
 **Dependencies:** Task 1
 
 **Files likely touched:**
 
-- `demos/rearview/server/requirements.txt`
-- `demos/rearview/server/.env.example`
-- `demos/rearview/server/main.py`
-- `demos/rearview/server/adapters/base.py`
-- `demos/rearview/server/adapters/uvc_fallback_adapter.py`
+- `demos/rearview/services/usb-camera-manager.js`
+- `demos/rearview/tests/usb-camera-manager.test.js`
 
-**Estimated scope:** Medium (5 files)
+**Estimated scope:** Small (2 files)
 
 ---
 
-### Checkpoint 1: Foundation & Transport Ready
+### Checkpoint 1: Camera & Safety Services Verified
 
-- [ ] `npx vitest run demos/rearview/tests` and `npm run lint` pass clean.
-- [ ] Python bridge streams synthetic/webcam WebCodecs chunks reliably on `ws://localhost:8765`.
+- [ ] `npx vitest run demos/rearview/tests` and `npm run lint` pass with zero warnings/errors.
 
 ---
 
-### Phase 2: UBox E11 App-Free Ingest & WebXR Spatial Mirror
+### Phase 2: XREAL Aura Spatial Mirror & Glimmer HUD
 
-#### Task 3: Implement UBox E11 App-Free Ingest Adapters (`UBoxP4PAdapter` & `UBoxShmAdapter`)
+#### Task 3: Implement `RearviewMirrorView` (Optical Mirror Shader, 90° Mount Rotation, Daylight Boost & Stale Overlay)
 
-**Description:** Implement the UBox E11 wireless ingest adapters in Python:
+**Description:** Create `demos/rearview/xr/rearview-mirror-view.js` extending `xb.VideoView` (and incorporating the anisotropic mipmap `textureGrad` sharpness technique from `samples/virtual_screens/js/WindowView.js`):
 
-1. `UBoxP4PAdapter`: 16-byte UBox P4P involution block cipher, 36-byte `0x1301` UDP LAN discovery broadcast (`:32762`) + relay wake (`:20001`), P4P session bind & keepalive (`> 28 s` continuous operation), KCP+RDT (`0x11`) NAL reassembly, and zero-latency H.265 -> H.264/VP8 normalization when requested by client capabilities.
-2. `UBoxShmAdapter`: Reverse-TCP listener (`:5555`) for raw H.264 Annex-B streams pushed from on-camera `shm_stream` (`640×360` Sub and `2304×1296` Main profiles) for 100% offline LAN setups.
+- GPU fragment shader uniforms for instant horizontal mirror (`uMirror = true` default), `0°/90°/180°/270°` UV rotation, optional curved geometry, **Daylight Contrast Boost** for bright environments with optical see-through lenses, and desaturated high-contrast visual dimming when `StreamHealthMonitor` reports `STALE` or `DISCONNECTED`.
 
 **Acceptance criteria:**
 
-- [ ] P4P cipher passes byte-exact round-trip involution vectors (`decrypt(encrypt(buf)) == buf`) and `0x1301` wake packet matches the 36-byte firmware header specification.
-- [ ] Credentials (`UBOX_UID`, `UBOX_PASSWORD`) load exclusively from `.env`/environment variables and are masked in all logs and RPC status responses.
-- [ ] Keepalive / auto-rearm loop sustains streaming past the 28-second UBox idle encoder timeout and emits `WAKING` -> `LIVE` telemetry transitions.
+- [ ] Defaults to horizontally mirrored view (`MIRROR`) and flips/rotates instantaneously with zero stream interruption.
+- [ ] Preserves true video aspect ratio across both landscape (`0°/180°`) and portrait (`90°/270°`) mount rotations.
+- [ ] Applies unmistakable visual desaturation when marked `STALE` so frozen frames cannot look live.
 
 **Verification:**
 
-- [ ] Cipher, packet builder, and KCP+RDT demux unit tests pass: `python -m pytest demos/rearview/server/tests`
-- [ ] Live hardware check (with user-provided `UBOX_UID` / `UBOX_PASSWORD` on `192.168.0.x`): Confirm USB-powered UBox E11 wakes and streams frames without the UBox mobile app running.
+- [ ] `npm run lint` passes.
+- [ ] Visual check in browser simulator with live webcam feed across all mirror, rotation, curvature, and stale states.
 
-**Dependencies:** Task 2
-
-**Files likely touched:**
-
-- `demos/rearview/server/adapters/ubox_p4p_adapter.py`
-- `demos/rearview/server/adapters/ubox_shm_adapter.py`
-- `demos/rearview/server/tests/test_ubox_protocol.py`
-
-**Estimated scope:** Medium (3 files)
-
----
-
-#### Task 4: Build Browser `BridgeClient`, `WebCodecsStream`, and `RearviewMirrorView`
-
-**Description:** Create the browser-side WebSocket receiver (`bridge-client.js`), hardware-accelerated WebCodecs decoder (`webcodecs-stream.js` extending `xb.VideoStream` with proper `VideoFrame.close()` lifecycle), and `RearviewMirrorView` (`rearview-mirror-view.js` extending `xb.VideoView` with true horizontal mirror UV flip, `90°` mount rotation, curved/flat geometry option, anisotropic mipmap sharpness shader, and desaturated `FEED STALE` shader/overlay state).
-
-**Acceptance criteria:**
-
-- [ ] `WebCodecsStream` negotiates supported codecs via `VideoDecoder.isConfigSupported()`, gates on the first keyframe, and feeds an `xb.VideoStream` at `>= 24 fps` with zero leaked `VideoFrame` handles.
-- [ ] `RearviewMirrorView` defaults to `isMirrored = true`, supports instant horizontal flip and `0°/90°/180°/270°` rotation without stream interruption, and visibly renders the `FROZEN — RECONNECTING` state within `500 ms` of pausing the bridge.
-
-**Verification:**
-
-- [ ] `npm run lint` and `npx vitest run demos/rearview/tests` pass.
-- [ ] Manual check in desktop browser (`http://localhost:8080/demos/rearview/`): Verify live stream renders, mirror flip reverses left/right cleanly, and killing the bridge triggers the `FEED STALE` state within `500 ms`.
-
-**Dependencies:** Task 1, Task 2
+**Dependencies:** Task 1
 
 **Files likely touched:**
 
-- `demos/rearview/services/bridge-client.js`
-- `demos/rearview/services/webcodecs-stream.js`
 - `demos/rearview/xr/rearview-mirror-view.js`
 
-**Estimated scope:** Medium (3 files)
+**Estimated scope:** Small (1 file)
 
 ---
 
-### Checkpoint 2: Core Ingest & Decode End-to-End
+#### Task 4: Build XREAL Aura `70°` FOV Peripheral Visor Dock, 6DoF World-Pin Panel & Hands-Free 3D Glimmer Menu
 
-- [ ] Live video frames flow from Python bridge -> WebSocket -> WebCodecs -> `RearviewMirrorView` in XR Blocks.
-- [ ] `500 ms` frozen-frame detection and automatic keyframe recovery verified.
+**Description:** Create `demos/rearview/xr/rearview-hud.js` implementing the Jetpack Glimmer spatial interface calibrated for XREAL Aura's `70°` diagonal FOV and additive Micro-OLED transparency:
 
----
-
-### Phase 3: Spatial Headset/Glasses HUD, Hands-Free Controls & Polish
-
-#### Task 5: Implement Unified XR Blocks App, Peripheral Visor Dock, World-Pin Panel & Glimmer Controls
-
-**Description:** Build `demos/rearview/index.html`, `styles.css`, `main.js`, and `xr/rearview-hud.js` using the Jetpack Glimmer visual system:
-
-- **Head-Locked Visor Mode:** Peripheral slots (`Top-Center`, `Top-Left`, `Top-Right`, `Bottom-Right`) strictly outside the central 60% FOV safe zone, with configurable lazy-follow head damping and Glance-to-Expand (`< 0.35 m` proximity / ray hover + `600 ms` hysteresis).
-- **World-Anchored Mode:** Detachable draggable `xb.SpatialPanel` in 3D room coordinates with 1-tap `Recall to Visor`.
-- **Collapsible 3D Glimmer Menu (`Menu ▴`):** Hands-free pinch / controller / keyboard controls for `Mirror/Raw`, `Rotate 90°`, `Dock Slot / World Pin`, `Sub / HD Quality`, `Hide/Show`, and `Privacy Shutter`, plus `prefers-reduced-motion` compliance.
+- **Visor Dock Mode:** 4 peripheral slots (`Top-Center`, `Top-Left`, `Top-Right`, `Bottom-Right`) strictly outside the central 60% forward FOV safe zone, with smooth lazy-follow head damping and optional Glance-to-Expand (`< 0.35 m` pointer/gaze proximity + `600 ms` hysteresis).
+- **World-Pin Mode:** Detachable 6DoF `xb.SpatialPanel` draggable anywhere in room space + 1-pinch `Recall to Visor`.
+- **Collapsible 3D Glimmer Menu (`Menu ▴`):** Hands-free pinch/ray/keyboard buttons for `Switch Camera`, `Mirror / Raw`, `Rotate 90°`, `Visor Slot / World Pin`, `Size / Daylight Boost`, and `Privacy Shutter`, honoring `prefers-reduced-motion`.
 
 **Acceptance criteria:**
 
-- [ ] Single unified XR Blocks app runs in WebXR `immersive-ar` headsets, AR smart glasses aesthetic mode, and desktop/mobile simulator.
-- [ ] Central 60% forward FOV remains completely clear across all four Visor Dock slots.
-- [ ] Activating `Privacy Shutter` blanks the texture immediately and instructs the bridge to pause camera ingest.
+- [ ] Viewport surround is pure `#000000` / alpha `0` (zero additive light spill on optical see-through glasses) and central 60% FOV is unobstructed in all Visor slots.
+- [ ] All controls are operable hands-free in 3D XR space via pinch/ray as well as keyboard shortcuts in desktop simulator.
 
 **Verification:**
 
-- [ ] `npm run lint` and `npm run build` succeed cleanly.
-- [ ] Browser / XR Blocks Simulator verification: Test all 4 visor slots, detach to World Pin, toggle Mirror/Raw, Rotate 90°, Compact Glance Mode, and Privacy Shutter.
+- [ ] `npm run lint` passes.
+- [ ] Simulator check verifying slot cycling, World-Pin detach/recall, Glance-to-Expand debounce, and reduced-motion behavior.
+
+**Dependencies:** Task 2, Task 3
+
+**Files likely touched:**
+
+- `demos/rearview/xr/rearview-hud.js`
+
+**Estimated scope:** Small (1 file)
+
+---
+
+### Phase 3: Unified App Assembly & Verification
+
+#### Task 5: Assemble Unified `demos/rearview/` Web App, Pre-XR USB Diagnostics & Documentation
+
+**Description:** Wire together `demos/rearview/index.html`, `styles.css`, `main.js`, and `demos/rearview/README.md`:
+
+- Pre-XR top bar with explicit **"Connect USB Camera"** button (ensuring a clean user-gesture trigger for ChromeXR's browser permission prompt), live enumerated camera dropdown, clear non-UVC / Android External Camera HAL troubleshooting diagnostics, and **"Enter AR (XREAL Aura / WebXR)"** launch flow.
+
+**Acceptance criteria:**
+
+- [ ] Launching `demos/rearview/` prompts cleanly for browser camera permission, lists connected USB cameras with full hardware names, streams live video into the spatial rearview mirror, and transitions seamlessly into `immersive-ar`.
+- [ ] All Vitest unit tests, ESLint checks, and build checks pass.
+
+**Verification:**
+
+- [ ] `npx vitest run demos/rearview/tests`
+- [ ] `npm run lint`
+- [ ] `npm run build`
+- [ ] Live browser verification on `localhost` with real USB camera permission prompt, switching, mirror flip, rotation, Privacy Shutter, and simulated track disconnect.
 
 **Dependencies:** Task 4
 
@@ -274,65 +248,33 @@ Task 1 (Protocol Contract & Health Monitor Core + Unit Tests)
 - `demos/rearview/index.html`
 - `demos/rearview/styles.css`
 - `demos/rearview/main.js`
-- `demos/rearview/xr/rearview-hud.js`
+- `demos/rearview/README.md`
 
 **Estimated scope:** Medium (4 files)
 
 ---
 
-#### Task 6: End-to-End Hardware Validation, ADB/HTTPS Setup Guide & Documentation
+### Checkpoint 2: Complete & Ready for XREAL Aura Hardware Test
 
-**Description:** Write `demos/rearview/README.md` covering USB continuous-power setup for the UBox E11, one-time `UBOX_UID` / password configuration, `adb reverse` vs LAN HTTPS/WSS headset connection workflows, latency benchmark overlay verification, and troubleshooting.
-
-**Acceptance criteria:**
-
-- [ ] `demos/rearview/README.md` documents step-by-step setup for UBox E11 (P4P and optional LAN SHM), UVC fallback, and XR headset/glasses connection.
-- [ ] All Gherkin acceptance scenarios across `01`–`04` feature files are satisfied.
-
-**Verification:**
-
-- [ ] All JS and Python unit tests pass (`npm test`, `pytest`).
-- [ ] Full end-to-end walkthrough verified in browser simulator and ready for headset test.
-
-**Dependencies:** Task 3, Task 5
-
-**Files likely touched:**
-
-- `demos/rearview/README.md`
-
-**Estimated scope:** Small (1 file)
-
----
-
-### Checkpoint 3: Complete & Ready for Review
-
-- [ ] All unit tests, lint checks, and XR Blocks simulator checks pass.
-- [ ] Live UBox E11 continuous USB-powered streaming verified into WebXR spatial mirror.
-
----
-
-## Parallelization Opportunities
-
-- **Parallel Track A (Backend / Protocol):** Task 2 and Task 3 (Python Bridge + UBox E11 P4P / SHM adapters) can be developed and tested independently once Task 1 defines the binary frame header and JSON-RPC messages.
-- **Parallel Track B (WebXR Frontend):** Task 4 and Task 5 (`WebCodecsStream`, `RearviewMirrorView`, and Jetpack Glimmer Spatial HUD) can be developed in parallel against the synthetic test-pattern stream before binding to physical UBox E11 hardware in Task 6.
+- [ ] Pure client-side XR Blocks app runs with zero proprietary dependencies or backend servers.
+- [ ] All unit tests, lint checks, and browser webcam verification checks pass.
 
 ---
 
 ## Risks and Mitigations
 
-| Risk                                                                         | Impact | Mitigation                                                                                                                                                                                         |
-| :--------------------------------------------------------------------------- | :----- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **UBox E11 Wi-Fi DTIM sleep delays initial connect (2–7 s)**                 | Medium | Implement dual-wake (`0x1301` UDP broadcast `:32762` + P4P relay wake) and surface explicit `"Waking UBox E11..."` HUD feedback so the user knows wake is in progress.                             |
-| **28-second UBox firmware idle encoder cutoff**                              | High   | Send periodic P4P session keepalives (`p2p_bind` / `P4PSetActiveTimeReq`) and include an automatic fast re-arm loop (`< 2 s` seamless SPS/PPS + IDR resync) if an encoder cycle expires.           |
-| **Newer UBox OTA firmware changes P4P auth or disables telnet**              | High   | Decouple ingest via `FrameIngestAdapter`: support P4P protocol, SD-card `shm_stream`, RTSP/MediaMTX, and standard USB UVC cameras interchangeably. Never attempt destructive MTD NOR flash writes. |
-| **Headset browser lacks hardware HEVC (`H.265`) WebCodecs support**          | Medium | Negotiate `VideoDecoder.isConfigSupported()` on connect; Python bridge falls back to ultra-low-latency (`zerolatency`) H.264 Baseline / VP8 transcoding on the host PC.                            |
-| **WebXR Secure Context blocked on raw LAN HTTP IP (`http://192.168.0.125`)** | High   | Document and support `adb reverse tcp:8080 tcp:8080` + `tcp:8765` (`http://localhost:8080` is a native Secure Context) AND local TLS (`https://` + `wss://`) for untethered Wi-Fi headsets.        |
-| **Frozen video frame mistaken for clear space behind user**                  | High   | Enforce `500 ms` `StreamHealthMonitor` watchdog in the main XR render loop that immediately desaturates stale video and renders a high-contrast `"FROZEN"` border.                                 |
+| Risk                                                                                                      | Impact | Mitigation                                                                                                                                                                                                                                                                                                                               |
+| :-------------------------------------------------------------------------------------------------------- | :----- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Non-UVC USB cameras (e.g., Javiscam UBox E11) have charge-only USB ports with no `D+`/`D-` data lines** | High   | Document clearly that UVC-compliant USB-C hardware is required; surface an explicit in-app diagnostic when only internal cameras enumerate so the user knows immediately whether a plugged USB camera exposed a UVC interface.                                                                                                           |
+| **Android XR / ChromeXR `ExternalCameraProvider` HAL availability on XREAL Aura Compute Puck USB-C port** | High   | Include a live in-app **Enumerated MediaDevices Inspector** showing every `videoinput` device exposed by ChromeXR on the XREAL Aura Puck (note: on the Puck, one USB-C port drives the glasses while the second is Charging/DP-In, so verifying USB OTG host + External Camera HAL enumeration in ChromeXR is surfaced right on screen). |
+| **Chromium blanks `MediaDeviceInfo.label` before `getUserMedia` grant**                                   | Medium | Implement explicit two-stage permission -> `enumerateDevices()` re-scan in `UsbCameraManager` before running external-USB auto-selection.                                                                                                                                                                                                |
+| **XREAL Aura `70°` diagonal FOV clips panels placed too far into periphery**                              | Medium | Constrain Visor Dock angular offsets within a safe `±22°` horizontal / `±14°` vertical peripheral band inside the `70°` frustum, with user-adjustable distance and scale presets.                                                                                                                                                        |
+| **Bright outdoor ambient light washes out dark video regions on optical see-through prisms**              | Medium | Provide a 1-tap **Daylight Contrast Boost** shader mode and opaque Glimmer backing behind HUD labels to complement XREAL Aura's 5-level electrochromic dimming.                                                                                                                                                                          |
 
 ---
 
 ## Open Questions for Review
 
-1. **Initial UBox E11 Pairing State:** Has your UBox E11 already been paired once to your `192.168.0.x` 2.4 GHz Wi-Fi (do you already have its 20-character `UBOX_UID` and device password, e.g., from its QR sticker or prior setup), or would you like our setup script to also include a local QR-code Wi-Fi provisioning helper / Micro-SD config inspector?
-2. **Primary Target XR Device:** Which XR headset or smart glasses will you use first (e.g., AndroidXR headset/glasses over `adb reverse`, Meta Quest over Wi-Fi `wss://`, or another WebXR device) so we can tune the default Visor Dock FOV offset and default codec profile for it?
-3. **Default Ingest Path Preference:** Would you like to start strictly with **Path A (`UBoxP4PAdapter` — zero SD card or camera changes)** first, and keep **Path B (`UBoxShmAdapter` SD-card shared-memory tap)** as an optional pure-offline upgrade?
+1. **UVC Replacement Camera:** Since the UBox E11's USB port is hardware-wired for 5V charging only (no USB data pins or UVC support), do you already have another standard USB-C UVC webcam handy to test on your XREAL Aura Compute Puck (and/or this PC's built-in `HD User Facing` camera for initial layout testing)?
+2. **Default Visor Slot on XREAL Aura:** Which default peripheral position do you prefer when entering AR on your XREAL Aura glasses — **Top-Center** (like a car's overhead rearview mirror) or **Top-Right / Top-Left** corner?
+3. **Ready to Implement:** If this pure browser + XR Blocks spec looks good, say the word and I will implement Tasks 1–5!
