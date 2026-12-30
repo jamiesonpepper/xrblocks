@@ -10,7 +10,7 @@
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
     <meta http-equiv="Pragma" content="no-cache" />
     <meta http-equiv="Expires" content="0" />
-    <link rel="stylesheet" href="styles.css?v=3" />
+    <link rel="stylesheet" href="styles.css?v=6" />
     <script>
       window.litDisableBundleWarning = true;
     </script>
@@ -21,6 +21,7 @@
           "firebase/auth": "https://www.gstatic.com/firebasejs/11.6.0/firebase-auth.js",
           "firebase/firestore": "https://www.gstatic.com/firebasejs/11.6.0/firebase-firestore.js",
           "@google/genai": "https://cdn.jsdelivr.net/npm/@google/genai/+esm",
+          "@vdoninja/sdk": "https://cdn.jsdelivr.net/npm/@vdoninja/sdk@1.6.2/+esm",
           "three": "https://cdn.jsdelivr.net/npm/three@0.182.0/build/three.module.js",
           "three/": "https://cdn.jsdelivr.net/npm/three@0.182.0/",
           "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.182.0/examples/jsm/",
@@ -44,9 +45,29 @@
     </script>
   </head>
 
-  <body data-visual-mode="standard" data-calm-visuals="false">
-    <!-- Live Camera Viewport (transparent XR Blocks 3D WebGL canvas renders on top) -->
-    <video id="camera-feed" autoplay playsinline muted aria-hidden="true"></video>
+  <body
+    data-visual-mode="standard"
+    data-calm-visuals="false"
+    data-device-optics="desktop_2d"
+    data-xr-active="false"
+  >
+    <!-- Offscreen Sensor Video Elements (always hidden; strictly feed Gemini Live vision) -->
+    <video
+      id="camera-feed"
+      class="hidden-sensor-video"
+      autoplay
+      playsinline
+      muted
+      aria-hidden="true"
+    ></video>
+    <video
+      id="vdo-camera-feed"
+      class="hidden-sensor-video"
+      autoplay
+      playsinline
+      muted
+      aria-hidden="true"
+    ></video>
 
     <!-- Peripheral Directional Edge Glows -->
     <div id="glow-left" class="edge-glow left" aria-hidden="true"></div>
@@ -91,6 +112,60 @@
             Voice Guide
           </button>
         </div>
+
+        <!-- Device Optics & Optional VDO.Ninja Rear Camera (Always visible on initial screen) -->
+        <section class="section-block" aria-labelledby="device-cam-heading">
+          <div class="section-title-row">
+            <h2 id="device-cam-heading">Device Optics &amp; Rear Camera</h2>
+            <span id="detected-device-badge" class="device-badge" role="status">
+              Detecting device...
+            </span>
+          </div>
+
+          <div class="field-row" style="margin-top: 8px">
+            <label style="flex: 1 1 240px">
+              <span class="hint-text">Display Optics Mode</span>
+              <select id="opt-optics-mode" style="width: 100%; margin-top: 4px">
+                <option value="auto" selected>
+                  Auto-Detect (WebXR Blend Mode + Browser)
+                </option>
+                <option value="passthrough_xr">
+                  Passthrough Headset (Meta Quest 3 / Galaxy XR)
+                </option>
+                <option value="display_glasses">
+                  Display Glasses (XREAL Aura — Real World)
+                </option>
+                <option value="desktop_2d">
+                  2D Browser (Clean Dark Backdrop)
+                </option>
+              </select>
+            </label>
+          </div>
+
+          <div class="field-row" style="margin-top: 10px">
+            <label for="vdo-ninja-input" class="sr-only">
+              Optional VDO.Ninja Rear Camera Link or Stream ID
+            </label>
+            <input
+              id="vdo-ninja-input"
+              type="url"
+              placeholder="Optional Rear Camera VDO.Ninja link (https://vdo.ninja/?view=...)"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button
+              id="clear-vdo-btn"
+              type="button"
+              class="glimmer-btn compact"
+              hidden
+            >
+              Clear
+            </button>
+          </div>
+          <p id="vdo-status-text" class="hint-text">
+            Camera views stay hidden offscreen so passthrough and display glasses show the real world clearly while cameras inform Gemini Live.
+          </p>
+        </section>
 
         <!-- 1. Firebase Google Sign-In -->
         <section class="section-block" aria-labelledby="auth-heading">
@@ -288,6 +363,6 @@
       </div>
     </div>
 
-    <script type="module" src="main.js?v=4"></script>
+    <script type="module" src="main.js?v=6"></script>
   </body>
 </html>

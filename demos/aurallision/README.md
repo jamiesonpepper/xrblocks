@@ -26,8 +26,10 @@ demos/aurallision/
 │   └── 07_xr_and_web_spatial_experience.feature
 ├── services/
 │   ├── auth-vault.js                # Firebase Google Sign-In + Firestore per-UID key vault & profile sync
+│   ├── device-profile.js            # Browser & WebXR optics detection (Quest 3 / Galaxy XR passthrough vs XREAL Aura additive glasses)
+│   ├── vdo-ninja-camera.js          # Headless WebRTC VDO.Ninja rear-camera stream receiver (@vdoninja/sdk)
 │   ├── profile-config.js            # Accessibility presets, blended profiles, Gemini Live prompts & alert tools
-│   ├── gemini-live-guardian.js      # Sub-second Gemini Live WebSocket, 16 kHz PCM AudioWorklet, adaptive FPS, auto-reconnect
+│   ├── gemini-live-guardian.js      # Sub-second Gemini Live WebSocket, 16 kHz PCM AudioWorklet, offscreen front+rear vision, auto-reconnect
 │   └── feedback-engine.js           # Spatial stereo audio playback, urgency earcons, WebXR & mobile haptics, local TTS
 ├── xr/
 │   └── aurallision-hud.js           # Unified XR Blocks (`xb.Script`) Jetpack Glimmer 3D HUD, bottom-center status indicator & 3D interactive buttons
@@ -40,6 +42,15 @@ demos/aurallision/
 ├── firestore.rules                  # Strict per-UID Cloud Firestore Security Rules
 └── firestore.indexes.json           # Cloud Firestore index definitions
 ```
+
+---
+
+## Hardware Optics & Offscreen Camera Modes
+
+- **Always-Hidden Camera Feeds:** Local and remote `<video>` elements never render visibly on screen. Cameras run strictly offscreen to inform Gemini Live while keeping your physical view unobstructed.
+- **Passthrough XR Headsets (Meta Quest 3 / 3S, Samsung Galaxy XR):** Clicking **Activate Aurallision Guardian** launches straight into an `immersive-ar` WebXR session (`alpha-blend`). The headset OS renders native stereo passthrough while outward cameras (`getUserMedia` or WebXR `camera-access`) feed Gemini Live offscreen.
+- **Optical See-Through Display Glasses (XREAL Aura / Android XR Glasses):** Detected via WebXR `environmentBlendMode === 'additive'`, UA Client Hints, or `?display=glasses` / Setup override. Uses pure `#000000` zero-light backgrounds and additive-safe Jetpack Glimmer outlines so the real world shines cleanly through the lenses.
+- **Optional Rear Camera via VDO.Ninja:** Provide a `https://vdo.ninja/?view=...` link (or `?vdo=...` query param) on the initial Setup screen to stream an external rear camera over WebRTC (`@vdoninja/sdk`). When both front and rear cameras are active, frames composite side-by-side (`FRONT` | `REAR`) offscreen for 360° hazard callouts.
 
 ---
 

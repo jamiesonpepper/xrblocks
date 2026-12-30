@@ -15,6 +15,7 @@ import {
   GUARDIAN_TOOLS,
   normalizeProfile,
 } from './profile-config.js';
+import { VdoNinjaCameraService } from './vdo-ninja-camera.js';
 
 const LIVE_MODEL_CANDIDATES = [
   'gemini-3.1-flash-live-preview',
@@ -57,9 +58,17 @@ registerProcessor('aurallision-pcm-processor', PcmCaptureProcessor);
 `;
 
 export class GeminiLiveGuardian {
-  constructor({ feedbackEngine, videoElement, onEvent }) {
+  constructor({
+    feedbackEngine,
+    videoElement,
+    rearVideoElement = null,
+    getXRCameraFrameSource = null,
+    onEvent,
+  }) {
     this.feedback = feedbackEngine;
     this.videoEl = videoElement;
+    this.rearVideoEl = rearVideoElement;
+    this.getXRCameraFrameSource = getXRCameraFrameSource || (() => null);
     this.onEvent = onEvent || (() => {});
 
     this.apiKey = '';
@@ -72,14 +81,29 @@ export class GeminiLiveGuardian {
     this.isPaused = false;
     this.shouldRun = false;
 
-    // Media streams
+    // Media streams (always offscreen — never displayed visually to the viewport)
     this.micStream = null;
     this.camStream = null;
     this.hasMic = false;
     this.hasCam = false;
+    this.hasXrRawCam = false;
+    this.hasVdoCam = false;
+    this.vdoNinjaLink = '';
+    this.runtimeContext = {
+      opticsMode: 'desktop_2d',
+      deviceName: '',
+      hasFrontCam: false,
+      hasVdoRearCam: false,
+    };
     this.captureAudioCtx = null;
     this.audioNode = null;
     this.micSource = null;
+
+    // Optional VDO.Ninja WebRTC rear-camera receiver
+    this.vdoService = new VdoNinjaCameraService({
+      videoElement: this.rearVideoEl,
+      onStateChange: (st) => this._handleVdoStateChange(st),
+    });
 
     // Adaptive camera capture
     this.canvas = document.createElement('canvas');
@@ -120,13 +144,73 @@ export class GeminiLiveGuardian {
       status: nextStatus,
       detail,
       hasMic: this.hasMic,
-      hasCam: this.hasCam,
+      hasCam: this.hasCam || this.hasXrRawCam,
+      hasVdoCam: this.hasVdoCam,
       fps: this.currentFps,
       model: this.activeModel,
     });
   }
 
-  async start({ apiKey, profile }) {
+  _handleVdoStateChange(st) {
+    const prevStreaming = this.hasVdoCam;
+    this.hasVdoCam = Boolean(st.state === 'streaming');
+    this._emit('vdo_status', st);
+
+    if (this.hasVdoCam && !prevStreaming && this.shouldRun) {
+      if (!this.frameTimer) {
+        this._scheduleNextFrame();
+      }
+      if (this.status === 'active') {
+        this._emit('status', {
+          status: this.status,
+          detail: 'Rear VDO.Ninja camera connected',
+          hasMic: this.hasMic,
+          hasCam: this.hasCam || this.hasXrRawCam,
+          hasVdoCam: this.hasVdoCam,
+          fps: this.currentFps,
+          model: this.activeModel,
+        });
+      }
+    } else if (!this.hasVdoCam && prevStreaming && this.shouldRun) {
+      this._emit('status', {
+        status: this.status,
+        detail: st.detail || 'Rear VDO.Ninja camera disconnected',
+        hasMic: this.hasMic,
+        hasCam: this.hasCam || this.hasXrRawCam,
+        hasVdoCam: false,
+        fps: this.currentFps,
+        model: this.activeModel,
+      });
+    }
+  }
+
+  notifyXRCameraAvailability(available) {
+    const next = Boolean(available);
+    if (this.hasXrRawCam === next) return;
+    this.hasXrRawCam = next;
+    if (next && this.shouldRun && !this.frameTimer) {
+      this._scheduleNextFrame();
+    }
+    if (this.shouldRun) {
+      this._emit('status', {
+        status: this.status,
+        detail: next ? 'WebXR outward camera active' : this.status,
+        hasMic: this.hasMic,
+        hasCam: this.hasCam || this.hasXrRawCam,
+        hasVdoCam: this.hasVdoCam,
+        fps: this.currentFps,
+        model: this.activeModel,
+      });
+    }
+  }
+
+  async start({
+    apiKey,
+    profile,
+    vdoNinjaLink = '',
+    preAcquiredStreams = null,
+    runtimeContext = {},
+  }) {
     if (!apiKey || apiKey.trim().length < 10) {
       throw new Error('A valid Gemini API key is required to activate Guardian Mode.');
     }
@@ -135,6 +219,7 @@ export class GeminiLiveGuardian {
 
     this.apiKey = apiKey.trim();
     this.profile = normalizeProfile(profile);
+    this.vdoNinjaLink = String(vdoNinjaLink || '').trim();
     this.feedback.setProfile(this.profile);
     this.shouldRun = true;
     this.isPaused = false;
@@ -145,14 +230,41 @@ export class GeminiLiveGuardian {
 
     this._setStatus('connecting', 'Requesting sensors and opening Gemini Live...');
 
-    // Request sensors independently so partial-sensor fallback works cleanly
-    await this._acquireSensors();
+    // Start optional VDO.Ninja rear-camera WebRTC handshake in parallel
+    let vdoConnectRequested = false;
+    if (this.vdoNinjaLink) {
+      vdoConnectRequested = true;
+      this.vdoService.connect(this.vdoNinjaLink).catch((err) => {
+        console.warn('[Guardian] VDO.Ninja rear camera warning:', err);
+      });
+    }
 
-    if (!this.hasMic && !this.hasCam) {
+    // Request local mic/camera independently (or adopt pre-acquired gesture streams)
+    await this._acquireSensors(preAcquiredStreams);
+
+    const xrRawAvailable = Boolean(
+      this.profile.sensors.camera && this.getXRCameraFrameSource()
+    );
+    this.hasXrRawCam = xrRawAvailable;
+
+    this.runtimeContext = {
+      opticsMode: runtimeContext.opticsMode || 'desktop_2d',
+      deviceName: runtimeContext.deviceName || '',
+      hasFrontCam: Boolean(this.hasCam || this.hasXrRawCam || runtimeContext.expectXrCam),
+      hasVdoRearCam: vdoConnectRequested,
+    };
+
+    if (
+      !this.hasMic &&
+      !this.hasCam &&
+      !this.hasXrRawCam &&
+      !vdoConnectRequested &&
+      !runtimeContext.expectXrCam
+    ) {
       this.shouldRun = false;
       this._setStatus(
         'error',
-        'Neither microphone nor camera permission was granted. Enable at least one sensor.'
+        'No microphone, outward camera, or VDO.Ninja rear camera available. Enable at least one sensor.'
       );
       return false;
     }
@@ -161,21 +273,61 @@ export class GeminiLiveGuardian {
     return this.status === 'active';
   }
 
-  async _acquireSensors() {
+  async _selectPreferredOutwardStream(initialStream) {
+    if (!navigator.mediaDevices?.enumerateDevices) return initialStream;
+    const initialTrack = initialStream?.getVideoTracks?.()?.[0];
+    if (!initialTrack) return initialStream;
+
+    const settings = initialTrack.getSettings?.() || {};
+    if (settings.facingMode === 'environment') {
+      return initialStream;
+    }
+
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const videoDevices = devices.filter((d) => d.kind === 'videoinput' && d.deviceId);
+      const outwardCandidate = videoDevices.find((d) =>
+        /\b(passthrough|environment|world|outward|back|rear|external)\b/i.test(
+          d.label || ''
+        )
+      );
+
+      if (outwardCandidate && outwardCandidate.deviceId !== settings.deviceId) {
+        const betterStream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            deviceId: { exact: outwardCandidate.deviceId },
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+          },
+          audio: false,
+        });
+        initialStream.getTracks().forEach((t) => t.stop());
+        return betterStream;
+      }
+    } catch {
+      // Keep initial stream if switching fails
+    }
+
+    return initialStream;
+  }
+
+  async _acquireSensors(preAcquiredStreams = null) {
     this.hasMic = false;
     this.hasCam = false;
 
     if (this.profile.sensors.microphone) {
       try {
-        this.micStream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            sampleRate: 16000,
-            channelCount: 1,
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
-        });
+        this.micStream =
+          preAcquiredStreams?.micStream ||
+          (await navigator.mediaDevices.getUserMedia({
+            audio: {
+              sampleRate: 16000,
+              channelCount: 1,
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+            },
+          }));
         this.hasMic = true;
         this.micStream.getAudioTracks().forEach((track) => {
           track.onended = () => {
@@ -183,7 +335,7 @@ export class GeminiLiveGuardian {
             this._emit('sensor_warning', {
               message: 'Microphone stream ended unexpectedly.',
             });
-            if (!this.hasCam) {
+            if (!this.hasCam && !this.hasXrRawCam && !this.hasVdoCam) {
               this._handleConnectivityLoss('Microphone track ended');
             }
           };
@@ -194,35 +346,40 @@ export class GeminiLiveGuardian {
           message: 'Microphone permission denied — continuing without audio input.',
         });
       }
+    } else if (preAcquiredStreams?.micStream) {
+      preAcquiredStreams.micStream.getTracks().forEach((t) => t.stop());
     }
 
     if (this.profile.sensors.camera) {
       try {
-        try {
-          this.camStream = await navigator.mediaDevices.getUserMedia({
-            video: {
-              facingMode: { ideal: 'environment' },
-              width: { ideal: 1280 },
-              height: { ideal: 720 },
-            },
-            audio: false,
-          });
-        } catch (firstErr) {
-          // Retry with unconstrained default webcam on desktop if ideal constraints fail
-          if (
-            firstErr?.name === 'OverconstrainedError' ||
-            firstErr?.name === 'NotReadableError' ||
-            firstErr?.name === 'AbortError'
-          ) {
-            this.camStream = await navigator.mediaDevices.getUserMedia({
-              video: true,
+        let rawCamStream = preAcquiredStreams?.camStream || null;
+        if (!rawCamStream) {
+          try {
+            rawCamStream = await navigator.mediaDevices.getUserMedia({
+              video: {
+                facingMode: { ideal: 'environment' },
+                width: { ideal: 1280 },
+                height: { ideal: 720 },
+              },
               audio: false,
             });
-          } else {
-            throw firstErr;
+          } catch (firstErr) {
+            if (
+              firstErr?.name === 'OverconstrainedError' ||
+              firstErr?.name === 'NotReadableError' ||
+              firstErr?.name === 'AbortError'
+            ) {
+              rawCamStream = await navigator.mediaDevices.getUserMedia({
+                video: true,
+                audio: false,
+              });
+            } else {
+              throw firstErr;
+            }
           }
         }
 
+        this.camStream = await this._selectPreferredOutwardStream(rawCamStream);
         this.hasCam = true;
         if (this.videoEl) {
           this.videoEl.srcObject = this.camStream;
@@ -232,24 +389,31 @@ export class GeminiLiveGuardian {
           track.onended = () => {
             this.hasCam = false;
             this._emit('sensor_warning', {
-              message: 'Camera stream ended unexpectedly.',
+              message: 'Local camera stream ended unexpectedly.',
             });
-            if (!this.hasMic) {
+            if (!this.hasMic && !this.hasXrRawCam && !this.hasVdoCam) {
               this._handleConnectivityLoss('Camera track ended');
             }
           };
         });
       } catch (err) {
         const name = err?.name || 'Error';
-        console.warn('[Guardian] Camera unavailable:', name, err?.message || '');
-        const msg =
-          name === 'NotReadableError'
-            ? 'Camera is busy or locked by another app/tab — running in Audio-Only mode. Close other camera apps/tabs and re-activate to retry.'
-            : name === 'NotFoundError'
-              ? 'No camera detected on this device — Guardian running in Audio-Only mode.'
-              : 'Camera permission denied — Guardian running in Audio-Only mode (visual hazards unavailable).';
-        this._emit('sensor_warning', { message: msg });
+        console.warn('[Guardian] Local getUserMedia camera unavailable:', name, err?.message || '');
+        // On Galaxy XR / XREAL Aura (Android XR), WebXR camera-access or VDO.Ninja can provide vision
+        if (this.vdoNinjaLink) {
+          this._emit('sensor_warning', {
+            message: 'Local device camera unavailable — using VDO.Ninja rear camera stream.',
+          });
+        } else if (name !== 'NotFoundError' && name !== 'DevicesNotFoundError') {
+          const msg =
+            name === 'NotReadableError'
+              ? 'Local camera locked by XR runtime or another app — using WebXR camera-access / Audio mode.'
+              : 'Camera permission denied — Guardian running without local camera.';
+          this._emit('sensor_warning', { message: msg });
+        }
       }
+    } else if (preAcquiredStreams?.camStream) {
+      preAcquiredStreams.camStream.getTracks().forEach((t) => t.stop());
     }
   }
 
@@ -272,7 +436,11 @@ export class GeminiLiveGuardian {
         },
       },
       systemInstruction: {
-        parts: [{ text: buildGuardianSystemInstruction(this.profile) }],
+        parts: [
+          {
+            text: buildGuardianSystemInstruction(this.profile, this.runtimeContext),
+          },
+        ],
       },
       tools: GUARDIAN_TOOLS,
       inputAudioTranscription: {},
@@ -348,7 +516,7 @@ export class GeminiLiveGuardian {
     if (this.hasMic && this.micStream && !this.captureAudioCtx) {
       await this._startAudioCapture();
     }
-    if (this.hasCam && this.camStream && !this.frameTimer) {
+    if ((this.hasCam || this.hasXrRawCam || this.hasVdoCam) && !this.frameTimer) {
       this._scheduleNextFrame();
     }
   }
@@ -412,9 +580,13 @@ export class GeminiLiveGuardian {
     }
   }
 
+  _hasAnyActiveVideoSource() {
+    return Boolean(this.hasCam || this.hasXrRawCam || this.hasVdoCam);
+  }
+
   _scheduleNextFrame() {
     if (this.frameTimer) clearTimeout(this.frameTimer);
-    if (!this.shouldRun || !this.hasCam) return;
+    if (!this.shouldRun || !this._hasAnyActiveVideoSource()) return;
 
     const boosted = Date.now() < this.boostUntil;
     const delay = boosted ? BOOSTED_FRAME_INTERVAL_MS : BASELINE_FRAME_INTERVAL_MS;
@@ -426,13 +598,94 @@ export class GeminiLiveGuardian {
     }, delay);
   }
 
+  _drawCoverSource(source, srcW, srcH, dstX, dstY, dstW, dstH) {
+    if (!srcW || !srcH) {
+      this.canvasCtx.drawImage(source, dstX, dstY, dstW, dstH);
+      return;
+    }
+    const srcAspect = srcW / srcH;
+    const dstAspect = dstW / dstH;
+    let sx = 0;
+    let sy = 0;
+    let sw = srcW;
+    let sh = srcH;
+    if (srcAspect > dstAspect) {
+      sw = srcH * dstAspect;
+      sx = (srcW - sw) / 2;
+    } else {
+      sh = srcW / dstAspect;
+      sy = (srcH - sh) / 2;
+    }
+    this.canvasCtx.drawImage(source, sx, sy, sw, sh, dstX, dstY, dstW, dstH);
+  }
+
+  _drawFrameBadge(label, x, y) {
+    const ctx = this.canvasCtx;
+    ctx.save();
+    ctx.font = 'bold 13px sans-serif';
+    const textW = ctx.measureText(label).width;
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.72)';
+    ctx.fillRect(x, y, textW + 12, 20);
+    ctx.fillStyle = '#ffffff';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, x + 6, y + 10);
+    ctx.restore();
+  }
+
   _captureAndSendFrame() {
-    if (!this.session || this.isPaused || !this.videoEl) return;
-    if (this.videoEl.readyState < 2) return;
+    if (!this.session || this.isPaused) return;
 
-    this.canvasCtx.drawImage(this.videoEl, 0, 0, this.canvas.width, this.canvas.height);
+    // Resolve front/outward source: local getUserMedia <video> OR WebXR Raw Camera Access canvas
+    let frontSource = null;
+    let frontW = 0;
+    let frontH = 0;
+    if (this.hasCam && this.videoEl && this.videoEl.readyState >= 2) {
+      frontSource = this.videoEl;
+      frontW = this.videoEl.videoWidth || 640;
+      frontH = this.videoEl.videoHeight || 360;
+    } else if (this.profile?.sensors?.camera) {
+      const xrCanvas = this.getXRCameraFrameSource();
+      if (xrCanvas && xrCanvas.width > 0 && xrCanvas.height > 0) {
+        frontSource = xrCanvas;
+        frontW = xrCanvas.width;
+        frontH = xrCanvas.height;
+        this.hasXrRawCam = true;
+      }
+    }
 
-    // Lightweight motion detection to dynamically boost FPS when scene changes quickly
+    // Resolve optional VDO.Ninja rear-camera source
+    let rearSource = null;
+    let rearW = 0;
+    let rearH = 0;
+    if (this.vdoService.isStreaming && this.rearVideoEl && this.rearVideoEl.readyState >= 2) {
+      rearSource = this.rearVideoEl;
+      rearW = this.rearVideoEl.videoWidth || 640;
+      rearH = this.rearVideoEl.videoHeight || 360;
+    }
+
+    if (!frontSource && !rearSource) return;
+
+    const w = this.canvas.width;
+    const h = this.canvas.height;
+    this.canvasCtx.clearRect(0, 0, w, h);
+
+    if (frontSource && rearSource) {
+      // Composite side-by-side 360-degree view: FRONT (left) + REAR VDO.Ninja (right)
+      const halfW = Math.floor(w / 2);
+      this._drawCoverSource(frontSource, frontW, frontH, 0, 0, halfW - 1, h);
+      this._drawCoverSource(rearSource, rearW, rearH, halfW + 1, 0, w - halfW - 1, h);
+      this.canvasCtx.fillStyle = '#ffffff';
+      this.canvasCtx.fillRect(halfW - 1, 0, 2, h);
+      this._drawFrameBadge('FRONT (AHEAD)', 8, 8);
+      this._drawFrameBadge('REAR (BEHIND)', halfW + 8, 8);
+    } else if (rearSource) {
+      this._drawCoverSource(rearSource, rearW, rearH, 0, 0, w, h);
+      this._drawFrameBadge('REAR VIEW (BEHIND USER)', 8, 8);
+    } else {
+      this._drawCoverSource(frontSource, frontW, frontH, 0, 0, w, h);
+    }
+
+    // Lightweight motion detection across active camera view(s) to boost FPS dynamically
     if (this._detectMotion()) {
       this.boostUntil = Date.now() + BOOST_HOLD_MS;
     }
@@ -729,6 +982,8 @@ export class GeminiLiveGuardian {
       this.captureAudioCtx = null;
     }
 
+    await this.vdoService.disconnect();
+
     if (this.micStream) {
       this.micStream.getTracks().forEach((t) => t.stop());
       this.micStream = null;
@@ -743,6 +998,8 @@ export class GeminiLiveGuardian {
 
     this.hasMic = false;
     this.hasCam = false;
+    this.hasXrRawCam = false;
+    this.hasVdoCam = false;
     this.feedback.flushAudio();
     this._setStatus('idle', 'Guardian Stopped');
   }

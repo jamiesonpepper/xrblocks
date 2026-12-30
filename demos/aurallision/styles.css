@@ -35,6 +35,19 @@ body[data-visual-mode="colorblind_safe"] {
   --glimmer-text: #ffffff;
 }
 
+/* Optical See-Through Display Glasses (XREAL Aura / WebXR additive):
+   Pure #000000 emits zero light on waveguides so the physical real world shines through unobstructed. */
+body[data-device-optics="display_glasses"] {
+  --glimmer-surface: rgba(0, 0, 0, 0.92);
+  --glimmer-surface-strong: rgba(0, 0, 0, 0.96);
+  --glimmer-border: #ffffff;
+  background: #000000 !important;
+}
+
+body[data-xr-active="true"] {
+  background: transparent !important;
+}
+
 * {
   box-sizing: border-box;
 }
@@ -64,15 +77,27 @@ body {
   border: 0;
 }
 
-/* Live Camera Feed behind transparent XR Blocks 3D WebGL canvas */
-#camera-feed {
-  position: fixed;
-  inset: 0;
-  width: 100vw;
-  height: 100vh;
-  object-fit: cover;
-  z-index: 0;
-  background: radial-gradient(circle at 50% 45%, #12151c 0%, #05070a 100%);
+/* Offscreen Sensor Video Feeds:
+   Kept permanently invisible (never shown on screen), while maintaining a tiny 2x2 box
+   instead of display:none so hardware video decoders keep pumping frames for Gemini Live. */
+.hidden-sensor-video,
+#camera-feed,
+#vdo-camera-feed {
+  position: fixed !important;
+  top: -10px !important;
+  left: -10px !important;
+  width: 2px !important;
+  height: 2px !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+  z-index: -10 !important;
+  overflow: hidden !important;
+}
+
+/* Suppress default XR Blocks 2D splash button because Activate launches straight into WebXR */
+#XRButtonWrapper,
+.XRButton {
+  display: none !important;
 }
 
 canvas,
@@ -277,8 +302,38 @@ body[data-calm-visuals="true"] .edge-glow.active {
   gap: 8px;
   flex-wrap: wrap;
 }
+body[data-device-optics="display_glasses"] #setup-overlay {
+  background: #000000;
+  backdrop-filter: none;
+}
+
+.section-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.section-title-row h2 {
+  margin: 0 !important;
+}
+.device-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 11px;
+  border-radius: 999px;
+  border: 1.5px solid var(--glimmer-border);
+  background: var(--glimmer-surface);
+  color: var(--glimmer-text);
+  font-size: 0.76rem;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+
 .field-row input[type="password"],
 .field-row input[type="text"],
+.field-row input[type="url"],
 .field-row select {
   flex: 1 1 220px;
   background: var(--glimmer-surface);

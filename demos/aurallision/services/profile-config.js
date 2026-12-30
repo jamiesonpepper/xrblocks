@@ -162,9 +162,10 @@ export function normalizeProfile(raw = {}) {
 }
 
 /**
- * Builds the Gemini Live system instruction tailored to the user's active profile.
+ * Builds the Gemini Live system instruction tailored to the user's active profile
+ * and connected camera topology (headset/glasses outward camera + optional VDO.Ninja rear camera).
  */
-export function buildGuardianSystemInstruction(profile) {
+export function buildGuardianSystemInstruction(profile, runtimeContext = {}) {
   const p = normalizeProfile(profile);
   const presetLabels = p.presets
     .map((id) => PROFILE_PRESETS[id]?.label || id)
@@ -172,6 +173,27 @@ export function buildGuardianSystemInstruction(profile) {
   const triggers = p.triggerWords.length
     ? `Personal trigger words/names to highlight immediately (Tier 2): ${p.triggerWords.join(', ')}.`
     : 'Watch for people calling out "excuse me", "watch out", or addressing the user directly.';
+
+  const cameraDirectives = [];
+  if (runtimeContext.opticsMode === 'display_glasses') {
+    cameraDirectives.push(
+      `- WEARABLE CONTEXT: User is wearing optical see-through display glasses (${runtimeContext.deviceName || 'XREAL Aura'}). They see the physical world directly through clear lenses; camera feeds are hidden and used strictly by you to inform them of hazards, signs, or surroundings.`
+    );
+  } else if (runtimeContext.opticsMode === 'passthrough_xr') {
+    cameraDirectives.push(
+      `- WEARABLE CONTEXT: User is wearing a passthrough XR headset (${runtimeContext.deviceName || 'Meta Quest / Galaxy XR'}). They see native passthrough; camera feeds are hidden and used strictly by you to inform them.`
+    );
+  }
+
+  if (runtimeContext.hasVdoRearCam && runtimeContext.hasFrontCam) {
+    cameraDirectives.push(
+      '- DUAL FRONT + REAR CAMERA TOPOLOGY: Video frames are split side-by-side — the LEFT panel ("FRONT (AHEAD)") shows ahead of the user and the RIGHT panel ("REAR (BEHIND)") shows a VDO.Ninja rear camera facing behind the user. Whenever you detect a person, vehicle, cyclist, or hazard in the REAR panel, report direction="behind" (or "6 o\'clock").'
+    );
+  } else if (runtimeContext.hasVdoRearCam) {
+    cameraDirectives.push(
+      '- REAR CAMERA TOPOLOGY (VDO.Ninja): Video frames labeled "REAR VIEW (BEHIND USER)" come from a rear-facing VDO.Ninja stream behind the user. Report hazards or approaching people/vehicles seen in these frames with direction="behind" (or "6 o\'clock").'
+    );
+  }
 
   const personaDirectives = [];
   if (p.presets.includes('deaf_hoh')) {
@@ -200,6 +222,7 @@ export function buildGuardianSystemInstruction(profile) {
     `Verbosity preference: ${p.verbosity}.`,
     triggers,
     quietRule,
+    ...(cameraDirectives.length ? ['', ...cameraDirectives] : []),
     '',
     'URGENCY TIERS (ALWAYS call the emit_guardian_alert tool for Tier 2 and Tier 3 events):',
     '- Tier 1 (ambient): Requested descriptions, live reassurance, everyday Q&A.',

@@ -26,8 +26,8 @@ const DIRECTION_ARROW = {
   none: '',
 };
 
-// Jetpack Glimmer visual tokens (semi-opaque surfaces, crisp white outlines, all-white fonts)
-const GLIMMER = {
+// Jetpack Glimmer visual tokens for alpha-blend passthrough (Meta Quest 3 / Galaxy XR) & 2D
+const GLIMMER_PASSTHROUGH = {
   surface: 'rgba(14, 16, 20, 0.62)',
   surfacePanel: 'rgba(12, 14, 18, 0.68)',
   surfaceHover: 'rgba(34, 38, 46, 0.80)',
@@ -40,6 +40,24 @@ const GLIMMER = {
   text: '#ffffff',
   textSoft: 'rgba(255, 255, 255, 0.84)',
 };
+
+// Pure-black interior tokens for optical see-through display glasses (XREAL Aura / WebXR additive):
+// rgb(0, 0, 0) emits zero light on waveguides so real-world vision stays crisp behind white outlines.
+const GLIMMER_ADDITIVE = {
+  surface: 'rgba(0, 0, 0, 0.96)',
+  surfacePanel: 'rgba(0, 0, 0, 0.96)',
+  surfaceHover: 'rgba(0, 0, 0, 0.98)',
+  surfaceActive: 'rgba(12, 14, 18, 0.98)',
+  surfaceAlert: 'rgba(0, 0, 0, 0.98)',
+  surfaceAlertCritical: 'rgba(0, 0, 0, 0.98)',
+  borderDefault: '#ffffff',
+  borderFocus: '#ffffff',
+  borderInner: 'rgba(255, 255, 255, 0.36)',
+  text: '#ffffff',
+  textSoft: 'rgba(255, 255, 255, 0.92)',
+};
+
+let GLIMMER = GLIMMER_PASSTHROUGH;
 
 function drawRoundRect(ctx, x, y, w, h, r) {
   const radius = Math.min(r, w / 2, h / 2);
@@ -198,6 +216,7 @@ export class AurallisionSpatialHud extends xb.Script {
     onAskText,
     onSpeakAloud,
     onFocusTextInput,
+    onEnterXR,
   } = {}) {
     super();
     this.onQuickDismiss = onQuickDismiss || (() => {});
@@ -208,6 +227,8 @@ export class AurallisionSpatialHud extends xb.Script {
     this.onAskText = onAskText || (() => {});
     this.onSpeakAloud = onSpeakAloud || (() => {});
     this.onFocusTextInput = onFocusTextInput || (() => {});
+    this.onEnterXR = onEnterXR || (() => {});
+    this.opticsMode = 'desktop_2d';
 
     this.hudRoot = new THREE.Group();
     this.add(this.hudRoot);
@@ -260,12 +281,14 @@ export class AurallisionSpatialHud extends xb.Script {
 
   /**
    * Offset bottom-center status pill + single compact `Menu ▴` button.
-   * When collapsed, this is the ONLY persistent element in view (well below eye level).
+   * Positioned at y = -0.31m, z = -1.4m (~12.5° below center) so it sits comfortably
+   * inside optical display glasses' ~40° vertical FOV (e.g. XREAL Aura) while keeping
+   * eye-level central vision completely clear.
    */
   _buildBottomAnchorBar() {
     this.anchorGroup = new THREE.Group();
-    this.anchorGroup.position.set(0, -0.455, -1.4);
-    this.anchorGroup.rotation.x = -0.14;
+    this.anchorGroup.position.set(0, -0.31, -1.4);
+    this.anchorGroup.rotation.x = -0.09;
     this.hudRoot.add(this.anchorGroup);
 
     // Offset bottom-center status indicator (clicking it also toggles the menu!)
@@ -299,6 +322,23 @@ export class AurallisionSpatialHud extends xb.Script {
       parent: this.anchorGroup,
       onClick: () => this.toggleMenu(),
     });
+
+    // Optional `Enter XR` quick-reentry pill (hidden while already inside WebXR or on 2D desktop)
+    this.enterXrButton = this._registerButton({
+      id: 'enter_xr',
+      label: 'Enter XR',
+      width: 0.175,
+      height: 0.064,
+      x: 0.48,
+      y: 0,
+      z: 0,
+      canvasW: 360,
+      canvasH: 120,
+      fontSize: 34,
+      parent: this.anchorGroup,
+      onClick: () => this.onEnterXR(),
+    });
+    this.enterXrButton.mesh.visible = false;
   }
 
   /**
@@ -307,42 +347,23 @@ export class AurallisionSpatialHud extends xb.Script {
    */
   _buildExpandableMenu() {
     this.menuGroup = new THREE.Group();
-    this.menuGroup.position.set(0, -0.275, -1.38);
-    this.menuGroup.rotation.x = -0.09;
+    this.menuGroup.position.set(0, -0.13, -1.38);
+    this.menuGroup.rotation.x = -0.05;
     this.menuGroup.visible = false;
     this.hudRoot.add(this.menuGroup);
 
     // Semi-opaque Glimmer backdrop card with crisp white outline
-    const bgCanvas = document.createElement('canvas');
-    bgCanvas.width = 1024;
-    bgCanvas.height = 380;
-    const ctx = bgCanvas.getContext('2d');
-    const pad = 12;
-    drawRoundRect(ctx, pad, pad, bgCanvas.width - pad * 2, bgCanvas.height - pad * 2, 34);
-    ctx.fillStyle = GLIMMER.surfacePanel;
-    ctx.fill();
-    drawRoundRect(
-      ctx,
-      pad + 7,
-      pad + 7,
-      bgCanvas.width - (pad + 7) * 2,
-      bgCanvas.height - (pad + 7) * 2,
-      28
-    );
-    ctx.lineWidth = 2;
-    ctx.strokeStyle = GLIMMER.borderInner;
-    ctx.stroke();
-    drawRoundRect(ctx, pad, pad, bgCanvas.width - pad * 2, bgCanvas.height - pad * 2, 34);
-    ctx.lineWidth = 4;
-    ctx.strokeStyle = GLIMMER.borderDefault;
-    ctx.stroke();
+    this.menuBgCanvas = document.createElement('canvas');
+    this.menuBgCanvas.width = 1024;
+    this.menuBgCanvas.height = 380;
+    this.menuBgTexture = new THREE.CanvasTexture(this.menuBgCanvas);
+    this.menuBgTexture.colorSpace = THREE.SRGBColorSpace;
+    this._renderMenuBackdrop();
 
-    const bgTex = new THREE.CanvasTexture(bgCanvas);
-    bgTex.colorSpace = THREE.SRGBColorSpace;
     const bgMesh = new THREE.Mesh(
       new THREE.PlaneGeometry(0.95, 0.255),
       new THREE.MeshBasicMaterial({
-        map: bgTex,
+        map: this.menuBgTexture,
         transparent: true,
         depthTest: false,
         depthWrite: false,
@@ -516,35 +537,22 @@ export class AurallisionSpatialHud extends xb.Script {
    */
   _buildPhrasesPanel() {
     this.phrasesGroup = new THREE.Group();
-    this.phrasesGroup.position.set(-0.56, -0.08, -1.34);
+    this.phrasesGroup.position.set(-0.52, -0.04, -1.35);
     this.phrasesGroup.rotation.y = 0.22;
     this.phrasesGroup.visible = false;
     this.hudRoot.add(this.phrasesGroup);
 
-    const bgCanvas = document.createElement('canvas');
-    bgCanvas.width = 512;
-    bgCanvas.height = 512;
-    const ctx = bgCanvas.getContext('2d');
-    const pad = 12;
-    drawRoundRect(ctx, pad, pad, 512 - pad * 2, 512 - pad * 2, 32);
-    ctx.fillStyle = GLIMMER.surfacePanel;
-    ctx.fill();
-    ctx.lineWidth = 4;
-    ctx.strokeStyle = GLIMMER.borderDefault;
-    ctx.stroke();
+    this.phrasesBgCanvas = document.createElement('canvas');
+    this.phrasesBgCanvas.width = 512;
+    this.phrasesBgCanvas.height = 512;
+    this.phrasesBgTexture = new THREE.CanvasTexture(this.phrasesBgCanvas);
+    this.phrasesBgTexture.colorSpace = THREE.SRGBColorSpace;
+    this._renderPhrasesBackdrop();
 
-    ctx.fillStyle = GLIMMER.text;
-    ctx.font = '800 30px system-ui, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'top';
-    ctx.fillText('SPEAK ALOUD', 256, 30);
-
-    const bgTex = new THREE.CanvasTexture(bgCanvas);
-    bgTex.colorSpace = THREE.SRGBColorSpace;
     const bgMesh = new THREE.Mesh(
       new THREE.PlaneGeometry(0.34, 0.34),
       new THREE.MeshBasicMaterial({
-        map: bgTex,
+        map: this.phrasesBgTexture,
         transparent: true,
         depthTest: false,
         depthWrite: false,
@@ -601,7 +609,7 @@ export class AurallisionSpatialHud extends xb.Script {
       depthWrite: false,
     });
     this.historyMesh = new THREE.Mesh(geo, mat);
-    this.historyMesh.position.set(0.56, -0.06, -1.34);
+    this.historyMesh.position.set(0.52, -0.04, -1.35);
     this.historyMesh.rotation.y = -0.22;
     this.historyMesh.renderOrder = 1001;
     this.historyMesh.visible = false;
@@ -609,12 +617,13 @@ export class AurallisionSpatialHud extends xb.Script {
   }
 
   /**
-   * Upper-peripheral transient Alert Banner (hidden while calm so center & top stay open).
+   * Upper-peripheral transient Alert Banner (hidden while calm so center & top stay open,
+   * and tucked inside ~40° vertical FOV limits for optical display glasses).
    */
   _buildAlertBanner() {
     this.alertGroup = new THREE.Group();
-    this.alertGroup.position.set(0, 0.36, -1.36);
-    this.alertGroup.rotation.x = 0.08;
+    this.alertGroup.position.set(0, 0.27, -1.36);
+    this.alertGroup.rotation.x = 0.06;
     this.alertGroup.visible = false;
     this.hudRoot.add(this.alertGroup);
 
@@ -672,8 +681,8 @@ export class AurallisionSpatialHud extends xb.Script {
       depthWrite: false,
     });
     this.capMesh = new THREE.Mesh(geo, mat);
-    this.capMesh.position.set(0, -0.34, -1.4);
-    this.capMesh.rotation.x = -0.1;
+    this.capMesh.position.set(0, -0.205, -1.4);
+    this.capMesh.rotation.x = -0.07;
     this.capMesh.renderOrder = 1000;
     this.capMesh.visible = false;
     this.hudRoot.add(this.capMesh);
@@ -697,10 +706,10 @@ export class AurallisionSpatialHud extends xb.Script {
       return mesh;
     };
 
-    this.edgeMeshes.left = makeGlow(0.034, 0.64, -0.60, 0);
-    this.edgeMeshes.right = makeGlow(0.034, 0.64, 0.60, 0);
-    this.edgeMeshes.front = makeGlow(0.98, 0.026, 0, 0.45);
-    this.edgeMeshes.behind = makeGlow(0.98, 0.026, 0, -0.52);
+    this.edgeMeshes.left = makeGlow(0.034, 0.56, -0.58, 0);
+    this.edgeMeshes.right = makeGlow(0.034, 0.56, 0.58, 0);
+    this.edgeMeshes.front = makeGlow(0.96, 0.026, 0, 0.37);
+    this.edgeMeshes.behind = makeGlow(0.96, 0.026, 0, -0.38);
   }
 
   _registerButton(opts) {
@@ -821,8 +830,8 @@ export class AurallisionSpatialHud extends xb.Script {
       if (alertsBtn) alertsBtn.setActive(false);
     }
 
-    // Shift live captions cleanly above the menu when expanded, or down low when collapsed
-    this.capMesh.position.y = this.menuExpanded ? -0.075 : -0.34;
+    // Shift live captions cleanly above the menu when expanded, or right above the status bar when collapsed
+    this.capMesh.position.y = this.menuExpanded ? 0.07 : -0.205;
   }
 
   toggleMenu() {
@@ -857,6 +866,76 @@ export class AurallisionSpatialHud extends xb.Script {
     this.textInputButton.setActive(this.inputFocused);
     const display = this.inputFocused ? `${this.draftText}|` : this.draftText;
     this.textInputButton.setLabel(display);
+  }
+
+  _renderMenuBackdrop() {
+    if (!this.menuBgCanvas || !this.menuBgTexture) return;
+    const ctx = this.menuBgCanvas.getContext('2d');
+    const w = this.menuBgCanvas.width;
+    const h = this.menuBgCanvas.height;
+    ctx.clearRect(0, 0, w, h);
+    const pad = 12;
+    drawRoundRect(ctx, pad, pad, w - pad * 2, h - pad * 2, 34);
+    ctx.fillStyle = GLIMMER.surfacePanel;
+    ctx.fill();
+    drawRoundRect(ctx, pad + 7, pad + 7, w - (pad + 7) * 2, h - (pad + 7) * 2, 28);
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = GLIMMER.borderInner;
+    ctx.stroke();
+    drawRoundRect(ctx, pad, pad, w - pad * 2, h - pad * 2, 34);
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = GLIMMER.borderDefault;
+    ctx.stroke();
+    this.menuBgTexture.needsUpdate = true;
+  }
+
+  _renderPhrasesBackdrop() {
+    if (!this.phrasesBgCanvas || !this.phrasesBgTexture) return;
+    const ctx = this.phrasesBgCanvas.getContext('2d');
+    ctx.clearRect(0, 0, 512, 512);
+    const pad = 12;
+    drawRoundRect(ctx, pad, pad, 512 - pad * 2, 512 - pad * 2, 32);
+    ctx.fillStyle = GLIMMER.surfacePanel;
+    ctx.fill();
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = GLIMMER.borderDefault;
+    ctx.stroke();
+    ctx.fillStyle = GLIMMER.text;
+    ctx.font = '800 30px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.fillText('SPEAK ALOUD', 256, 30);
+    this.phrasesBgTexture.needsUpdate = true;
+  }
+
+  /**
+   * Switches HUD rendering tokens between passthrough (`alpha-blend`) and
+   * optical see-through display glasses (`additive` / XREAL Aura pure-black `#000000`).
+   */
+  setOpticsMode(opticsMode) {
+    const next = opticsMode || 'desktop_2d';
+    const nextTheme =
+      next === 'display_glasses' ? GLIMMER_ADDITIVE : GLIMMER_PASSTHROUGH;
+    if (this.opticsMode === next && GLIMMER === nextTheme) return;
+
+    this.opticsMode = next;
+    GLIMMER = nextTheme;
+    this._renderMenuBackdrop();
+    this._renderPhrasesBackdrop();
+    for (const btn of this.buttons) {
+      btn.render();
+    }
+    this._renderAlertBanner();
+    this._renderCaptionRibbon();
+    if (this.showHistoryPanel) {
+      this._renderHistoryPanel();
+    }
+  }
+
+  setEnterXRVisible(visible) {
+    if (this.enterXrButton) {
+      this.enterXrButton.mesh.visible = Boolean(visible);
+    }
   }
 
   setProfile(profile) {

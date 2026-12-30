@@ -6,28 +6,57 @@
  * Jetpack Glimmer aesthetic across WebXR headsets, desktop, and mobile browsers.
  */
 
+import * as THREE from 'three';
+import { FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
 import * as xb from 'xrblocks';
 import { AuthVaultService } from './services/auth-vault.js';
 import {
   createDefaultProfile,
   normalizeProfile,
-} from './services/profile-config.js';
+} from './services/profile-config.js?v=5';
 import { FeedbackEngine } from './services/feedback-engine.js';
-import { GeminiLiveGuardian } from './services/gemini-live-guardian.js?v=4';
-import { AurallisionSpatialHud } from './xr/aurallision-hud.js?v=4';
+import { GeminiLiveGuardian } from './services/gemini-live-guardian.js?v=5';
+import {
+  OPTICS_MODES,
+  detectBrowserDeviceProfile,
+  resolveSessionDeviceProfile,
+  getEffectiveOpticsMode,
+  loadSavedOpticsOverride,
+  saveOpticsOverride,
+} from './services/device-profile.js?v=5';
+import {
+  getInitialVdoNinjaLink,
+  saveVdoNinjaLink,
+  clearSavedVdoNinjaLink,
+} from './services/vdo-ninja-camera.js?v=5';
+import { AurallisionSpatialHud } from './xr/aurallision-hud.js?v=6';
 
 let edgeGlowTimer = null;
 let xrInitialized = false;
+let xrInitPromise = null;
 let currentProfile = createDefaultProfile(['deaf_hoh']);
+let deviceProfile = {
+  detectedOptics: OPTICS_MODES.DESKTOP_2D,
+  deviceName: 'Detecting...',
+  immersiveArSupported: false,
+  blendMode: null,
+};
+let opticsOverride = loadSavedOpticsOverride();
 
 // Core Services
 const authVault = new AuthVaultService();
 const feedback = new FeedbackEngine();
 
-// DOM References (Setup Dialog + Offscreen Keyboard Bridge + Screen Reader Live Regions)
+// DOM References (Setup Dialog + Offscreen Sensor Videos + Screen Reader Live Regions)
 const els = {
   video: document.getElementById('camera-feed'),
+  vdoVideo: document.getElementById('vdo-camera-feed'),
   setupOverlay: document.getElementById('setup-overlay'),
+  detectedDeviceBadge: document.getElementById('detected-device-badge'),
+  optOpticsMode: document.getElementById('opt-optics-mode'),
+  vdoNinjaInput: document.getElementById('vdo-ninja-input'),
+  clearVdoBtn: document.getElementById('clear-vdo-btn'),
+  vdoStatusText: document.getElementById('vdo-status-text'),
   xrKeyboardBridge: document.getElementById('xr-keyboard-bridge'),
   unauthPanel: document.getElementById('unauth-panel'),
   authPanel: document.getElementById('auth-panel'),
@@ -70,9 +99,159 @@ const els = {
   glowBehind: document.getElementById('glow-behind'),
 };
 
+/**
+ * Lightweight WebXR Raw Camera Access (`camera-access`) frame sampler for Android XR
+ * (Samsung Galaxy XR & XREAL Aura) when standard 2D `getUserMedia` is not exposed during XR.
+ * Only samples ~2 FPS offscreen while Guardian needs a camera source and `getUserMedia` is absent.
+ */
+class XRRawCameraSampler extends xb.Script {
+  constructor() {
+    super();
+    this.canvas = document.createElement('canvas');
+    this.canvas.width = 640;
+    this.canvas.height = 360;
+    this.ctx = this.canvas.getContext('2d');
+    this.hasValidFrame = false;
+    this._lastCaptureMs = 0;
+    this._busy = false;
+    this._extTexture = null;
+    this._renderTarget = null;
+    this._quad = null;
+    this._pixelBuf = null;
+  }
+
+  getLatestCanvas() {
+    return this.hasValidFrame ? this.canvas : null;
+  }
+
+  update(_time, frame) {
+    if (!frame || this._busy) return;
+    if (!guardian?.shouldRun || guardian.isPaused || guardian.hasCam) return;
+    if (!currentProfile?.sensors?.camera) return;
+
+    const now = performance.now();
+    if (now - this._lastCaptureMs < 450) return;
+
+    const renderer = xb.core?.renderer;
+    if (!renderer?.xr?.isPresenting) return;
+
+    const binding = renderer.xr.getBinding?.();
+    const refSpace = renderer.xr.getReferenceSpace?.();
+    if (!binding || typeof binding.getCameraImage !== 'function' || !refSpace) {
+      return;
+    }
+
+    const pose = frame.getViewerPose?.(refSpace);
+    if (!pose?.views?.length) return;
+
+    let glTexture = null;
+    for (const view of pose.views) {
+      if (view.camera) {
+        try {
+          glTexture = binding.getCameraImage(view.camera);
+        } catch {
+          glTexture = null;
+        }
+        if (glTexture) break;
+      }
+    }
+    if (!glTexture) return;
+
+    this._lastCaptureMs = now;
+    this._busy = true;
+
+    try {
+      const w = 640;
+      const h = 360;
+      if (!this._renderTarget) {
+        this._renderTarget = new THREE.WebGLRenderTarget(w, h, {
+          colorSpace: THREE.SRGBColorSpace,
+        });
+        this._quad = new FullScreenQuad(
+          new THREE.MeshBasicMaterial({ transparent: false })
+        );
+        this._pixelBuf = new Uint8Array(w * h * 4);
+      }
+
+      if (!this._extTexture) {
+        this._extTexture = new THREE.ExternalTexture(glTexture);
+        this._extTexture.minFilter = THREE.LinearFilter;
+        this._extTexture.magFilter = THREE.LinearFilter;
+        this._extTexture.colorSpace = THREE.SRGBColorSpace;
+        this._extTexture.generateMipmaps = false;
+      } else {
+        this._extTexture.sourceTexture = glTexture;
+      }
+
+      const texProps = renderer.properties.get(this._extTexture);
+      texProps.__webglTexture = glTexture;
+      texProps.__version = 1;
+
+      const prevTarget = renderer.getRenderTarget();
+      const wasPresenting = renderer.xr.isPresenting;
+      renderer.xr.isPresenting = false;
+      renderer.setRenderTarget(this._renderTarget);
+      this._quad.material.map = this._extTexture;
+      this._quad.render(renderer);
+      renderer.setRenderTarget(prevTarget);
+      renderer.xr.isPresenting = wasPresenting;
+
+      const readPromise = renderer.readRenderTargetPixelsAsync
+        ? renderer.readRenderTargetPixelsAsync(
+            this._renderTarget,
+            0,
+            0,
+            w,
+            h,
+            this._pixelBuf
+          )
+        : Promise.resolve(
+            renderer.readRenderTargetPixels(
+              this._renderTarget,
+              0,
+              0,
+              w,
+              h,
+              this._pixelBuf
+            )
+          );
+
+      Promise.resolve(readPromise)
+        .then(() => {
+          // Flip WebGL bottom-up rows to top-down 2D canvas coordinates
+          const rowBytes = w * 4;
+          const flipped = new Uint8ClampedArray(w * h * 4);
+          for (let y = 0; y < h; y++) {
+            const srcOffset = (h - 1 - y) * rowBytes;
+            flipped.set(
+              this._pixelBuf.subarray(srcOffset, srcOffset + rowBytes),
+              y * rowBytes
+            );
+          }
+          this.ctx.putImageData(new ImageData(flipped, w, h), 0, 0);
+          const wasValid = this.hasValidFrame;
+          this.hasValidFrame = true;
+          if (!wasValid) {
+            guardian.notifyXRCameraAvailability(true);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          this._busy = false;
+        });
+    } catch {
+      this._busy = false;
+    }
+  }
+}
+
+const xrRawCameraSampler = new XRRawCameraSampler();
+
 const guardian = new GeminiLiveGuardian({
   feedbackEngine: feedback,
   videoElement: els.video,
+  rearVideoElement: els.vdoVideo,
+  getXRCameraFrameSource: () => xrRawCameraSampler.getLatestCanvas(),
   onEvent: handleGuardianEvent,
 });
 
@@ -88,6 +267,11 @@ const spatialHud = new AurallisionSpatialHud({
     toggleQuietShield();
   },
   onOpenSetup: () => {
+    // Exit immersive XR cleanly if opening the 2D Setup dialog from inside WebXR
+    const activeSession = xb.core?.renderer?.xr?.getSession?.();
+    if (activeSession) {
+      activeSession.end().catch(() => {});
+    }
     hydrateProfileForm(currentProfile);
     els.setupOverlay.hidden = false;
   },
@@ -108,47 +292,162 @@ const spatialHud = new AurallisionSpatialHud({
     els.xrKeyboardBridge.value = spatialHud.draftText || '';
     els.xrKeyboardBridge.focus({ preventScroll: true });
   },
+  onEnterXR: () => {
+    triggerImmersiveXRSyncOrAsync();
+  },
 });
 
-// ---------- Unified XR Blocks Initialization ----------
+// ---------- Device Optics & Unified XR Blocks Initialization ----------
+
+function applyDeviceOpticsState() {
+  const effectiveOptics = getEffectiveOpticsMode(deviceProfile, opticsOverride);
+  const isPresenting = Boolean(xb.core?.renderer?.xr?.isPresenting);
+
+  document.body.dataset.deviceOptics = effectiveOptics;
+  document.body.dataset.xrActive = String(isPresenting);
+
+  if (els.detectedDeviceBadge) {
+    const modeTag =
+      opticsOverride !== OPTICS_MODES.AUTO
+        ? `${deviceProfile.deviceName} • Override: ${
+            effectiveOptics === OPTICS_MODES.DISPLAY_GLASSES
+              ? 'Display Glasses'
+              : effectiveOptics === OPTICS_MODES.PASSTHROUGH_XR
+                ? 'Passthrough XR'
+                : '2D'
+          }`
+        : deviceProfile.deviceName;
+    els.detectedDeviceBadge.textContent = modeTag;
+  }
+
+  spatialHud.setOpticsMode(effectiveOptics);
+  spatialHud.setEnterXRVisible(
+    Boolean(deviceProfile.immersiveArSupported && !isPresenting)
+  );
+
+  try {
+    xb.core?.renderer?.setClearColor?.(0x000000, 0);
+  } catch {
+    // Renderer may not be initialized yet
+  }
+}
 
 async function initXRBlocks() {
   if (xrInitialized) return;
+  if (xrInitPromise) return xrInitPromise;
 
-  try {
-    const options = new xb.Options();
-    if (options.reticles) options.reticles.enabled = false;
-    if (options.controllers) options.controllers.enabled = true;
-    if (options.hands) options.hands.enabled = true;
-    if (options.simulator?.modeIndicator) {
-      options.simulator.modeIndicator.enabled = false;
-    }
-    if (options.simulator?.instructions) {
-      options.simulator.instructions.enabled = false;
-    }
-    if (options.simulator?.handPosePanel) {
-      options.simulator.handPosePanel.enabled = false;
-    }
-    xb.add(spatialHud);
-    await xb.init(options);
-    xrInitialized = true;
+  xrInitPromise = (async () => {
+    try {
+      const options = new xb.Options();
+      // Disable default 2D "Enter XR" splash & virtual 3D Living Room Simulator:
+      // Activate jumps straight into WebXR, and non-XR/glasses viewports must never render a fake room.
+      if (options.xrButton) options.xrButton.enabled = false;
+      options.enableSimulator = false;
+      if (options.simulator) {
+        options.simulator.scenePath = null;
+        options.simulator.scenePlanesPath = null;
+        if (options.simulator.modeIndicator) {
+          options.simulator.modeIndicator.enabled = false;
+        }
+        if (options.simulator.instructions) {
+          options.simulator.instructions.enabled = false;
+        }
+        if (options.simulator.handPosePanel) {
+          options.simulator.handPosePanel.enabled = false;
+        }
+      }
+      if (options.reticles) options.reticles.enabled = false;
+      if (options.controllers) options.controllers.enabled = true;
+      if (options.hands) options.hands.enabled = true;
 
-    spatialHud.attachPointerEvents();
+      xb.add(spatialHud);
+      xb.add(xrRawCameraSampler);
+      await xb.init(options);
+      xrInitialized = true;
 
-    // Sync WebXR session state for controller haptics
-    const xrManager = xb.core?.renderer?.xr;
-    if (xrManager) {
-      xrManager.addEventListener('sessionstart', () => {
-        feedback.setXRSession(xrManager.getSession());
-        spatialHud.setActiveVisible(true);
-      });
-      xrManager.addEventListener('sessionend', () => {
-        feedback.setXRSession(null);
-      });
+      // Request optional WebXR Raw Camera Access (`camera-access`) for Galaxy XR & XREAL Aura
+      const sessionOpts = xb.core?.webXRSessionManager?.getSessionOptions?.();
+      if (sessionOpts) {
+        const optFeatures = Array.isArray(sessionOpts.optionalFeatures)
+          ? sessionOpts.optionalFeatures
+          : [];
+        if (!optFeatures.includes('camera-access')) {
+          optFeatures.push('camera-access');
+        }
+        if (!optFeatures.includes('hand-tracking')) {
+          optFeatures.push('hand-tracking');
+        }
+        sessionOpts.optionalFeatures = optFeatures;
+      }
+
+      xb.core?.renderer?.setClearColor?.(0x000000, 0);
+      spatialHud.attachPointerEvents();
+
+      // Sync WebXR session lifecycle & inspect session.environmentBlendMode (`additive` vs `alpha-blend`)
+      const xrManager = xb.core?.renderer?.xr;
+      if (xrManager) {
+        xrManager.addEventListener('sessionstart', () => {
+          const session = xrManager.getSession();
+          deviceProfile = resolveSessionDeviceProfile(deviceProfile, session);
+          feedback.setXRSession(session);
+          applyDeviceOpticsState();
+          spatialHud.setActiveVisible(true);
+        });
+        xrManager.addEventListener('sessionend', () => {
+          xrRawCameraSampler.hasValidFrame = false;
+          guardian.notifyXRCameraAvailability(false);
+          feedback.setXRSession(null);
+          deviceProfile = resolveSessionDeviceProfile(deviceProfile, null);
+          applyDeviceOpticsState();
+        });
+      }
+
+      applyDeviceOpticsState();
+    } catch (err) {
+      console.warn('[Aurallision] XR Blocks init warning:', err);
     }
-  } catch (err) {
-    console.warn('[Aurallision] XR Blocks init warning:', err);
+  })();
+
+  return xrInitPromise;
+}
+
+/**
+ * Launches straight into an `immersive-ar` WebXR session on supported hardware
+ * (Meta Quest 3/3S, Samsung Galaxy XR, XREAL Aura).
+ * Kept synchronous on the fast path (`sessionMgr.startSession()`) so `navigator.xr.requestSession`
+ * executes in the exact same tick as the user's click/tap gesture.
+ */
+function triggerImmersiveXRSyncOrAsync() {
+  if (xb.core?.renderer?.xr?.isPresenting) return Promise.resolve(true);
+
+  const sessionMgr = xb.core?.webXRSessionManager;
+  if (sessionMgr?.isXRSupported?.()) {
+    try {
+      sessionMgr.startSession();
+      return Promise.resolve(true);
+    } catch (err) {
+      console.warn('[Aurallision] webXRSessionManager.startSession fallback:', err);
+    }
   }
+
+  if (
+    (deviceProfile.immersiveArSupported || sessionMgr?.isXRSupported?.() === undefined) &&
+    navigator.xr?.requestSession &&
+    xb.core?.renderer?.xr
+  ) {
+    return navigator.xr
+      .requestSession('immersive-ar', {
+        optionalFeatures: ['local-floor', 'hand-tracking', 'camera-access'],
+      })
+      .then((session) => xb.core.renderer.xr.setSession(session))
+      .then(() => true)
+      .catch((err) => {
+        console.warn('[Aurallision] Direct WebXR requestSession warning:', err?.message || err);
+        return false;
+      });
+  }
+
+  return Promise.resolve(false);
 }
 
 // ---------- Profile UI Binding ----------
@@ -266,14 +565,14 @@ function triggerEdgeGlow(tier, direction, autoClearMs = 5500) {
 function handleGuardianEvent(ev) {
   switch (ev.type) {
     case 'status': {
-      const sensorSummary =
-        ev.hasMic && ev.hasCam
-          ? `Mic + Cam ${ev.fps || 1}fps`
-          : ev.hasMic
-            ? 'Audio-Only'
-            : ev.hasCam
-              ? 'Vision-Only'
-              : 'Sensors Off';
+      const parts = [];
+      if (ev.hasMic) parts.push('Mic');
+      if (ev.hasCam) parts.push('Cam');
+      if (ev.hasVdoCam) parts.push('Rear VDO');
+      const hasVision = Boolean(ev.hasCam || ev.hasVdoCam);
+      const sensorSummary = parts.length
+        ? `${parts.join(' + ')}${hasVision ? ` ${ev.fps || 1}fps` : ''}`
+        : 'Sensors Off';
 
       spatialHud.setStatus(ev.status, ev.detail, sensorSummary);
 
@@ -325,6 +624,22 @@ function handleGuardianEvent(ev) {
       break;
     }
 
+    case 'vdo_status': {
+      if (els.vdoStatusText) {
+        if (ev.state === 'streaming') {
+          els.vdoStatusText.textContent = `Connected: ${ev.detail} (hidden offscreen — informing Gemini Live).`;
+        } else if (ev.state === 'connecting') {
+          els.vdoStatusText.textContent = ev.detail;
+        } else if (ev.state === 'error' || ev.state === 'disconnected') {
+          els.vdoStatusText.textContent = ev.detail;
+        } else {
+          els.vdoStatusText.textContent =
+            'Camera views stay hidden offscreen so passthrough and display glasses show the real world clearly while cameras inform Gemini Live.';
+        }
+      }
+      break;
+    }
+
     case 'voice_command': {
       if (ev.command === 'toggle_quiet_shield') {
         toggleQuietShield();
@@ -341,6 +656,10 @@ function handleGuardianEvent(ev) {
 
 authVault.onChange(async (state) => {
   if (state.eventType === 'signing_out' || state.eventType === 'signed_out') {
+    const activeSession = xb.core?.renderer?.xr?.getSession?.();
+    if (activeSession) {
+      activeSession.end().catch(() => {});
+    }
     await guardian.stop();
     spatialHud.setActiveVisible(false);
     spatialHud.setMenuExpanded(false);
@@ -486,6 +805,43 @@ els.optCalm.addEventListener('change', () => {
   applyProfileToVisuals(readProfileFromForm());
 });
 
+if (els.optOpticsMode) {
+  els.optOpticsMode.value = opticsOverride;
+  els.optOpticsMode.addEventListener('change', () => {
+    opticsOverride = saveOpticsOverride(els.optOpticsMode.value);
+    applyDeviceOpticsState();
+  });
+}
+
+function syncVdoInputControls() {
+  if (!els.vdoNinjaInput) return;
+  const val = els.vdoNinjaInput.value.trim();
+  if (els.clearVdoBtn) {
+    els.clearVdoBtn.hidden = !val;
+  }
+}
+
+if (els.vdoNinjaInput) {
+  els.vdoNinjaInput.value = getInitialVdoNinjaLink();
+  syncVdoInputControls();
+  els.vdoNinjaInput.addEventListener('input', () => {
+    saveVdoNinjaLink(els.vdoNinjaInput.value);
+    syncVdoInputControls();
+  });
+}
+
+if (els.clearVdoBtn) {
+  els.clearVdoBtn.addEventListener('click', () => {
+    if (els.vdoNinjaInput) els.vdoNinjaInput.value = '';
+    clearSavedVdoNinjaLink();
+    syncVdoInputControls();
+    if (els.vdoStatusText) {
+      els.vdoStatusText.textContent =
+        'Rear VDO.Ninja link cleared. Camera views stay hidden offscreen and only inform Gemini Live.';
+    }
+  });
+}
+
 els.saveProfileBtn.addEventListener('click', async () => {
   try {
     const profile = readProfileFromForm();
@@ -502,22 +858,52 @@ els.launchBtn.addEventListener('click', async () => {
     setSetupFeedback('Save a valid Gemini API key first.', true);
     return;
   }
+
+  // Trigger WebXR requestSession synchronously on the user's click tick whenever XR Blocks
+  // is already pre-initialized, preserving transient user activation across Quest & Android XR.
+  let xrLaunchPromise = null;
+  if (xrInitialized) {
+    xrLaunchPromise = triggerImmersiveXRSyncOrAsync();
+  }
+
   els.launchBtn.disabled = true;
-  setSetupFeedback('Saving profile and activating Aurallision Guardian...');
+  setSetupFeedback('Activating Aurallision Guardian...');
   try {
     const profile = readProfileFromForm();
-    await authVault.saveProfile(profile);
+    const vdoNinjaLink = saveVdoNinjaLink(els.vdoNinjaInput?.value || '');
     applyProfileToVisuals(profile);
 
-    await initXRBlocks();
+    // Persist profile asynchronously without blocking WebXR or Gemini Live startup
+    authVault.saveProfile(profile).catch((err) => {
+      console.warn('[Aurallision] Background profile save warning:', err);
+    });
+
+    if (!xrInitialized) {
+      await initXRBlocks();
+      xrLaunchPromise = triggerImmersiveXRSyncOrAsync();
+    }
+
+    if (xrLaunchPromise) {
+      await xrLaunchPromise;
+    }
+
     els.setupOverlay.hidden = true;
     els.closeSetupBtn.hidden = false;
     spatialHud.setMenuExpanded(false);
     spatialHud.setActiveVisible(true);
 
+    const effectiveOptics = getEffectiveOpticsMode(deviceProfile, opticsOverride);
     await guardian.start({
       apiKey: authVault.getGeminiApiKey(),
       profile,
+      vdoNinjaLink,
+      runtimeContext: {
+        opticsMode: effectiveOptics,
+        deviceName: deviceProfile.deviceName,
+        expectXrCam: Boolean(
+          deviceProfile.immersiveArSupported && profile.sensors.camera
+        ),
+      },
     });
   } catch (err) {
     els.setupOverlay.hidden = false;
@@ -527,8 +913,12 @@ els.launchBtn.addEventListener('click', async () => {
   }
 });
 
-els.closeSetupBtn.addEventListener('click', () => {
+els.closeSetupBtn.addEventListener('click', async () => {
+  const xrPromise = xrInitialized ? triggerImmersiveXRSyncOrAsync() : null;
   els.setupOverlay.hidden = true;
+  if (xrPromise) {
+    await xrPromise;
+  }
 });
 
 els.voiceGuideBtn.addEventListener('click', () => {
@@ -606,8 +996,19 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
-// Boot Firebase Auth & Firestore Vault on page load
+// Boot device/optics detection, XR Blocks pre-check, and Firebase Auth Vault on page load
 document.addEventListener('DOMContentLoaded', async () => {
+  detectBrowserDeviceProfile()
+    .then((detected) => {
+      deviceProfile = detected;
+      applyDeviceOpticsState();
+    })
+    .catch(() => {});
+
+  // Pre-initialize XR Blocks quietly (with XR splash button & simulator disabled)
+  // so clicking Activate can jump straight into WebXR within the user gesture.
+  initXRBlocks();
+
   try {
     await authVault.init();
   } catch (err) {
