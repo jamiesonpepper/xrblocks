@@ -1,0 +1,1346 @@
+/**
+ * local-reflex-worker.js
+ * Classic Web Worker (retaining `importScripts` compatibility required by MediaPipe WASM loaders)
+ * implementing Aurallision's sub-50ms local WebAI Tier-0 Reflex Engine:
+ *
+ * 1. Small Audio Reflex Model (`yamnet.tflite`, ~3.9 MB, cached via Cache API):
+ *    - Sub-50ms zero-shot classification of critical hazards (smoke/fire alarms, sirens,
+ *      car/truck horns, shattering glass, screams, doorbells, knocking, barking, appliance timers)
+ *    - Local acoustic speech/VAD activity detection
+ *    - Extracts 544-dim L2-normalized acoustic + envelope embeddings for custom training
+ *
+ * 2. Small Rear-VDO Vision Reflex Model (`efficientdet_lite0` int8, ~4.4 MB, cached via Cache API):
+ *    - High-rate (~8-12 FPS) rear-camera object & looming time-to-collision tracking on VDO.Ninja
+ *      frames (`ImageBitmap` transferred zero-copy from main thread)
+ *    - Immediate `direction: 'behind'` reflex alerts when vehicles, bicycles, or people rapidly
+ *      approach from behind
+ *    - Extracts 544-dim spatial + object descriptor embeddings for custom visual cue training
+ *
+ * 3. Custom Trainable Dense Classifier Head (`[K, 544]`, `f16` / `f32`) with WebGPU Compute Shader
+ *    & CPU Fallback (following Modern Web Guidance `custom-ml-model-inference`):
+ *    - Few-shot trains in <15ms directly inside the worker from 3.5s user recordings
+ *    - Serializes compact `f16` weights (~1.1 KB per custom class) to base64 for Cloud Firestore
+ *      (`users/{uid}/models/reflex_weights`)
+ */
+
+const CACHE_NAME = 'aurallision-webai-v1';
+
+const MEDIAPIPE_AUDIO_ESM =
+  'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-audio@0.10.21/audio_bundle.mjs';
+const MEDIAPIPE_AUDIO_WASM =
+  'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-audio@0.10.21/wasm';
+const YAMNET_MODEL_URL =
+  'https://storage.googleapis.com/mediapipe-models/audio_classifier/yamnet/float32/1/yamnet.tflite';
+
+const MEDIAPIPE_VISION_ESM =
+  'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21/vision_bundle.mjs';
+const MEDIAPIPE_VISION_WASM =
+  'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21/wasm';
+const EFFICIENTDET_LITE0_INT8_URL =
+  'https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite';
+
+// Padded to 544 (multiple of 4 & even so f16 buffers are always 4-byte aligned on WebGPU)
+const FEATURE_DIM = 544;
+
+// Built-in zero-shot YAMNet hazard rules
+const BUILTIN_AUDIO_RULES = [
+  {
+    id: 'fire_alarm',
+    tier: 3,
+    category: 'alarm',
+    direction: 'around',
+    headline: 'FIRE / SMOKE ALARM',
+    detail: 'Local WebAI detected an active smoke or fire alarm.',
+    threshold: 0.34,
+    cooldownMs: 7500,
+    matches: ['Smoke detector, smoke alarm', 'Fire alarm'],
+  },
+  {
+    id: 'siren',
+    tier: 3,
+    category: 'alarm',
+    direction: 'around',
+    headline: 'EMERGENCY SIREN NEARBY',
+    detail: 'Local WebAI detected an approaching emergency siren.',
+    threshold: 0.36,
+    cooldownMs: 7500,
+    matches: [
+      'Siren',
+      'Civil defense siren',
+      'Police car (siren)',
+      'Ambulance (siren)',
+      'Fire engine, fire truck (siren)',
+    ],
+  },
+  {
+    id: 'horn',
+    tier: 3,
+    category: 'vehicle',
+    direction: 'around',
+    headline: 'VEHICLE HORN — HEADS UP',
+    detail: 'Local WebAI detected a loud vehicle or train horn.',
+    threshold: 0.38,
+    cooldownMs: 6500,
+    matches: [
+      'Vehicle horn, car horn, honking',
+      'Air horn, truck horn',
+      'Train horn',
+      'Bicycle bell',
+    ],
+  },
+  {
+    id: 'glass_shatter',
+    tier: 3,
+    category: 'hazard',
+    direction: 'around',
+    headline: 'GLASS SHATTERING DETECTED',
+    detail: 'Local WebAI detected breaking glass nearby.',
+    threshold: 0.44,
+    cooldownMs: 8000,
+    matches: ['Shatter'],
+  },
+  {
+    id: 'doorbell',
+    tier: 2,
+    category: 'sound_cue',
+    direction: 'around',
+    headline: 'DOORBELL RINGING',
+    detail: 'Local WebAI heard a doorbell chime.',
+    threshold: 0.36,
+    cooldownMs: 8500,
+    matches: ['Doorbell', 'Ding-dong'],
+  },
+  {
+    id: 'knock',
+    tier: 2,
+    category: 'sound_cue',
+    direction: 'around',
+    headline: 'DOOR KNOCK DETECTED',
+    detail: 'Local WebAI heard knocking nearby.',
+    threshold: 0.40,
+    cooldownMs: 8000,
+    matches: ['Knock'],
+  },
+  {
+    id: 'dog_bark',
+    tier: 2,
+    category: 'sound_cue',
+    direction: 'around',
+    headline: 'DOG BARKING NEARBY',
+    detail: 'Local WebAI detected barking or growling.',
+    threshold: 0.44,
+    cooldownMs: 9000,
+    matches: ['Bark', 'Growling'],
+  },
+  {
+    id: 'crying',
+    tier: 2,
+    category: 'sound_cue',
+    direction: 'around',
+    headline: 'CRYING DETECTED NEARBY',
+    detail: 'Local WebAI detected crying.',
+    threshold: 0.44,
+    cooldownMs: 10000,
+    matches: ['Baby cry, infant cry', 'Crying, sobbing'],
+  },
+  {
+    id: 'appliance_beep',
+    tier: 2,
+    category: 'domestic',
+    direction: 'around',
+    headline: 'TIMER / APPLIANCE BEEP',
+    detail: 'Local WebAI detected an appliance timer or buzzer.',
+    threshold: 0.48,
+    cooldownMs: 10000,
+    matches: ['Microwave oven', 'Alarm clock', 'Buzzer'],
+  },
+];
+
+const REAR_VEHICLE_CLASSES = new Set([
+  'car',
+  'truck',
+  'bus',
+  'motorcycle',
+  'bicycle',
+]);
+
+const REAR_CLASS_SLOT = {
+  person: 0,
+  bicycle: 1,
+  car: 2,
+  motorcycle: 3,
+  bus: 4,
+  truck: 5,
+  dog: 6,
+  chair: 7,
+  door: 8,
+};
+
+let audioClassifierPromise = null;
+let objectDetectorPromise = null;
+let workerQueue = Promise.resolve();
+
+// Rolling 16 kHz mono float32 ring buffer (15,600 samples = 0.975s YAMNet window)
+const YAMNET_WINDOW_SAMPLES = 15600;
+const HOP_SAMPLES = 5600; // ~350ms hop between local audio inferences
+const audioRing = new Float32Array(YAMNET_WINDOW_SAMPLES);
+let audioSamplesFilled = 0;
+let samplesSinceLastInfer = 0;
+
+// Alert streak confirmation & cooldown maps
+const audioRuleHits = new Map();
+const alertCooldowns = new Map();
+
+// Rear VDO object looming state
+const rearTrackState = new Map();
+let offscreenVdoCanvas = null;
+let offscreenVdoCtx = null;
+
+// Custom trained model state + WebGPU pipeline
+let customModel = {
+  classes: [], // [{ id, label, modality: 'audio'|'vdo', tier, direction, sampleCount, threshold }]
+  weightsF32: new Float32Array(0), // [K * FEATURE_DIM]
+  biasF32: new Float32Array(0), // [K]
+  precision: 'f16',
+};
+let customCueStreaks = new Map();
+
+// Active recording collector for few-shot training
+let activeTrainingSession = null;
+
+// WebGPU custom dense-head resources
+let gpuStatePromise = null;
+let activeGpu = null;
+
+// ---------- IEEE-754 Half-Precision (`f16`) Helpers & Fallbacks ----------
+
+function float32ToHalfBits(float32Values) {
+  const paddedLen = float32Values.length + (float32Values.length % 2);
+  if (typeof Float16Array === 'function') {
+    const f16 = new Float16Array(paddedLen);
+    f16.set(float32Values);
+    return new Uint16Array(f16.buffer);
+  }
+  const bits = new Uint16Array(paddedLen);
+  const f32 = new Float32Array(float32Values);
+  const u32 = new Uint32Array(f32.buffer);
+  for (let i = 0; i < u32.length; i++) {
+    const x = u32[i];
+    const sign = (x >>> 16) & 0x8000;
+    const exp = ((x >>> 23) & 0xff) - 112;
+    if (exp <= 0) bits[i] = sign;
+    else if (exp >= 31) bits[i] = sign | 0x7c00;
+    else bits[i] = sign | (exp << 10) | ((x >>> 13) & 0x3ff);
+  }
+  return bits;
+}
+
+function halfBitsToFloat32(uint16Bits, exactLength) {
+  if (typeof Float16Array === 'function') {
+    const alignedBuf = uint16Bits.buffer.slice(
+      uint16Bits.byteOffset,
+      uint16Bits.byteOffset + uint16Bits.byteLength
+    );
+    const f16 = new Float16Array(alignedBuf);
+    const out = new Float32Array(exactLength);
+    out.set(f16.subarray(0, exactLength));
+    return out;
+  }
+  const out = new Float32Array(exactLength);
+  for (let i = 0; i < exactLength && i < uint16Bits.length; i++) {
+    const h = uint16Bits[i];
+    const sign = (h & 0x8000) ? -1 : 1;
+    const exp = (h >>> 10) & 0x1f;
+    const frac = h & 0x03ff;
+    if (exp === 0) {
+      out[i] = frac === 0 ? 0 : sign * Math.pow(2, -14) * (frac / 1024);
+    } else if (exp === 31) {
+      out[i] = frac === 0 ? sign * Infinity : 0;
+    } else {
+      out[i] = sign * Math.pow(2, exp - 15) * (1 + frac / 1024);
+    }
+  }
+  return out;
+}
+
+function bytesToBase64(uint8) {
+  const chunk = 0x8000;
+  let binary = '';
+  for (let i = 0; i < uint8.length; i += chunk) {
+    binary += String.fromCharCode(...uint8.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+function base64ToBytes(b64) {
+  if (!b64) return new Uint8Array(0);
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+// ---------- Cache API Model Weight Loader ----------
+
+async function fetchCachedModelBytes(url) {
+  if (typeof caches !== 'undefined') {
+    try {
+      const cache = await caches.open(CACHE_NAME);
+      let resp = await cache.match(url);
+      if (resp && resp.ok) {
+        return { bytes: new Uint8Array(await resp.arrayBuffer()), fromCache: true };
+      }
+      resp = await fetch(url, { mode: 'cors' });
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status} fetching ${url}`);
+      }
+      await cache.put(url, resp.clone()).catch(() => {});
+      return { bytes: new Uint8Array(await resp.arrayBuffer()), fromCache: false };
+    } catch {
+      // Fall back to direct network fetch below
+    }
+  }
+  const resp = await fetch(url, { mode: 'cors' });
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status} fetching ${url}`);
+  }
+  return { bytes: new Uint8Array(await resp.arrayBuffer()), fromCache: false };
+}
+
+// ---------- MediaPipe Small Models Initialization ----------
+
+async function ensureAudioClassifier() {
+  if (!audioClassifierPromise) {
+    audioClassifierPromise = (async () => {
+      self.postMessage({
+        type: 'model_status',
+        pipeline: 'audio',
+        state: 'loading',
+        detail: 'Loading YAMNet (3.9 MB)...',
+      });
+      const [{ AudioClassifier, FilesetResolver }, modelData] = await Promise.all([
+        import(MEDIAPIPE_AUDIO_ESM),
+        fetchCachedModelBytes(YAMNET_MODEL_URL),
+      ]);
+      const wasmFileset = await FilesetResolver.forAudioTasks(MEDIAPIPE_AUDIO_WASM);
+      const classifier = await AudioClassifier.createFromOptions(wasmFileset, {
+        baseOptions: {
+          modelAssetBuffer: modelData.bytes,
+        },
+        maxResults: 64,
+        scoreThreshold: 0.002,
+      });
+      self.postMessage({
+        type: 'model_status',
+        pipeline: 'audio',
+        state: 'ready',
+        fromCache: modelData.fromCache,
+        detail: `YAMNet Ready (${modelData.fromCache ? 'Cached' : '3.9 MB'})`,
+      });
+      return classifier;
+    })().catch((err) => {
+      audioClassifierPromise = null;
+      self.postMessage({
+        type: 'model_status',
+        pipeline: 'audio',
+        state: 'error',
+        detail: err?.message || 'YAMNet load failed',
+      });
+      throw err;
+    });
+  }
+  return audioClassifierPromise;
+}
+
+async function ensureObjectDetector() {
+  if (!objectDetectorPromise) {
+    objectDetectorPromise = (async () => {
+      self.postMessage({
+        type: 'model_status',
+        pipeline: 'vdo',
+        state: 'loading',
+        detail: 'Loading EfficientDet-Lite0 (4.4 MB)...',
+      });
+      const [{ ObjectDetector, FilesetResolver }, modelData] = await Promise.all([
+        import(MEDIAPIPE_VISION_ESM),
+        fetchCachedModelBytes(EFFICIENTDET_LITE0_INT8_URL),
+      ]);
+      const wasmFileset = await FilesetResolver.forVisionTasks(MEDIAPIPE_VISION_WASM);
+
+      let detector = null;
+      let delegateUsed = 'CPU';
+      if (typeof OffscreenCanvas !== 'undefined') {
+        try {
+          detector = await ObjectDetector.createFromOptions(wasmFileset, {
+            baseOptions: {
+              modelAssetBuffer: modelData.bytes,
+              delegate: 'GPU',
+            },
+            runningMode: 'IMAGE',
+            maxResults: 8,
+            scoreThreshold: 0.34,
+          });
+          delegateUsed = 'GPU';
+        } catch {
+          detector = null;
+        }
+      }
+      if (!detector) {
+        detector = await ObjectDetector.createFromOptions(wasmFileset, {
+          baseOptions: {
+            modelAssetBuffer: modelData.bytes,
+            delegate: 'CPU',
+          },
+          runningMode: 'IMAGE',
+          maxResults: 8,
+          scoreThreshold: 0.34,
+        });
+        delegateUsed = 'WASM';
+      }
+
+      self.postMessage({
+        type: 'model_status',
+        pipeline: 'vdo',
+        state: 'ready',
+        fromCache: modelData.fromCache,
+        delegate: delegateUsed,
+        detail: `EfficientDet Ready (${delegateUsed}, ${modelData.fromCache ? 'Cached' : '4.4 MB'})`,
+      });
+      return detector;
+    })().catch((err) => {
+      objectDetectorPromise = null;
+      self.postMessage({
+        type: 'model_status',
+        pipeline: 'vdo',
+        state: 'error',
+        detail: err?.message || 'EfficientDet load failed',
+      });
+      throw err;
+    });
+  }
+  return objectDetectorPromise;
+}
+
+// ---------- WebGPU Custom Dense Head (Modern Web Guidance `custom-ml-model-inference`) ----------
+
+async function ensureCustomWebGpu() {
+  if (activeGpu) return activeGpu;
+  if (gpuStatePromise) return gpuStatePromise;
+
+  gpuStatePromise = (async () => {
+    if (typeof navigator === 'undefined' || !('gpu' in navigator)) return null;
+    try {
+      const adapter = await navigator.gpu.requestAdapter();
+      if (!adapter) return null;
+      const supportsF16 =
+        adapter.features.has('shader-f16') && typeof Float16Array === 'function';
+      const device = await adapter.requestDevice({
+        requiredFeatures: supportsF16 ? ['shader-f16'] : [],
+      });
+
+      const header = supportsF16
+        ? 'enable f16;\nalias wtype = f16;'
+        : 'alias wtype = f32;';
+      const shaderModule = device.createShaderModule({
+        code: `
+          ${header}
+          struct Dims { inputSize: u32, outputSize: u32, _pad0: u32, _pad1: u32 };
+          @group(0) @binding(0) var<uniform> dims: Dims;
+          @group(0) @binding(1) var<storage, read> weights: array<wtype>;
+          @group(0) @binding(2) var<storage, read> inputVec: array<wtype>;
+          @group(0) @binding(3) var<storage, read> biasVec: array<wtype>;
+          @group(0) @binding(4) var<storage, read_write> outputVec: array<f32>;
+
+          @compute @workgroup_size(64)
+          fn main(@builtin(global_invocation_id) id: vec3u) {
+            let row = id.x;
+            if (row >= dims.outputSize) { return; }
+            var sum = f32(biasVec[row]);
+            let rowOffset = row * dims.inputSize;
+            for (var col = 0u; col < dims.inputSize; col++) {
+              sum += f32(weights[rowOffset + col]) * f32(inputVec[col]);
+            }
+            outputVec[row] = 1.0 / (1.0 + exp(-clamp(sum, -20.0, 20.0)));
+          }
+        `,
+      });
+
+      const pipeline = await device.createComputePipelineAsync({
+        layout: 'auto',
+        compute: { module: shaderModule, entryPoint: 'main' },
+      });
+
+      const gpuObj = {
+        device,
+        pipeline,
+        supportsF16,
+        weightsBuffer: null,
+        biasBuffer: null,
+        dimsBuffer: null,
+        uploadedClassCount: 0,
+      };
+
+      const disableGpu = () => {
+        if (activeGpu === gpuObj) {
+          try {
+            device.destroy();
+          } catch {}
+          activeGpu = null;
+          gpuStatePromise = null;
+        }
+      };
+
+      device.addEventListener('uncapturederror', disableGpu);
+      device.lost.then((info) => {
+        if (info.reason !== 'destroyed') disableGpu();
+      });
+
+      activeGpu = gpuObj;
+      return gpuObj;
+    } catch {
+      gpuStatePromise = null;
+      return null;
+    }
+  })();
+
+  return gpuStatePromise;
+}
+
+function toAlignedGpuUpload(f32Array, supportsF16) {
+  if (!supportsF16) {
+    const paddedLen = Math.max(4, f32Array.length + (f32Array.length % 4));
+    if (paddedLen === f32Array.length) return f32Array;
+    const out = new Float32Array(paddedLen);
+    out.set(f32Array);
+    return out;
+  }
+  const paddedLen = Math.max(4, f32Array.length + (f32Array.length % 2));
+  const out = new Float16Array(paddedLen);
+  out.set(f32Array);
+  return out;
+}
+
+function invalidateUploadedGpuWeights() {
+  if (!activeGpu) return;
+  try {
+    activeGpu.weightsBuffer?.destroy();
+    activeGpu.biasBuffer?.destroy();
+    activeGpu.dimsBuffer?.destroy();
+  } catch {}
+  activeGpu.weightsBuffer = null;
+  activeGpu.biasBuffer = null;
+  activeGpu.dimsBuffer = null;
+  activeGpu.uploadedClassCount = 0;
+}
+
+function runCustomHeadCpu(inputVec) {
+  const K = customModel.classes.length;
+  const out = new Float32Array(K);
+  const W = customModel.weightsF32;
+  const B = customModel.biasF32;
+  for (let row = 0; row < K; row++) {
+    let sum = B[row] || 0;
+    const offset = row * FEATURE_DIM;
+    for (let col = 0; col < FEATURE_DIM; col++) {
+      sum += (W[offset + col] || 0) * inputVec[col];
+    }
+    const clamped = Math.max(-20, Math.min(20, sum));
+    out[row] = 1 / (1 + Math.exp(-clamped));
+  }
+  return out;
+}
+
+async function runCustomHead(inputVec) {
+  const K = customModel.classes.length;
+  if (K === 0) return new Float32Array(0);
+
+  const gpu = await ensureCustomWebGpu();
+  if (!gpu) {
+    return runCustomHeadCpu(inputVec);
+  }
+
+  try {
+    const { device, pipeline, supportsF16 } = gpu;
+    if (!gpu.weightsBuffer || gpu.uploadedClassCount !== K) {
+      invalidateUploadedGpuWeights();
+      const wData = toAlignedGpuUpload(customModel.weightsF32, supportsF16);
+      const bData = toAlignedGpuUpload(customModel.biasF32, supportsF16);
+
+      device.pushErrorScope('out-of-memory');
+      device.pushErrorScope('validation');
+
+      const wBuf = device.createBuffer({
+        size: wData.byteLength,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      const bBuf = device.createBuffer({
+        size: bData.byteLength,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      const dBuf = device.createBuffer({
+        size: 16,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      });
+
+      const valErr = await device.popErrorScope();
+      const oomErr = await device.popErrorScope();
+      if (valErr || oomErr) {
+        throw new Error('WebGPU weight buffer allocation error');
+      }
+
+      device.queue.writeBuffer(wBuf, 0, wData);
+      device.queue.writeBuffer(bBuf, 0, bData);
+      device.queue.writeBuffer(dBuf, 0, new Uint32Array([FEATURE_DIM, K, 0, 0]));
+
+      gpu.weightsBuffer = wBuf;
+      gpu.biasBuffer = bBuf;
+      gpu.dimsBuffer = dBuf;
+      gpu.uploadedClassCount = K;
+    }
+
+    const inData = toAlignedGpuUpload(inputVec, supportsF16);
+    const outByteLen = Math.max(16, K * 4);
+
+    device.pushErrorScope('validation');
+    const inBuf = device.createBuffer({
+      size: inData.byteLength,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    const outBuf = device.createBuffer({
+      size: outByteLen,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+    });
+    const readBuf = device.createBuffer({
+      size: outByteLen,
+      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(inBuf, 0, inData);
+
+    const bindGroup = device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: gpu.dimsBuffer } },
+        { binding: 1, resource: { buffer: gpu.weightsBuffer } },
+        { binding: 2, resource: { buffer: inBuf } },
+        { binding: 3, resource: { buffer: gpu.biasBuffer } },
+        { binding: 4, resource: { buffer: outBuf } },
+      ],
+    });
+
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, bindGroup);
+    pass.dispatchWorkgroups(Math.ceil(K / 64));
+    pass.end();
+    encoder.copyBufferToBuffer(outBuf, 0, readBuf, 0, K * 4);
+    device.queue.submit([encoder.finish()]);
+
+    const submitErr = await device.popErrorScope();
+    if (submitErr) {
+      inBuf.destroy();
+      outBuf.destroy();
+      readBuf.destroy();
+      throw new Error('WebGPU compute validation error');
+    }
+
+    await readBuf.mapAsync(GPUMapMode.READ);
+    const scores = new Float32Array(K);
+    scores.set(new Float32Array(readBuf.getMappedRange(0, K * 4)));
+    readBuf.unmap();
+    inBuf.destroy();
+    outBuf.destroy();
+    readBuf.destroy();
+    return scores;
+  } catch {
+    if (activeGpu) {
+      try {
+        activeGpu.device.destroy();
+      } catch {}
+      activeGpu = null;
+      gpuStatePromise = null;
+    }
+    return runCustomHeadCpu(inputVec);
+  }
+}
+
+// ---------- Feature Embedding Construction (544-dim L2-normalized) ----------
+
+function l2NormalizeInPlace(vec) {
+  let normSq = 0;
+  for (let i = 0; i < vec.length; i++) {
+    normSq += vec[i] * vec[i];
+  }
+  const norm = Math.sqrt(normSq);
+  if (norm > 1e-6) {
+    for (let i = 0; i < vec.length; i++) {
+      vec[i] /= norm;
+    }
+  }
+  return vec;
+}
+
+function buildAudioEmbedding(categories, samples) {
+  const vec = new Float32Array(FEATURE_DIM);
+  for (const cat of categories) {
+    const idx = Number(cat.index);
+    if (Number.isInteger(idx) && idx >= 0 && idx < 521) {
+      vec[idx] = Number(cat.score || 0);
+    }
+  }
+
+  // 16 temporal/envelope sub-band energy & zero-crossing descriptors (indices 521..536)
+  const segLen = Math.floor(samples.length / 8);
+  let zcr = 0;
+  let peak = 0;
+  let totalEnergy = 0;
+  for (let s = 0; s < 8; s++) {
+    let segEnergy = 0;
+    const start = s * segLen;
+    const end = start + segLen;
+    for (let i = start; i < end; i++) {
+      const v = samples[i];
+      const absV = Math.abs(v);
+      if (absV > peak) peak = absV;
+      segEnergy += v * v;
+      if (i > start && (v >= 0) !== (samples[i - 1] >= 0)) zcr++;
+    }
+    const rms = Math.sqrt(segEnergy / Math.max(1, segLen));
+    vec[521 + s] = Math.min(1, rms * 4);
+    totalEnergy += segEnergy;
+  }
+  const globalRms = Math.sqrt(totalEnergy / Math.max(1, samples.length));
+  vec[529] = Math.min(1, globalRms * 4);
+  vec[530] = Math.min(1, peak);
+  vec[531] = globalRms > 1e-4 ? Math.min(1, peak / (globalRms * 8)) : 0;
+  vec[532] = Math.min(1, zcr / Math.max(1, samples.length * 0.35));
+
+  return l2NormalizeInPlace(vec);
+}
+
+function buildVdoEmbedding(detections, bitmapW, bitmapH, patchPixels) {
+  const vec = new Float32Array(FEATURE_DIM);
+  // Encode object detections (slots 0..8 * 6 features = 54 dims)
+  for (const det of detections) {
+    const cat = det.categories?.[0];
+    if (!cat) continue;
+    const name = String(cat.categoryName || '').toLowerCase();
+    const slot = REAR_CLASS_SLOT[name] ?? 8;
+    const bb = det.boundingBox;
+    if (!bb) continue;
+    const cx = (bb.originX + bb.width / 2) / Math.max(1, bitmapW);
+    const cy = (bb.originY + bb.height / 2) / Math.max(1, bitmapH);
+    const area = (bb.width * bb.height) / Math.max(1, bitmapW * bitmapH);
+    const base = slot * 6;
+    if (cat.score > vec[base]) {
+      vec[base] = cat.score;
+      vec[base + 1] = Math.min(1, Math.sqrt(Math.max(0, area)));
+      vec[base + 2] = Math.max(0, Math.min(1, cx));
+      vec[base + 3] = Math.max(0, Math.min(1, cy));
+      vec[base + 4] = Math.min(1, bb.width / Math.max(1, bitmapW));
+      vec[base + 5] = Math.min(1, bb.height / Math.max(1, bitmapH));
+    }
+  }
+
+  // Encode 12x12 coarse RGB spatial grid (144 * 3 = 432 dims at offset 64..495)
+  if (patchPixels && patchPixels.length >= 12 * 12 * 4) {
+    let outIdx = 64;
+    for (let i = 0; i < 144; i++) {
+      const p = i * 4;
+      vec[outIdx++] = patchPixels[p] / 255;
+      vec[outIdx++] = patchPixels[p + 1] / 255;
+      vec[outIdx++] = patchPixels[p + 2] / 255;
+    }
+  }
+
+  return l2NormalizeInPlace(vec);
+}
+
+// ---------- Alert Cooldown Helper ----------
+
+function canFireAlert(key, cooldownMs) {
+  const now = Date.now();
+  const prev = alertCooldowns.get(key) || 0;
+  if (now - prev < cooldownMs) return false;
+  alertCooldowns.set(key, now);
+  return true;
+}
+
+// ---------- Audio Inference Step ----------
+
+async function processAudioWindow(windowCopy, options) {
+  // Skip near-dead digital silence to save battery/CPU
+  let energy = 0;
+  for (let i = 0; i < windowCopy.length; i += 4) {
+    energy += windowCopy[i] * windowCopy[i];
+  }
+  const rms = Math.sqrt(energy / (windowCopy.length / 4));
+  if (rms < 0.0025 && !activeTrainingSession) {
+    return;
+  }
+
+  const startMs = performance.now();
+  const classifier = await ensureAudioClassifier();
+  const results = classifier.classify(windowCopy, 16000);
+  const categories = results?.[0]?.classifications?.[0]?.categories || [];
+  const inferMs = Math.max(1, Math.round(performance.now() - startMs));
+
+  const embedding = buildAudioEmbedding(categories, windowCopy);
+
+  // Collect training samples if user is recording an audio cue
+  if (activeTrainingSession && activeTrainingSession.modality === 'audio') {
+    activeTrainingSession.samples.push(embedding);
+    self.postMessage({
+      type: 'training_progress',
+      id: activeTrainingSession.id,
+      collected: activeTrainingSession.samples.length,
+    });
+  }
+
+  // 1. Evaluate custom Firestore-synced audio cues via WebGPU / CPU head
+  if (customModel.classes.some((c) => c.modality === 'audio')) {
+    const scores = await runCustomHead(embedding);
+    for (let k = 0; k < customModel.classes.length; k++) {
+      const cls = customModel.classes[k];
+      if (cls.modality !== 'audio') continue;
+      const prob = scores[k];
+      const thresh = Number(cls.threshold || 0.76);
+      const streak = prob >= thresh ? (customCueStreaks.get(cls.id) || 0) + 1 : 0;
+      customCueStreaks.set(cls.id, streak);
+      if (streak >= 1 && canFireAlert(`custom:${cls.id}`, 6500)) {
+        self.postMessage({
+          type: 'reflex_alert',
+          source: 'custom_audio',
+          inferMs,
+          alert: {
+            tier: cls.tier || 2,
+            category: cls.tier >= 3 ? 'alarm' : 'sound_cue',
+            direction: cls.direction || 'around',
+            headline: `${cls.label.toUpperCase()}`,
+            detail: `Local WebAI matched your trained sound (${Math.round(prob * 100)}%, ${inferMs}ms).`,
+          },
+        });
+      }
+    }
+  }
+
+  if (!options?.enableBuiltinAudio) return;
+
+  // 2. Evaluate built-in YAMNet zero-shot safety reflexes
+  const scoreByName = new Map();
+  for (const c of categories) {
+    scoreByName.set(c.categoryName, Number(c.score || 0));
+  }
+
+  const speechScore = Math.max(
+    scoreByName.get('Speech') || 0,
+    scoreByName.get('Conversation') || 0,
+    scoreByName.get('Shout') || 0
+  );
+  if (speechScore >= 0.45) {
+    self.postMessage({ type: 'vad_activity', speechScore, inferMs });
+  }
+
+  for (const rule of BUILTIN_AUDIO_RULES) {
+    let maxScore = 0;
+    for (const label of rule.matches) {
+      const s = scoreByName.get(label) || 0;
+      if (s > maxScore) maxScore = s;
+    }
+    const prevHits = audioRuleHits.get(rule.id) || 0;
+    if (maxScore >= rule.threshold) {
+      const hits = prevHits + 1;
+      audioRuleHits.set(rule.id, hits);
+      // Immediate trigger for very high confidence (>= 0.62) or 2 consecutive hops
+      const neededHits = maxScore >= 0.62 ? 1 : 2;
+      if (hits >= neededHits && canFireAlert(`audio:${rule.id}`, rule.cooldownMs)) {
+        audioRuleHits.set(rule.id, 0);
+        self.postMessage({
+          type: 'reflex_alert',
+          source: 'yamnet_audio',
+          inferMs,
+          alert: {
+            tier: rule.tier,
+            category: rule.category,
+            direction: rule.direction,
+            headline: rule.headline,
+            detail: `${rule.detail} (${inferMs}ms local reflex)`,
+          },
+        });
+      }
+    } else {
+      audioRuleHits.set(rule.id, 0);
+    }
+  }
+}
+
+// ---------- Rear-VDO Vision & Looming Inference Step ----------
+
+async function processVdoBitmap(bitmap, timestampMs, options) {
+  const startMs = performance.now();
+  try {
+    const detector = await ensureObjectDetector();
+    const bw = bitmap.width || 320;
+    const bh = bitmap.height || 180;
+    const result = detector.detect(bitmap);
+    const detections = result?.detections || [];
+    const inferMs = Math.max(1, Math.round(performance.now() - startMs));
+
+    // Extract 12x12 coarse colour grid only when training or running custom VDO cues
+    let patchPixels = null;
+    const hasCustomVdo =
+      (activeTrainingSession && activeTrainingSession.modality === 'vdo') ||
+      customModel.classes.some((c) => c.modality === 'vdo');
+    if (hasCustomVdo && typeof OffscreenCanvas !== 'undefined') {
+      if (!offscreenVdoCanvas) {
+        offscreenVdoCanvas = new OffscreenCanvas(12, 12);
+        offscreenVdoCtx = offscreenVdoCanvas.getContext('2d', {
+          willReadFrequently: true,
+        });
+      }
+      offscreenVdoCtx.drawImage(bitmap, 0, 0, 12, 12);
+      patchPixels = offscreenVdoCtx.getImageData(0, 0, 12, 12).data;
+    }
+
+    if (hasCustomVdo) {
+      const vdoEmbedding = buildVdoEmbedding(detections, bw, bh, patchPixels);
+      if (activeTrainingSession && activeTrainingSession.modality === 'vdo') {
+        activeTrainingSession.samples.push(vdoEmbedding);
+        self.postMessage({
+          type: 'training_progress',
+          id: activeTrainingSession.id,
+          collected: activeTrainingSession.samples.length,
+        });
+      }
+      if (customModel.classes.some((c) => c.modality === 'vdo')) {
+        const scores = await runCustomHead(vdoEmbedding);
+        for (let k = 0; k < customModel.classes.length; k++) {
+          const cls = customModel.classes[k];
+          if (cls.modality !== 'vdo') continue;
+          const prob = scores[k];
+          const thresh = Number(cls.threshold || 0.78);
+          const streak = prob >= thresh ? (customCueStreaks.get(cls.id) || 0) + 1 : 0;
+          customCueStreaks.set(cls.id, streak);
+          if (streak >= 2 && canFireAlert(`custom:${cls.id}`, 7000)) {
+            self.postMessage({
+              type: 'reflex_alert',
+              source: 'custom_vdo',
+              inferMs,
+              alert: {
+                tier: cls.tier || 2,
+                category: 'hazard',
+                direction: 'behind',
+                headline: `${cls.label.toUpperCase()} (BEHIND)`,
+                detail: `Local VDO WebAI matched your trained rear cue (${Math.round(prob * 100)}%, ${inferMs}ms).`,
+              },
+            });
+          }
+        }
+      }
+    }
+
+    if (!options?.enableBuiltinVdo) return;
+
+    // Looming / time-to-collision tracking per hazard class behind the user
+    const nowMs = timestampMs || Date.now();
+    const seenThisFrame = new Set();
+
+    for (const det of detections) {
+      const cat = det.categories?.[0];
+      const bb = det.boundingBox;
+      if (!cat || !bb) continue;
+      const name = String(cat.categoryName || '').toLowerCase();
+      const isVehicle = REAR_VEHICLE_CLASSES.has(name);
+      const isPerson = name === 'person' || name === 'dog';
+      if (!isVehicle && !isPerson) continue;
+
+      const area = Math.max(0, (bb.width * bb.height) / Math.max(1, bw * bh));
+      const cx = (bb.originX + bb.width / 2) / Math.max(1, bw);
+      const clockSector =
+        cx < 0.34 ? 'behind-left (7 o\'clock)' : cx > 0.66 ? 'behind-right (5 o\'clock)' : 'directly behind (6 o\'clock)';
+
+      // Keep largest bounding box per class
+      const prev = rearTrackState.get(name);
+      if (seenThisFrame.has(name) && prev && prev.lastArea >= area) continue;
+      seenThisFrame.add(name);
+
+      let loomingRate = 0;
+      let approachStreak = 0;
+      if (prev && nowMs > prev.lastMs && nowMs - prev.lastMs < 1800) {
+        const dtSec = Math.max(0.05, (nowMs - prev.lastMs) / 1000);
+        loomingRate = (area - prev.lastArea) / dtSec;
+        approachStreak = loomingRate > 0.035 ? prev.streak + 1 : 0;
+      }
+
+      rearTrackState.set(name, {
+        lastArea: area,
+        lastMs: nowMs,
+        streak: approachStreak,
+      });
+
+      if (isVehicle) {
+        const criticalVehicle =
+          area >= 0.14 || (area >= 0.045 && loomingRate >= 0.075 && approachStreak >= 1);
+        if (criticalVehicle && canFireAlert(`vdo:${name}`, 5500)) {
+          const labelUpper = name.toUpperCase();
+          self.postMessage({
+            type: 'reflex_alert',
+            source: 'vdo_looming',
+            inferMs,
+            boostGeminiFps: true,
+            alert: {
+              tier: 3,
+              category: 'vehicle',
+              direction: 'behind',
+              headline: `${labelUpper} APPROACHING BEHIND`,
+              detail: `Detected ${clockSector} via local VDO WebAI (${inferMs}ms).`,
+            },
+          });
+        }
+      } else if (isPerson) {
+        const closeApproachingPerson =
+          area >= 0.38 || (area >= 0.18 && loomingRate >= 0.065 && approachStreak >= 2);
+        if (closeApproachingPerson && canFireAlert(`vdo:${name}`, 7500)) {
+          const labelUpper = name === 'dog' ? 'DOG' : 'PERSON';
+          self.postMessage({
+            type: 'reflex_alert',
+            source: 'vdo_looming',
+            inferMs,
+            boostGeminiFps: true,
+            alert: {
+              tier: 2,
+              category: 'obstacle',
+              direction: 'behind',
+              headline: `${labelUpper} APPROACHING BEHIND`,
+              detail: `Moving closer ${clockSector} (${inferMs}ms local VDO reflex).`,
+            },
+          });
+        }
+      }
+    }
+  } finally {
+    try {
+      bitmap.close?.();
+    } catch {}
+  }
+}
+
+// ---------- Few-Shot Custom Cue Training & Serialization ----------
+
+function serializeCustomModelForFirestore() {
+  const K = customModel.classes.length;
+  const wBits = float32ToHalfBits(customModel.weightsF32);
+  const bBits = float32ToHalfBits(customModel.biasF32);
+  return {
+    version: 1,
+    featureDim: FEATURE_DIM,
+    precision: 'f16',
+    classCount: K,
+    classes: customModel.classes,
+    classesJson: JSON.stringify(customModel.classes),
+    weightsBase64: bytesToBase64(new Uint8Array(wBits.buffer, wBits.byteOffset, wBits.byteLength)),
+    biasBase64: bytesToBase64(new Uint8Array(bBits.buffer, bBits.byteOffset, bBits.byteLength)),
+  };
+}
+
+function hydrateCustomModel(payload) {
+  if (!payload || !payload.classCount) {
+    customModel = {
+      classes: [],
+      weightsF32: new Float32Array(0),
+      biasF32: new Float32Array(0),
+      precision: 'f16',
+    };
+    invalidateUploadedGpuWeights();
+    return;
+  }
+
+  let classes = Array.isArray(payload.classes) ? payload.classes : [];
+  if (!classes.length && typeof payload.classesJson === 'string') {
+    try {
+      classes = JSON.parse(payload.classesJson);
+    } catch {
+      classes = [];
+    }
+  }
+  const K = Math.min(16, classes.length);
+  classes = classes.slice(0, K);
+
+  const wBytes = base64ToBytes(payload.weightsBase64 || '');
+  const bBytes = base64ToBytes(payload.biasBase64 || '');
+
+  let weightsF32;
+  let biasF32;
+  if (payload.precision === 'f32') {
+    const wAligned = wBytes.buffer.slice(wBytes.byteOffset, wBytes.byteOffset + wBytes.byteLength);
+    const bAligned = bBytes.buffer.slice(bBytes.byteOffset, bBytes.byteOffset + bBytes.byteLength);
+    weightsF32 = new Float32Array(K * FEATURE_DIM);
+    biasF32 = new Float32Array(K);
+    weightsF32.set(new Float32Array(wAligned).subarray(0, K * FEATURE_DIM));
+    biasF32.set(new Float32Array(bAligned).subarray(0, K));
+  } else {
+    const wU16 = new Uint16Array(
+      wBytes.buffer.slice(wBytes.byteOffset, wBytes.byteOffset + wBytes.byteLength)
+    );
+    const bU16 = new Uint16Array(
+      bBytes.buffer.slice(bBytes.byteOffset, bBytes.byteOffset + bBytes.byteLength)
+    );
+    weightsF32 = halfBitsToFloat32(wU16, K * FEATURE_DIM);
+    biasF32 = halfBitsToFloat32(bU16, K);
+  }
+
+  customModel = {
+    classes,
+    weightsF32,
+    biasF32,
+    precision: 'f16',
+  };
+  customCueStreaks.clear();
+  invalidateUploadedGpuWeights();
+}
+
+function finalizeActiveTraining() {
+  const session = activeTrainingSession;
+  activeTrainingSession = null;
+  if (!session) return;
+
+  if (!session.samples.length) {
+    self.postMessage({
+      type: 'training_error',
+      id: session.id,
+      message:
+        session.modality === 'vdo'
+          ? 'No VDO.Ninja video frames were captured. Ensure your VDO.Ninja rear stream is connected first.'
+          : 'No audio frames exceeded background silence. Make sure the sound is playing near your microphone.',
+    });
+    return;
+  }
+
+  // Compute mean L2-normalized prototype vector across recorded embeddings
+  const centroid = new Float32Array(FEATURE_DIM);
+  for (const s of session.samples) {
+    for (let i = 0; i < FEATURE_DIM; i++) {
+      centroid[i] += s[i];
+    }
+  }
+  l2NormalizeInPlace(centroid);
+
+  // Calibrate linear logit scale & bias so cosine similarity >= 0.72 maps to sigmoid >= 0.78:
+  // logit = scale * (w · x) + bias, with scale = 12.0, bias = -7.35 -> sigmoid(12*0.72 - 7.35) = 0.784
+  const scale = 12.0;
+  const bias = -7.35;
+  const scaledRow = new Float32Array(FEATURE_DIM);
+  for (let i = 0; i < FEATURE_DIM; i++) {
+    scaledRow[i] = centroid[i] * scale;
+  }
+
+  // Replace existing class with same label or append (max 16 custom classes)
+  const existingIdx = customModel.classes.findIndex(
+    (c) =>
+      c.label.toLowerCase() === session.label.toLowerCase() &&
+      c.modality === session.modality
+  );
+
+  const newMeta = {
+    id:
+      existingIdx >= 0
+        ? customModel.classes[existingIdx].id
+        : `cue_${Date.now().toString(36)}`,
+    label: session.label.slice(0, 48),
+    modality: session.modality,
+    tier: session.tier || 2,
+    direction: session.modality === 'vdo' ? 'behind' : 'around',
+    sampleCount: session.samples.length,
+    threshold: 0.78,
+  };
+
+  if (existingIdx >= 0) {
+    customModel.classes[existingIdx] = newMeta;
+    customModel.weightsF32.set(scaledRow, existingIdx * FEATURE_DIM);
+    customModel.biasF32[existingIdx] = bias;
+  } else {
+    if (customModel.classes.length >= 16) {
+      // Drop oldest to stay strictly within 16-class Firestore rules cap
+      customModel.classes.shift();
+      customModel.weightsF32 = customModel.weightsF32.slice(FEATURE_DIM);
+      customModel.biasF32 = customModel.biasF32.slice(1);
+    }
+    const prevK = customModel.classes.length;
+    const nextW = new Float32Array((prevK + 1) * FEATURE_DIM);
+    const nextB = new Float32Array(prevK + 1);
+    nextW.set(customModel.weightsF32);
+    nextW.set(scaledRow, prevK * FEATURE_DIM);
+    nextB.set(customModel.biasF32);
+    nextB[prevK] = bias;
+    customModel.classes.push(newMeta);
+    customModel.weightsF32 = nextW;
+    customModel.biasF32 = nextB;
+  }
+
+  invalidateUploadedGpuWeights();
+  const serialized = serializeCustomModelForFirestore();
+  self.postMessage({
+    type: 'training_complete',
+    cue: newMeta,
+    modelPayload: serialized,
+  });
+}
+
+function removeCustomCueById(cueId) {
+  const idx = customModel.classes.findIndex((c) => c.id === cueId);
+  if (idx < 0) return;
+
+  const prevK = customModel.classes.length;
+  const nextClasses = customModel.classes.filter((_, i) => i !== idx);
+  const nextW = new Float32Array(nextClasses.length * FEATURE_DIM);
+  const nextB = new Float32Array(nextClasses.length);
+
+  let dst = 0;
+  for (let i = 0; i < prevK; i++) {
+    if (i === idx) continue;
+    nextW.set(
+      customModel.weightsF32.subarray(i * FEATURE_DIM, (i + 1) * FEATURE_DIM),
+      dst * FEATURE_DIM
+    );
+    nextB[dst] = customModel.biasF32[i];
+    dst++;
+  }
+
+  customModel.classes = nextClasses;
+  customModel.weightsF32 = nextW;
+  customModel.biasF32 = nextB;
+  invalidateUploadedGpuWeights();
+
+  self.postMessage({
+    type: 'weights_updated',
+    modelPayload: serializeCustomModelForFirestore(),
+  });
+}
+
+// ---------- Worker Message Router ----------
+
+let runtimeOpts = {
+  enableBuiltinAudio: true,
+  enableBuiltinVdo: true,
+};
+
+self.addEventListener('message', (ev) => {
+  const data = ev.data || {};
+
+  switch (data.type) {
+    case 'configure': {
+      if (typeof data.enableBuiltinAudio === 'boolean') {
+        runtimeOpts.enableBuiltinAudio = data.enableBuiltinAudio;
+      }
+      if (typeof data.enableBuiltinVdo === 'boolean') {
+        runtimeOpts.enableBuiltinVdo = data.enableBuiltinVdo;
+      }
+      if (data.warmupAudio) {
+        workerQueue = workerQueue.then(() => ensureAudioClassifier().catch(() => {}));
+      }
+      if (data.warmupVdo) {
+        workerQueue = workerQueue.then(() => ensureObjectDetector().catch(() => {}));
+      }
+      break;
+    }
+
+    case 'hydrate_weights': {
+      hydrateCustomModel(data.modelPayload);
+      self.postMessage({
+        type: 'weights_hydrated',
+        classCount: customModel.classes.length,
+        classes: customModel.classes,
+      });
+      break;
+    }
+
+    case 'remove_cue': {
+      removeCustomCueById(data.cueId);
+      break;
+    }
+
+    case 'clear_cues': {
+      hydrateCustomModel(null);
+      self.postMessage({
+        type: 'weights_updated',
+        modelPayload: serializeCustomModelForFirestore(),
+      });
+      break;
+    }
+
+    case 'start_training': {
+      activeTrainingSession = {
+        id: data.id || `tr_${Date.now()}`,
+        label: String(data.label || 'Custom Cue').trim().slice(0, 48),
+        modality: data.modality === 'vdo' ? 'vdo' : 'audio',
+        tier: Number(data.tier) === 3 ? 3 : 2,
+        samples: [],
+      };
+      if (activeTrainingSession.modality === 'audio') {
+        workerQueue = workerQueue.then(() => ensureAudioClassifier().catch(() => {}));
+      } else {
+        workerQueue = workerQueue.then(() => ensureObjectDetector().catch(() => {}));
+      }
+      break;
+    }
+
+    case 'finish_training': {
+      workerQueue = workerQueue.then(() => finalizeActiveTraining());
+      break;
+    }
+
+    case 'audio_pcm': {
+      const pcmBuf = data.pcmBuffer;
+      if (!pcmBuf) return;
+      const int16 = new Int16Array(pcmBuf);
+      const len = int16.length;
+      if (!len) return;
+
+      // Shift ring buffer and append normalized [-1, 1] float32 samples
+      if (len >= YAMNET_WINDOW_SAMPLES) {
+        const tailOffset = len - YAMNET_WINDOW_SAMPLES;
+        for (let i = 0; i < YAMNET_WINDOW_SAMPLES; i++) {
+          audioRing[i] = int16[tailOffset + i] / 32768.0;
+        }
+        audioSamplesFilled = YAMNET_WINDOW_SAMPLES;
+      } else {
+        audioRing.copyWithin(0, len);
+        const start = YAMNET_WINDOW_SAMPLES - len;
+        for (let i = 0; i < len; i++) {
+          audioRing[start + i] = int16[i] / 32768.0;
+        }
+        audioSamplesFilled = Math.min(YAMNET_WINDOW_SAMPLES, audioSamplesFilled + len);
+      }
+
+      samplesSinceLastInfer += len;
+      if (
+        audioSamplesFilled >= YAMNET_WINDOW_SAMPLES &&
+        samplesSinceLastInfer >= HOP_SAMPLES
+      ) {
+        samplesSinceLastInfer = 0;
+        const windowCopy = new Float32Array(audioRing);
+        const optsSnap = { ...runtimeOpts };
+        workerQueue = workerQueue.then(() =>
+          processAudioWindow(windowCopy, optsSnap).catch(() => {})
+        );
+      }
+      break;
+    }
+
+    case 'vdo_frame': {
+      const bitmap = data.bitmap;
+      if (!bitmap) return;
+      const ts = data.timestampMs || Date.now();
+      const optsSnap = { ...runtimeOpts };
+      workerQueue = workerQueue.then(() =>
+        processVdoBitmap(bitmap, ts, optsSnap).catch(() => {})
+      );
+      break;
+    }
+
+    default:
+      break;
+  }
+});

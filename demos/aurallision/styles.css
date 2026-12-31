@@ -536,3 +536,46 @@ input[type="range"] {
 .cta-row .primary {
   flex: 1 1 220px;
 }
+
+.cue-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+.cue-chip-list:empty {
+  display: none;
+}
+.cue-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--glimmer-surface);
+  border: 1.5px solid var(--glimmer-border);
+  border-radius: 999px;
+  padding: 5px 12px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--glimmer-text);
+}
+.cue-chip button {
+  background: transparent;
+  border: 1px solid var(--glimmer-border);
+  color: var(--glimmer-text);
+  border-radius: 999px;
+  width: 22px;
+  height: 22px;
+  line-height: 1;
+  font-size: 0.82rem;
+  font-weight: 800;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.cue-chip button:hover,
+.cue-chip button:focus-visible {
+  background: var(--glimmer-surface-hover);
+  border-color: var(--glimmer-border-focus);
+  outline: none;
+}

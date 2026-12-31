@@ -34,6 +34,21 @@ rules_version = '2';
 //     - triggerWords: list<string> (required, 0..20 items, each non-blank string <= 64 chars)
 //     - updatedAt:    timestamp (required, must equal request.time / serverTimestamp)
 //
+// Document Path: users/{uid}/models/{modelId}
+//   Document ID: {modelId} (string, 1..64 chars; specifically used for 'reflex_weights')
+//   Purpose: Per-user trained local WebAI reflex model weights (never listable, never readable cross-user).
+//   Fields:
+//     - ownerUid:      string (required, must equal {uid} & request.auth.uid, IMMUTABLE)
+//     - version:       int (required, range: 1 .. 10) - serialized model schema version
+//     - featureDim:    int (required, range: 16 .. 2048) - embedding vector dimension (e.g., 544)
+//     - precision:     string (required, enum: 'f16' | 'f32') - serialized weight precision
+//     - classCount:    int (required, range: 0 .. 16) - number of trained custom reflex classes
+//     - classesJson:   string (required, 2..16384 chars) - JSON-serialized custom class metadata array
+//     - weightsBase64: string (required, 0..524288 chars) - base64-encoded dense weight matrix
+//     - biasBase64:    string (required, 0..16384 chars) - base64-encoded dense bias vector
+//     - updatedAt:     timestamp (required, must equal request.time / serverTimestamp)
+//     - createdAt:     timestamp (optional on create; if present must equal request.time, IMMUTABLE)
+//
 // ===============================================================
 
 service cloud.firestore {
@@ -97,6 +112,13 @@ service cloud.firestore {
     // Ensure none of the listed immutable fields were added, removed, or modified on update.
     function areImmutableFieldsUnchanged(fields) {
       return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate model document ID length bounds (e.g., 'reflex_weights').
+    function isValidModelId(modelId) {
+      return modelId is string
+        && modelId.size() >= 1
+        && modelId.size() <= 64;
     }
 
     // Validate a single list element at index `idx` (no-op if list is shorter than idx + 1).
@@ -245,6 +267,55 @@ service cloud.firestore {
         && data.updatedAt == request.time;
     }
 
+    // Validate users/{uid}/models/{modelId} document schema & constraints.
+    function isValidReflexModel(data, uid) {
+      return hasOnlyAllowedFields(data, [
+           'ownerUid',
+           'version',
+           'featureDim',
+           'precision',
+           'classCount',
+           'classesJson',
+           'weightsBase64',
+           'biasBase64',
+           'updatedAt',
+           'createdAt'
+         ])
+        && hasRequiredFields(data, [
+           'ownerUid',
+           'version',
+           'featureDim',
+           'precision',
+           'classCount',
+           'classesJson',
+           'weightsBase64',
+           'biasBase64',
+           'updatedAt'
+         ])
+        && uidUnchanged(uid)
+        && data.version is int
+        && data.version >= 1
+        && data.version <= 10
+        && data.featureDim is int
+        && data.featureDim >= 16
+        && data.featureDim <= 2048
+        && data.precision is string
+        && data.precision in ['f16', 'f32']
+        && data.classCount is int
+        && data.classCount >= 0
+        && data.classCount <= 16
+        && data.classesJson is string
+        && data.classesJson.size() >= 2
+        && data.classesJson.size() <= 16384
+        && data.weightsBase64 is string
+        && data.weightsBase64.size() <= 524288
+        && data.biasBase64 is string
+        && data.biasBase64.size() <= 16384
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time
+        && (!('createdAt' in data) || data.createdAt is timestamp);
+    }
+
     // ===============================================================
     // Collection & Document Rules
     // ===============================================================
@@ -281,6 +352,28 @@ service cloud.firestore {
           && isValidAccessibilityProfile(request.resource.data, uid)
           && areImmutableFieldsUnchanged(['ownerUid']);
         allow delete: if isOwner(uid) && (resource == null || isDocOwner());
+      }
+
+      // Per-user trained local WebAI reflex model weights: users/{uid}/models/{modelId}
+      match /models/{modelId} {
+        allow get: if isOwner(uid)
+          && isValidModelId(modelId)
+          && (resource == null || isDocOwner());
+        allow list: if false;
+        allow create: if isOwner(uid)
+          && isValidModelId(modelId)
+          && isValidReflexModel(request.resource.data, uid)
+          && (!('createdAt' in request.resource.data)
+              || request.resource.data.createdAt == request.time);
+        allow update: if isOwner(uid)
+          && isValidModelId(modelId)
+          && isDocOwner()
+          && uidNotModified()
+          && isValidReflexModel(request.resource.data, uid)
+          && areImmutableFieldsUnchanged(['ownerUid', 'createdAt']);
+        allow delete: if isOwner(uid)
+          && isValidModelId(modelId)
+          && (resource == null || isDocOwner());
       }
     }
 

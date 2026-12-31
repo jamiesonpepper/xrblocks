@@ -36,6 +36,7 @@ export class AuthVaultService {
     this.hasSavedKey = false;
     this.profile = createDefaultProfile(['deaf_hoh']);
     this.hasSavedProfile = false;
+    this.reflexWeights = null;
     this.listeners = new Set();
     this._unsubscribeAuth = null;
     this._initPromise = null;
@@ -76,6 +77,7 @@ export class AuthVaultService {
       hasSavedKey: this.hasSavedKey,
       hasSavedProfile: this.hasSavedProfile,
       profile: this.profile,
+      reflexWeights: this.reflexWeights,
       ...extra,
     };
     for (const cb of this.listeners) {
@@ -93,6 +95,7 @@ export class AuthVaultService {
     this.hasSavedKey = false;
     this.hasSavedProfile = false;
     this.profile = createDefaultProfile(['deaf_hoh']);
+    this.reflexWeights = null;
     this.currentUser = user;
 
     if (!user) {
@@ -104,6 +107,7 @@ export class AuthVaultService {
       await Promise.all([
         this.loadGeminiApiKey(user.uid),
         this.loadProfile(user.uid),
+        this.loadReflexWeights(user.uid),
       ]);
       this._emit('signed_in');
     } catch (err) {
@@ -140,6 +144,7 @@ export class AuthVaultService {
     this.hasSavedKey = false;
     this.hasSavedProfile = false;
     this.profile = createDefaultProfile(['deaf_hoh']);
+    this.reflexWeights = null;
     this._emit('signing_out');
     await signOut(this.auth);
   }
@@ -295,5 +300,143 @@ export class AuthVaultService {
     this.hasSavedProfile = true;
     this._emit('profile_updated');
     return this.profile;
+  }
+
+  _reflexCacheKey(uid) {
+    return `aurallision_reflex_weights_${uid}`;
+  }
+
+  /**
+   * Loads user-trained WebAI `f16` custom reflex weights from local cache + Cloud Firestore
+   * (`users/{uid}/models/reflex_weights`).
+   */
+  async loadReflexWeights(uid = this._requireUid()) {
+    try {
+      const cachedRaw = localStorage.getItem(this._reflexCacheKey(uid));
+      if (cachedRaw) {
+        this.reflexWeights = JSON.parse(cachedRaw);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+
+    try {
+      const ref = doc(this.db, 'users', uid, 'models', 'reflex_weights');
+      const snap = await getDoc(ref);
+      if (snap.exists()) {
+        const data = snap.data();
+        let classes = [];
+        try {
+          classes = JSON.parse(data.classesJson || '[]');
+        } catch {
+          classes = [];
+        }
+        this.reflexWeights = {
+          version: Number(data.version || 1),
+          featureDim: Number(data.featureDim || 544),
+          precision: data.precision === 'f32' ? 'f32' : 'f16',
+          classCount: Number(data.classCount || classes.length || 0),
+          classes,
+          classesJson: String(data.classesJson || '[]'),
+          weightsBase64: String(data.weightsBase64 || ''),
+          biasBase64: String(data.biasBase64 || ''),
+        };
+        try {
+          localStorage.setItem(
+            this._reflexCacheKey(uid),
+            JSON.stringify(this.reflexWeights)
+          );
+        } catch {}
+      } else {
+        this.reflexWeights = null;
+        try {
+          localStorage.removeItem(this._reflexCacheKey(uid));
+        } catch {}
+      }
+    } catch (err) {
+      console.warn('[AuthVault] Could not load reflex weights from Firestore:', err?.message || err);
+    }
+
+    return this.reflexWeights;
+  }
+
+  /**
+   * Saves user-trained WebAI `f16` custom reflex weights strictly under
+   * `users/{uid}/models/reflex_weights` in Cloud Firestore.
+   */
+  async saveReflexWeights(modelPayload) {
+    const uid = this._requireUid();
+    const ref = doc(this.db, 'users', uid, 'models', 'reflex_weights');
+
+    if (!modelPayload || !Number(modelPayload.classCount)) {
+      await deleteDoc(ref).catch(() => {});
+      this.reflexWeights = null;
+      try {
+        localStorage.removeItem(this._reflexCacheKey(uid));
+      } catch {}
+      this._emit('reflex_weights_updated');
+      return null;
+    }
+
+    const classes = Array.isArray(modelPayload.classes)
+      ? modelPayload.classes.slice(0, 16)
+      : [];
+    const classesJson = String(
+      modelPayload.classesJson || JSON.stringify(classes)
+    ).slice(0, 16384);
+    const weightsBase64 = String(modelPayload.weightsBase64 || '');
+    const biasBase64 = String(modelPayload.biasBase64 || '');
+    if (weightsBase64.length > 524288 || biasBase64.length > 16384) {
+      throw new Error('Trained weight buffer exceeds Firestore document limits.');
+    }
+
+    const existing = await getDoc(ref);
+    const baseDoc = {
+      ownerUid: uid,
+      version: Math.min(10, Math.max(1, Math.round(Number(modelPayload.version || 1)))),
+      featureDim: Math.min(
+        2048,
+        Math.max(16, Math.round(Number(modelPayload.featureDim || 544)))
+      ),
+      precision: modelPayload.precision === 'f32' ? 'f32' : 'f16',
+      classCount: Math.min(16, Math.max(0, classes.length)),
+      classesJson,
+      weightsBase64,
+      biasBase64,
+      updatedAt: serverTimestamp(),
+    };
+
+    const firestorePayload = existing.exists()
+      ? {
+          ...baseDoc,
+          ...(existing.data().createdAt ? { createdAt: existing.data().createdAt } : {}),
+        }
+      : {
+          ...baseDoc,
+          createdAt: serverTimestamp(),
+        };
+
+    await setDoc(ref, firestorePayload);
+
+    this.reflexWeights = {
+      version: baseDoc.version,
+      featureDim: baseDoc.featureDim,
+      precision: baseDoc.precision,
+      classCount: baseDoc.classCount,
+      classes,
+      classesJson,
+      weightsBase64,
+      biasBase64,
+    };
+
+    try {
+      localStorage.setItem(
+        this._reflexCacheKey(uid),
+        JSON.stringify(this.reflexWeights)
+      );
+    } catch {}
+
+    this._emit('reflex_weights_updated');
+    return this.reflexWeights;
   }
 }

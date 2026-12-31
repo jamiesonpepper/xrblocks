@@ -9,15 +9,16 @@
 import * as THREE from 'three';
 import { FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
 import * as xb from 'xrblocks';
-import { AuthVaultService } from './services/auth-vault.js';
+import { AuthVaultService } from './services/auth-vault.js?v=10';
 import {
   createDefaultProfile,
   normalizeProfile,
   hasHardOfHearingOptions,
   parseTriggerPhrases,
-} from './services/profile-config.js?v=9';
-import { FeedbackEngine } from './services/feedback-engine.js?v=9';
-import { GeminiLiveGuardian } from './services/gemini-live-guardian.js?v=9';
+} from './services/profile-config.js?v=10';
+import { FeedbackEngine } from './services/feedback-engine.js?v=10';
+import { GeminiLiveGuardian } from './services/gemini-live-guardian.js?v=10';
+import { LocalReflexEngine } from './services/local-reflex-engine.js?v=10';
 import {
   OPTICS_MODES,
   detectBrowserDeviceProfile,
@@ -25,13 +26,13 @@ import {
   getEffectiveOpticsMode,
   loadSavedOpticsOverride,
   saveOpticsOverride,
-} from './services/device-profile.js?v=9';
+} from './services/device-profile.js?v=10';
 import {
   getInitialVdoNinjaLink,
   saveVdoNinjaLink,
   clearSavedVdoNinjaLink,
-} from './services/vdo-ninja-camera.js?v=9';
-import { AurallisionSpatialHud } from './xr/aurallision-hud.js?v=9';
+} from './services/vdo-ninja-camera.js?v=10';
+import { AurallisionSpatialHud } from './xr/aurallision-hud.js?v=10';
 
 let edgeGlowTimer = null;
 let xrInitialized = false;
@@ -99,6 +100,16 @@ const els = {
   optRate: document.getElementById('opt-rate'),
   rateVal: document.getElementById('rate-val'),
   optTriggers: document.getElementById('opt-triggers'),
+  webaiSection: document.getElementById('webai-section'),
+  webaiStatusBadge: document.getElementById('webai-status-badge'),
+  optWebaiAudio: document.getElementById('opt-webai-audio'),
+  optWebaiVdo: document.getElementById('opt-webai-vdo'),
+  cueLabelInput: document.getElementById('cue-label-input'),
+  cueModalitySelect: document.getElementById('cue-modality-select'),
+  cueTierSelect: document.getElementById('cue-tier-select'),
+  trainCueBtn: document.getElementById('train-cue-btn'),
+  webaiTrainStatus: document.getElementById('webai-train-status'),
+  trainedCuesList: document.getElementById('trained-cues-list'),
   setupFeedback: document.getElementById('setup-feedback'),
   saveProfileBtn: document.getElementById('save-profile-btn'),
   launchBtn: document.getElementById('launch-btn'),
@@ -260,12 +271,48 @@ class XRRawCameraSampler extends xb.Script {
 
 const xrRawCameraSampler = new XRRawCameraSampler();
 
+const localReflex = new LocalReflexEngine({
+  onReflexAlert: (payload) => {
+    guardian.ingestLocalReflexAlert(payload);
+  },
+  onStatusChange: (st) => {
+    renderWebAiStatus(st);
+  },
+  onWeightsChanged: (modelPayload) => {
+    if (!authVault.currentUser) return;
+    authVault
+      .saveReflexWeights(modelPayload)
+      .then((saved) => {
+        if (els.webaiTrainStatus) {
+          if (saved && saved.classCount > 0) {
+            const kb = (
+              ((saved.weightsBase64?.length || 0) * 0.75 +
+                (saved.biasBase64?.length || 0) * 0.75) /
+              1024
+            ).toFixed(1);
+            els.webaiTrainStatus.textContent = `Synced ${saved.classCount} trained custom cue(s) (${kb} KB f16 weights) to your Firestore vault.`;
+          } else {
+            els.webaiTrainStatus.textContent =
+              'Cleared custom trained cues from your Firestore vault.';
+          }
+        }
+      })
+      .catch((err) => {
+        console.warn('[Aurallision] Failed saving reflex weights to Firestore:', err);
+        if (els.webaiTrainStatus) {
+          els.webaiTrainStatus.textContent = `Trained locally (Firestore sync notice: ${err?.message || 'save failed'}).`;
+        }
+      });
+  },
+});
+
 const guardian = new GeminiLiveGuardian({
   feedbackEngine: feedback,
   videoElement: els.video,
   rearVideoElement: els.vdoVideo,
   rearDisplayVideoElement: els.vdoDisplayVideo,
   getXRCameraFrameSource: () => xrRawCameraSampler.getLatestCanvas(),
+  localReflexEngine: localReflex,
   onEvent: handleGuardianEvent,
 });
 
@@ -661,6 +708,49 @@ function readProfileFromForm() {
   });
 }
 
+function renderWebAiStatus(st) {
+  if (els.optWebaiAudio && st?.prefs) {
+    els.optWebaiAudio.checked = st.prefs.enableAudioReflex;
+  }
+  if (els.optWebaiVdo && st?.prefs) {
+    els.optWebaiVdo.checked = st.prefs.enableVdoReflex;
+  }
+
+  if (els.webaiStatusBadge && st) {
+    const parts = [];
+    if (st.audio?.state === 'ready') parts.push('YAMNet Ready');
+    else if (st.audio?.state === 'loading') parts.push('Loading YAMNet...');
+    if (st.vdo?.state === 'ready') parts.push('EfficientDet Ready');
+    else if (st.vdo?.state === 'loading') parts.push('Loading EfficientDet...');
+
+    const cueCount = st.trainedClasses?.length || 0;
+    if (cueCount > 0) parts.push(`${cueCount} Firestore Cue${cueCount > 1 ? 's' : ''}`);
+    els.webaiStatusBadge.textContent = parts.length ? parts.join(' • ') : 'WebAI Ready on Activate';
+  }
+
+  if (els.trainedCuesList && st) {
+    els.trainedCuesList.textContent = '';
+    const classes = Array.isArray(st.trainedClasses) ? st.trainedClasses : [];
+    for (const cue of classes) {
+      const chip = document.createElement('span');
+      chip.className = 'cue-chip';
+      const modTag = cue.modality === 'vdo' ? 'Rear VDO' : 'Audio';
+      const labelSpan = document.createElement('span');
+      labelSpan.textContent = `[${modTag} • T${cue.tier || 2}] ${cue.label}`;
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.textContent = '×';
+      delBtn.setAttribute('aria-label', `Delete custom cue ${cue.label}`);
+      delBtn.addEventListener('click', () => {
+        localReflex.removeCue(cue.id);
+      });
+      chip.appendChild(labelSpan);
+      chip.appendChild(delBtn);
+      els.trainedCuesList.appendChild(chip);
+    }
+  }
+}
+
 function setSetupFeedback(message, isError = false) {
   els.setupFeedback.textContent = message;
   els.setupFeedback.classList.toggle('error', isError);
@@ -832,10 +922,12 @@ authVault.onChange(async (state) => {
     els.authPanel.hidden = true;
     els.vaultSection.hidden = true;
     els.profileSection.hidden = true;
+    if (els.webaiSection) els.webaiSection.hidden = true;
     els.saveProfileBtn.hidden = true;
     els.closeSetupBtn.hidden = true;
     els.launchBtn.disabled = true;
     els.geminiKeyInput.value = '';
+    localReflex.hydrateWeights(null);
     vdoRuntimeState = { state: 'idle', detail: '', isStreaming: false };
     syncVdoVisualMonitorState();
     applyDeviceOpticsState();
@@ -852,7 +944,12 @@ authVault.onChange(async (state) => {
     els.authPanel.hidden = false;
     els.vaultSection.hidden = false;
     els.profileSection.hidden = false;
+    if (els.webaiSection) els.webaiSection.hidden = false;
     els.saveProfileBtn.hidden = false;
+
+    if (state.eventType === 'signed_in') {
+      localReflex.hydrateWeights(state.reflexWeights || null);
+    }
 
     els.userName.textContent = state.user.displayName || 'Google Account';
     els.userEmail.textContent = state.user.email || state.user.uid;
@@ -1041,6 +1138,88 @@ if (els.vdoPipCard) {
 if (els.optTriggers) {
   els.optTriggers.addEventListener('change', () => {
     applyProfileToVisuals(readProfileFromForm());
+  });
+}
+
+if (els.optWebaiAudio || els.optWebaiVdo) {
+  const initPrefs = localReflex.prefs;
+  if (els.optWebaiAudio) els.optWebaiAudio.checked = initPrefs.enableAudioReflex;
+  if (els.optWebaiVdo) els.optWebaiVdo.checked = initPrefs.enableVdoReflex;
+
+  const onToggleWebAi = () => {
+    localReflex.setPreferences({
+      enableAudioReflex: els.optWebaiAudio ? els.optWebaiAudio.checked : true,
+      enableVdoReflex: els.optWebaiVdo ? els.optWebaiVdo.checked : true,
+    });
+  };
+  els.optWebaiAudio?.addEventListener('change', onToggleWebAi);
+  els.optWebaiVdo?.addEventListener('change', onToggleWebAi);
+}
+
+if (els.trainCueBtn) {
+  els.trainCueBtn.addEventListener('click', async () => {
+    const label = els.cueLabelInput?.value?.trim() || '';
+    const modality = els.cueModalitySelect?.value === 'vdo' ? 'vdo' : 'audio';
+    const tier = Number(els.cueTierSelect?.value) === 3 ? 3 : 2;
+    if (!label) {
+      if (els.webaiTrainStatus) {
+        els.webaiTrainStatus.textContent =
+          'Enter a name for your custom cue first (e.g., "My Doorbell" or "Driveway Car").';
+      }
+      els.cueLabelInput?.focus();
+      return;
+    }
+
+    els.trainCueBtn.disabled = true;
+    try {
+      // If training a Rear VDO cue from Setup before Activate, connect VDO.Ninja stream automatically
+      if (modality === 'vdo' && !guardian.vdoService.getCaptureDrawable()) {
+        const vdoLink = saveVdoNinjaLink(els.vdoNinjaInput?.value || '');
+        if (!vdoLink) {
+          throw new Error('Paste a VDO.Ninja rear-camera link above before training a Rear VDO cue.');
+        }
+        if (els.webaiTrainStatus) {
+          els.webaiTrainStatus.textContent = 'Connecting to VDO.Ninja rear stream for training...';
+        }
+        await guardian.vdoService.connect(vdoLink);
+        const waitStart = Date.now();
+        while (!guardian.vdoService.getCaptureDrawable() && Date.now() - waitStart < 7000) {
+          await new Promise((r) => setTimeout(r, 200));
+        }
+      }
+
+      if (els.webaiTrainStatus) {
+        els.webaiTrainStatus.textContent =
+          modality === 'vdo'
+            ? `Capturing 3.5s of Rear VDO frames for "${label}"...`
+            : `Listening for 3.5s — play "${label}" near your microphone now...`;
+      }
+
+      const { cue } = await localReflex.trainCustomCue({
+        label,
+        modality,
+        tier,
+        durationMs: 3500,
+        isGuardianMicActive: Boolean(guardian.shouldRun && guardian.hasMic && !guardian.isPaused),
+        getVdoDrawable: () => guardian.vdoService.getCaptureDrawable(),
+        onProgress: (count) => {
+          if (els.webaiTrainStatus) {
+            els.webaiTrainStatus.textContent = `Recording "${label}"... (${count} WebAI embeddings captured)`;
+          }
+        },
+      });
+
+      if (els.cueLabelInput) els.cueLabelInput.value = '';
+      if (els.webaiTrainStatus) {
+        els.webaiTrainStatus.textContent = `Trained "${cue.label}" (${cue.sampleCount} samples) — saving f16 weights to Firestore...`;
+      }
+    } catch (err) {
+      if (els.webaiTrainStatus) {
+        els.webaiTrainStatus.textContent = err?.message || 'Could not train custom cue.';
+      }
+    } finally {
+      els.trainCueBtn.disabled = false;
+    }
   });
 }
 

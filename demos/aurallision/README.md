@@ -30,6 +30,8 @@ demos/aurallision/
 │   ├── vdo-ninja-camera.js          # Headless WebRTC VDO.Ninja rear-camera stream receiver (@vdoninja/sdk)
 │   ├── profile-config.js            # Accessibility presets, blended profiles, Gemini Live prompts & alert tools
 │   ├── gemini-live-guardian.js      # Sub-second Gemini Live WebSocket, 16 kHz PCM AudioWorklet, offscreen front+rear vision, auto-reconnect
+│   ├── local-reflex-engine.js       # Main-thread WebAI reflex coordinator & 3.5s custom cue trainer synced to Firestore
+│   ├── local-reflex-worker.js       # Off-thread WebGPU/MediaPipe WebAI worker (YAMNet 3.9MB audio + EfficientDet 4.4MB rear-VDO + f16 custom head)
 │   └── feedback-engine.js           # Spatial stereo audio playback, urgency earcons, WebXR & mobile haptics, local TTS
 ├── xr/
 │   └── aurallision-hud.js           # Unified XR Blocks (`xb.Script`) Jetpack Glimmer 3D HUD, bottom-center status indicator & 3D interactive buttons
@@ -60,6 +62,7 @@ demos/aurallision/
 - **Strict Per-User Firestore Isolation ([firestore.rules](./firestore.rules)):**
   - `users/{uid}/secrets/gemini` — stores the user's own Gemini API key. Readable, writable, and deletable **only** when `request.auth.uid == uid` and `ownerUid == request.auth.uid`.
   - `users/{uid}/settings/profile` — stores the user's accessibility profile and preferences under the same strict per-UID rules.
+  - `users/{uid}/models/reflex_weights` — stores compact `f16` user-trained WebAI custom audio/VDO cue weights (~1.1 KB/cue) under strict per-UID ownership validation.
   - Collection listing (`users`, `secrets`, `settings`) and all unmatched paths are explicitly denied (`allow read, write: if false;`).
 - **Zero-Retention Live Media:** Camera frames and microphone audio stream directly from the user's device to the Gemini Live API using the user's own key. Raw video, audio, and conversation transcripts are never written to Firestore.
 - **No Project IDs or Keys in Source or Git:** Local Firebase CLI files (`.firebaserc`, `firebase.json`) are gitignored, and `firebase-config.js` loads project configuration dynamically at runtime from Firebase Hosting's reserved `/__/firebase/init.json` endpoint — zero hardcoded keys anywhere in the workspace.

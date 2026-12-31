@@ -64,6 +64,7 @@ export class GeminiLiveGuardian {
     rearVideoElement = null,
     rearDisplayVideoElement = null,
     getXRCameraFrameSource = null,
+    localReflexEngine = null,
     onEvent,
   }) {
     this.feedback = feedbackEngine;
@@ -71,6 +72,7 @@ export class GeminiLiveGuardian {
     this.rearVideoEl = rearVideoElement;
     this.rearDisplayVideoEl = rearDisplayVideoElement;
     this.getXRCameraFrameSource = getXRCameraFrameSource || (() => null);
+    this.localReflex = localReflexEngine;
     this.onEvent = onEvent || (() => {});
 
     this.apiKey = '';
@@ -166,6 +168,9 @@ export class GeminiLiveGuardian {
     this._emit('vdo_status', st);
 
     if (this.hasVdoCam && !prevStreaming && this.shouldRun) {
+      if (this.localReflex) {
+        this.localReflex.startVdoLoop(() => this.vdoService.getCaptureDrawable());
+      }
       if (!this.frameTimer) {
         this._scheduleNextFrame();
       }
@@ -181,6 +186,7 @@ export class GeminiLiveGuardian {
         });
       }
     } else if (!this.hasVdoCam && prevStreaming && this.shouldRun) {
+      this.localReflex?.stopVdoLoop();
       this._emit('status', {
         status: this.status,
         detail: st.detail || 'Rear VDO.Ninja camera disconnected',
@@ -256,6 +262,21 @@ export class GeminiLiveGuardian {
     await this._acquireSensors(preAcquiredStreams);
     if (gen !== this._runGeneration || !this.shouldRun) {
       return false;
+    }
+
+    // Start local WebAI audio & rear-VDO reflex pipelines immediately (works even before/without cloud socket!)
+    if (this.localReflex) {
+      this.localReflex.setPaused(false);
+      this.localReflex.warmup({
+        audio: Boolean(this.hasMic),
+        vdo: Boolean(vdoConnectRequested),
+      });
+      if (vdoConnectRequested) {
+        this.localReflex.startVdoLoop(() => this.vdoService.getCaptureDrawable());
+      }
+    }
+    if (this.hasMic && this.micStream && !this.captureAudioCtx) {
+      await this._startAudioCapture();
     }
 
     const xrRawAvailable = Boolean(
@@ -610,7 +631,14 @@ export class GeminiLiveGuardian {
   }
 
   _sendPcmBuffer(arrayBuffer) {
-    if (!this.session || this.isPaused || !this.shouldRun) return;
+    if (this.isPaused || !this.shouldRun) return;
+
+    // Always feed local WebAI audio reflex first (operates sub-50ms even when offline!)
+    if (this.localReflex) {
+      this.localReflex.feedPcmBuffer(arrayBuffer);
+    }
+
+    if (!this.session) return;
     const base64 = this._arrayBufferToBase64(arrayBuffer);
     try {
       this.session.sendRealtimeInput({
@@ -903,7 +931,7 @@ export class GeminiLiveGuardian {
     }
   }
 
-  _processStructuredAlert(args) {
+  _processStructuredAlert(args, { latencyOverrideMs = null, fromLocalReflex = false } = {}) {
     const tier = Math.min(3, Math.max(1, Number(args.tier || 2)));
     const category = String(args.category || 'hazard').toLowerCase();
     const direction = String(args.direction || 'none').toLowerCase();
@@ -935,9 +963,11 @@ export class GeminiLiveGuardian {
       this.boostUntil = now + BOOST_HOLD_MS;
     }
 
-    const latencyMs = this.lastFrameSentAt
-      ? Math.max(1, Math.round(performance.now() - this.lastFrameSentAt))
-      : null;
+    const latencyMs =
+      latencyOverrideMs ??
+      (this.lastFrameSentAt
+        ? Math.max(1, Math.round(performance.now() - this.lastFrameSentAt))
+        : null);
 
     const alert = {
       id: `alert_${now}_${Math.random().toString(36).slice(2, 6)}`,
@@ -947,11 +977,38 @@ export class GeminiLiveGuardian {
       headline,
       detail,
       latencyMs,
+      fromLocalReflex,
       timestamp: now,
     };
 
     this.feedback.dispatchAlert(alert);
+
+    // For critical local WebAI reflexes (or while cloud session is offline), announce concise spoken warning
+    if (
+      fromLocalReflex &&
+      this.profile?.outputs?.spokenAudio &&
+      (tier >= 3 || !this.session) &&
+      this.feedback.activeSources?.size === 0
+    ) {
+      this.feedback.speakLocal(headline, { force: false, interrupt: false });
+    }
+
     this._emit('alert', { alert });
+  }
+
+  /**
+   * Ingests a sub-50ms local WebAI reflex alert (YAMNet audio, EfficientDet rear-VDO looming,
+   * or user-trained Firestore custom cue) into the unified alert & deduplication router.
+   */
+  ingestLocalReflexAlert({ alert, inferMs, boostGeminiFps = false } = {}) {
+    if (!alert || this.isPaused || !this.shouldRun) return;
+    if (boostGeminiFps) {
+      this.boostUntil = Date.now() + BOOST_HOLD_MS;
+    }
+    this._processStructuredAlert(alert, {
+      latencyOverrideMs: inferMs || 25,
+      fromLocalReflex: true,
+    });
   }
 
   _checkHandsFreeCommands(transcript) {
@@ -988,6 +1045,7 @@ export class GeminiLiveGuardian {
    */
   setPaused(paused) {
     this.isPaused = Boolean(paused);
+    this.localReflex?.setPaused(this.isPaused);
     if (this.isPaused) {
       this.feedback.flushAudio();
       this.feedback.playEarcon('paused');
@@ -1130,6 +1188,7 @@ export class GeminiLiveGuardian {
       this.captureAudioCtx = null;
     }
 
+    this.localReflex?.stopVdoLoop();
     await this.vdoService.disconnect();
 
     if (this.micStream) {

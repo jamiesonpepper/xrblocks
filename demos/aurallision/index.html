@@ -10,7 +10,7 @@
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
     <meta http-equiv="Pragma" content="no-cache" />
     <meta http-equiv="Expires" content="0" />
-    <link rel="stylesheet" href="styles.css?v=9" />
+    <link rel="stylesheet" href="styles.css?v=10" />
     <script>
       window.litDisableBundleWarning = true;
     </script>
@@ -390,6 +390,65 @@
           </div>
         </section>
 
+        <!-- 4. Local WebAI Reflexes & Custom Firestore Weight Trainer -->
+        <section
+          id="webai-section"
+          class="section-block"
+          aria-labelledby="webai-heading"
+          hidden
+        >
+          <div class="section-title-row">
+            <h2 id="webai-heading">4. Local WebAI Reflexes &amp; Firestore Trainer</h2>
+            <span id="webai-status-badge" class="device-badge" role="status">
+              WebAI Standby
+            </span>
+          </div>
+
+          <div class="toggle-grid">
+            <label class="toggle-item">
+              <input id="opt-webai-audio" type="checkbox" checked />
+              Local Audio (YAMNet 3.9MB)
+            </label>
+            <label class="toggle-item">
+              <input id="opt-webai-vdo" type="checkbox" checked />
+              Local Rear-VDO (EfficientDet 4.4MB)
+            </label>
+          </div>
+
+          <div class="field-row" style="margin-top: 10px">
+            <label for="cue-label-input" class="sr-only">Custom cue name</label>
+            <input
+              id="cue-label-input"
+              type="text"
+              placeholder="Train custom cue (e.g., My Doorbell, Rear Driveway)"
+              maxlength="48"
+            />
+            <label for="cue-modality-select" class="sr-only">Cue sensor source</label>
+            <select id="cue-modality-select" style="flex: 0 1 165px">
+              <option value="audio" selected>Audio (3.5s Mic)</option>
+              <option value="vdo">Rear VDO (3.5s)</option>
+            </select>
+            <label for="cue-tier-select" class="sr-only">Cue urgency tier</label>
+            <select id="cue-tier-select" style="flex: 0 1 150px">
+              <option value="2" selected>Tier 2 (Heads-Up)</option>
+              <option value="3">Tier 3 (Critical)</option>
+            </select>
+            <button id="train-cue-btn" type="button" class="glimmer-btn">
+              Record &amp; Train
+            </button>
+          </div>
+
+          <p id="webai-train-status" class="hint-text" role="status" aria-live="polite">
+            Small models cache locally on-device for sub-50ms alerts; custom trained f16 weights (~1.1 KB/cue) sync privately to your Firestore vault.
+          </p>
+
+          <div
+            id="trained-cues-list"
+            class="cue-chip-list"
+            aria-label="Trained custom WebAI cues stored in Firestore"
+          ></div>
+        </section>
+
         <div id="setup-feedback" class="feedback-msg" role="status" aria-live="polite"></div>
 
         <div class="cta-row">
@@ -406,6 +465,6 @@
       </div>
     </div>
 
-    <script type="module" src="main.js?v=9"></script>
+    <script type="module" src="main.js?v=10"></script>
   </body>
 </html>
