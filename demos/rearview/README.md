@@ -47,6 +47,7 @@ npx -y firebase-tools@latest deploy --only hosting,firestore:rules --project xrb
 
 ## Controls & Shortcuts
 
+- **Enter / Exit WebXR (`immersive-ar` / `immersive-vr`):** Automatic on `Connect & Enter XR`, top-bar `Enter XR` button, floating `Enter XR` pill, or `X`
 - **Open VDO.Ninja Link Prompt / Cycle Remote Streams:** `VDO.Ninja Link` button, 3D `Switch Stream` button, `L` (open link prompt), or `C` (cycle active room/multi-view streams)
 - **Expand / Collapse 3D Menu:** `Menu ▴` in XR scene or `M`
 - **Cycle Window Position:** Initial prompt / top bar dropdown, 3D `Menu ▴` position row, or `P`

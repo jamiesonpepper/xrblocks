@@ -81,14 +81,16 @@ demos/rearview/
 ├── services/
 │   ├── auth-preferences.js                                   # Google Sign-In + Firestore per-UID vdoNinjaLink & layout sync
 │   ├── vdo-ninja-manager.js                                  # VDO.Ninja link parser + @vdoninja/sdk WebRTC viewer lifecycle
-│   └── stream-health-monitor.js                              # requestVideoFrameCallback 500ms freeze watchdog & UV math
+│   ├── stream-health-monitor.js                              # requestVideoFrameCallback 500ms freeze watchdog & UV math
+│   └── xr-session-bridge.js                                  # WebXR immersive-ar/vr detection, options hardening & auto-entry
 ├── xr/
 │   ├── rearview-mirror-view.js                               # ShaderMaterial VideoTexture + mirror flip, 90° rotate & contrast
 │   └── rearview-hud.js                                       # XREAL Aura Glimmer selectable window slots, world pin & menu
 └── tests/                                                    # Unit tests (excluded from CDN deploy)
     ├── auth-preferences.test.js                              # Preference validation, password stripping & UID isolation
     ├── vdo-ninja-manager.test.js                             # VDO.Ninja URL/ID parsing, multi-stream cycling & shutter tests
-    └── stream-health-monitor.test.js                         # >500ms frozen-frame & orientation math unit tests
+    ├── stream-health-monitor.test.js                         # >500ms frozen-frame & orientation math unit tests
+    └── xr-session-bridge.test.js                             # WebXR mode detection, zero requiredFeatures & gesture entry tests
 ```
 
 ### 4. Boundaries
@@ -97,7 +99,7 @@ demos/rearview/
   - Prompt for the VDO.Ninja link on the initial screen (or auto-connect immediately when passed via a `?vdo=`, `?url=`, `?link=`, `?stream=`, `?view=`, or `?room=` URL query parameter), pre-fill saved `vdoNinjaLink` if available, scrub any URL-passed `&password=` via `history.replaceState`, and strip `&password=` before persisting `vdoNinjaLink` to `localStorage` or Cloud Firestore.
   - Use the official `@vdoninja/sdk` for VDO.Ninja signaling (direct raw WebSocket access to VDO.Ninja handshake servers is prohibited by upstream policy).
   - Delegate any `firestore.rules` updates to the `firestore-rules-author` subagent.
-  - Keep XREAL Aura's central 60% FOV clear (`#000000` alpha-`0` surround) in all Visor slots and flag frozen WebRTC frames within `500 ms`.
+  - Keep XREAL Aura's central 60% FOV clear (`#000000` alpha-`0` surround) in all Visor slots, auto-enter WebXR (`immersive-ar` primary, `immersive-vr` fallback) synchronously inside the user gesture when accepting stream setup (`Connect & Enter XR`) without forcing `hand-tracking` into `requiredFeatures`, and flag frozen WebRTC frames within `500 ms`.
 - **Never do:**
   - Never use an `<iframe>` for the VDO.Ninja feed (incompatible with WebXR stereo WebGL textures).
   - Never commit `.firebaserc`, `firebase.json`, API keys, or stream passwords to Git or Firestore.

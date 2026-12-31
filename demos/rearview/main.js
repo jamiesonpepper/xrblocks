@@ -2,11 +2,15 @@
  * main.js
  * Unified XR Blocks application controller for Rearview:
  * - Prompts for a VDO.Ninja View Link, Room Link, or bare Stream ID on the
- *   initial screen and ingests remote WebRTC video tracks directly via
- *   `@vdoninja/sdk` (`VDONinjaSDK` with `salt: 'vdo.ninja'`, zero `<iframe>`)
+ *   initial screen (or auto-connects via `?vdo=` URL parameters) and ingests
+ *   remote WebRTC video tracks directly via `@vdoninja/sdk` (`VDONinjaSDK`
+ *   with `salt: 'vdo.ninja'`, zero `<iframe>`)
+ * - Automatically enters WebXR (`immersive-ar` primary for XREAL Aura /
+ *   ChromeXR, `immersive-vr` fallback) synchronously inside the user gesture
+ *   when accepting the stream setup, while surfacing explicit `Enter XR`
+ *   controls in the top bar, prompt, and floating XR Blocks pill
  * - Syncs selectable Window Position, optical mirror preferences, and
- *   password-stripped `vdoNinjaLink` per Google UID in Cloud Firestore (with
- *   instant unauthenticated `localStorage` guest fallback)
+ *   password-stripped `vdoNinjaLink` per Google UID in Cloud Firestore
  * - Runs a 500ms frozen-frame safety watchdog across XREAL Aura (ChromeXR),
  *   WebXR passthrough headsets, and desktop browsers
  */
@@ -17,23 +21,28 @@ import {
   AuthPreferencesService,
   ROTATION_DEGREES,
   WINDOW_POSITIONS,
-} from './services/auth-preferences.js?v=5';
+} from './services/auth-preferences.js?v=6';
 import {
   StreamHealthMonitor,
   StreamHealthState,
-} from './services/stream-health-monitor.js?v=5';
+} from './services/stream-health-monitor.js?v=6';
 import {
   VdoNinjaStreamManager,
   extractVdoLaunchParams,
   parseVdoNinjaInput,
-} from './services/vdo-ninja-manager.js?v=5';
-import {RearviewSpatialHud} from './xr/rearview-hud.js?v=5';
+} from './services/vdo-ninja-manager.js?v=6';
+import {
+  XrSessionBridge,
+  configureXrBlocksOptions,
+} from './services/xr-session-bridge.js?v=6';
+import {RearviewSpatialHud} from './xr/rearview-hud.js?v=6';
 
 const els = {
   video: document.getElementById('rearview-video-source'),
   srUrgent: document.getElementById('sr-urgent'),
   srPolite: document.getElementById('sr-polite'),
   healthBadge: document.getElementById('health-badge'),
+  enterXrBtn: document.getElementById('enter-xr-btn'),
   changeLinkBtn: document.getElementById('change-link-btn'),
   quickPositionSelect: document.getElementById('quick-position-select'),
   quickMirrorBtn: document.getElementById('quick-mirror-btn'),
@@ -50,6 +59,7 @@ const els = {
   toggleInitialPwdBtn: document.getElementById('toggle-initial-pwd-btn'),
   initialPositionSelect: document.getElementById('initial-position-select'),
   initialConnectBtn: document.getElementById('initial-connect-btn'),
+  initialEnterXrBtn: document.getElementById('initial-enter-xr-btn'),
   initialDismissBtn: document.getElementById('initial-dismiss-btn'),
   initialGoogleSigninBtn: document.getElementById('initial-google-signin-btn'),
   initialUserChip: document.getElementById('initial-user-chip'),
@@ -61,6 +71,7 @@ const els = {
 
   // Settings & Cloud Sync Dialog
   settingsDialog: document.getElementById('settings-dialog'),
+  dialogEnterXrBtn: document.getElementById('dialog-enter-xr-btn'),
   closeSettingsBtn: document.getElementById('close-settings-btn'),
   syncStatusChip: document.getElementById('sync-status-chip'),
   unauthPanel: document.getElementById('unauth-panel'),
@@ -78,6 +89,7 @@ const els = {
   dialogVdoError: document.getElementById('dialog-vdo-error'),
   dialogVdoErrorText: document.getElementById('dialog-vdo-error-text'),
   dialogVdoPassword: document.getElementById('dialog-vdo-password'),
+  dialogConnectVdoBtn: document.getElementById('dialog-connect-vdo-btn'),
   streamSelect: document.getElementById('stream-select'),
   streamInspectorList: document.getElementById('stream-inspector-list'),
 
@@ -100,6 +112,10 @@ const vdoManager = new VdoNinjaStreamManager({
   onStateChange: handleVdoManagerState,
 });
 
+const xrBridge = new XrSessionBridge({
+  onStateChange: renderXrSessionState,
+});
+
 const spatialHud = new RearviewSpatialHud({
   onPreferencesChange: (patch) => {
     authPrefs.updatePreferences(patch);
@@ -118,19 +134,38 @@ const spatialHud = new RearviewSpatialHud({
   },
 });
 
-let xrInitialized = false;
+let xrInitPromise = null;
 let lastAnnouncedHealthState = '';
 let userEditedInitialLink = false;
 let boundMediaStream = null;
 let boundStreamId = '';
+let latestVdoDiagnostic = '';
 
-// ---------- Screen Reader & Validation Helpers ----------
+// ---------- Screen Reader, Toast & Validation Helpers ----------
 
 function announce(message, urgent = false) {
   if (!message || els.settingsDialog?.open) return;
   const region = urgent ? els.srUrgent : els.srPolite;
   if (region) {
     region.textContent = message;
+  }
+}
+
+function syncDiagnosticBanner() {
+  if (!els.diagnosticBanner || !els.diagnosticText) return;
+  const msg =
+    (!vdoManager.isShutterEngaged && latestVdoDiagnostic) ||
+    xrBridge.diagnosticMessage ||
+    '';
+
+  if (msg) {
+    els.diagnosticBanner.hidden = false;
+    els.diagnosticText.textContent = msg;
+    if (els.retryStreamBtn) {
+      els.retryStreamBtn.hidden = !latestVdoDiagnostic;
+    }
+  } else {
+    els.diagnosticBanner.hidden = true;
   }
 }
 
@@ -158,9 +193,90 @@ function setFieldValidationError(inputEl, errorWrapEl, errorTextEl, message) {
   }
 }
 
+// ---------- WebXR Session UI & Entry Controls ----------
+
+function renderXrSessionState(xrState) {
+  document.body.dataset.xrPresenting = String(Boolean(xrState.isPresenting));
+  const modeBadge = xrState.supportedMode === 'immersive-vr' ? 'VR' : 'XR';
+
+  if (els.enterXrBtn) {
+    els.enterXrBtn.dataset.xrAvailable = String(Boolean(xrState.isSupported));
+    if (xrState.isPresenting) {
+      els.enterXrBtn.textContent = `Exit ${modeBadge}`;
+    } else if (xrState.isStarting) {
+      els.enterXrBtn.textContent = `Entering ${modeBadge}...`;
+    } else if (xrState.isSupported) {
+      els.enterXrBtn.textContent = `Enter ${modeBadge}`;
+    } else if (xrState.isChecked) {
+      els.enterXrBtn.textContent = '3D Sim (No XR)';
+    } else {
+      els.enterXrBtn.textContent = 'Enter XR';
+    }
+  }
+
+  if (els.initialConnectBtn) {
+    els.initialConnectBtn.textContent = xrState.isSupported
+      ? `Connect & Enter ${modeBadge}`
+      : 'Connect VDO.Ninja Stream';
+  }
+
+  if (els.dialogConnectVdoBtn) {
+    els.dialogConnectVdoBtn.textContent = xrState.isSupported
+      ? `Connect & Enter ${modeBadge}`
+      : 'Connect / Update';
+  }
+
+  if (els.initialEnterXrBtn) {
+    els.initialEnterXrBtn.hidden = !xrState.isSupported;
+    els.initialEnterXrBtn.textContent = `Enter ${modeBadge} Only`;
+  }
+
+  if (els.dialogEnterXrBtn) {
+    els.dialogEnterXrBtn.hidden = !xrState.isSupported;
+    els.dialogEnterXrBtn.textContent = xrState.isPresenting
+      ? `Exit ${modeBadge}`
+      : `Enter ${modeBadge}`;
+  }
+
+  if (els.initialDismissBtn) {
+    els.initialDismissBtn.textContent = xrState.isSupported
+      ? '2D Setup / Preview'
+      : 'Explore 3D HUD First';
+  }
+
+  syncDiagnosticBanner();
+}
+
+function triggerEnterXr() {
+  return xrBridge.enterXr({
+    xrReadyPromise: xrInitPromise || Promise.resolve(),
+    getXrRenderer: () => xb.core?.renderer?.xr,
+    getSessionManager: () => xb.core?.webXRSessionManager,
+  });
+}
+
+async function handleToggleXr() {
+  if (xrBridge.isPresenting) {
+    await xrBridge.exitXr();
+    return;
+  }
+  closeInitialPromptOverlay();
+  if (els.settingsDialog?.open) {
+    els.settingsDialog.close();
+  }
+  const result = await triggerEnterXr();
+  if (!result.started && xrBridge.diagnosticMessage) {
+    announce(xrBridge.diagnosticMessage, true);
+  }
+}
+
 // ---------- Initial Prompt Overlay & Dialog Controls ----------
 
 async function exitImmersiveSessionIfNeeded() {
+  if (xrBridge.isPresenting) {
+    await xrBridge.exitXr();
+    return;
+  }
   const activeSession = xb.core?.renderer?.xr?.getSession?.();
   if (activeSession) {
     try {
@@ -182,12 +298,14 @@ async function openInitialPromptOverlay() {
     els.initialVdoLink.value = savedLink;
   }
   els.initialPromptOverlay.hidden = false;
+  document.body.dataset.promptOpen = 'true';
   els.initialVdoLink?.focus();
 }
 
 function closeInitialPromptOverlay() {
   if (!els.initialPromptOverlay) return;
   els.initialPromptOverlay.hidden = true;
+  document.body.dataset.promptOpen = 'false';
 }
 
 function setupDialogControls() {
@@ -462,14 +580,8 @@ function handleVdoManagerState(vdoState) {
     }
   }
 
-  if (els.diagnosticBanner && els.diagnosticText) {
-    if (vdoState.diagnosticMessage && !vdoState.isShutterEngaged) {
-      els.diagnosticBanner.hidden = false;
-      els.diagnosticText.textContent = vdoState.diagnosticMessage;
-    } else {
-      els.diagnosticBanner.hidden = true;
-    }
-  }
+  latestVdoDiagnostic = vdoState.diagnosticMessage || '';
+  syncDiagnosticBanner();
 }
 
 async function connectVdoFromForm({
@@ -482,6 +594,7 @@ async function connectVdoFromForm({
   submitBtn,
   closeOverlayOnStart = false,
   closeDialogOnStart = false,
+  autoEnterXr = false,
 }) {
   let parsed;
   try {
@@ -513,9 +626,20 @@ async function connectVdoFromForm({
     els.settingsDialog.close();
   }
 
+  // Trigger WebXR session request synchronously inside the user submit/click
+  // gesture BEFORE awaiting WebSocket signaling so transient user activation
+  // in ChromeXR / WebXR browsers never expires.
+  const xrLaunchPromise =
+    autoEnterXr && xrBridge.isSupported && !xrBridge.isPresenting
+      ? triggerEnterXr()
+      : Promise.resolve(null);
+
   if (submitBtn) submitBtn.disabled = true;
   try {
-    await vdoManager.connectFromInput(rawLink, password);
+    await Promise.all([
+      vdoManager.connectFromInput(rawLink, password),
+      xrLaunchPromise,
+    ]);
     const targetDesc = parsed.streamIds.length
       ? parsed.streamIds.join(', ')
       : `room ${parsed.room}`;
@@ -641,41 +765,28 @@ function startHealthWatchdogLoop() {
 
 // ---------- Unified XR Blocks Initialization ----------
 
-async function initXRBlocks() {
-  if (xrInitialized) return;
-  try {
-    const options = new xb.Options();
-    if (options.reticles) options.reticles.enabled = false;
-    if (options.controllers) options.controllers.enabled = true;
-    if (options.hands) options.hands.enabled = true;
-    if (options.simulator?.modeIndicator) {
-      options.simulator.modeIndicator.enabled = false;
-    }
-    if (options.simulator?.instructions) {
-      options.simulator.instructions.enabled = false;
-    }
-    if (options.simulator?.handPosePanel) {
-      options.simulator.handPosePanel.enabled = false;
-    }
+function initXRBlocks() {
+  if (xrInitPromise) return xrInitPromise;
 
-    xb.add(spatialHud);
-    await xb.init(options);
-    xrInitialized = true;
+  xrInitPromise = (async () => {
+    try {
+      const supportedMode = await xrBridge.detectSupport();
+      const options = configureXrBlocksOptions(new xb.Options(), supportedMode);
 
-    spatialHud.attachPointerEvents();
+      xb.add(spatialHud);
+      await xb.init(options);
 
-    const xrManager = xb.core?.renderer?.xr;
-    if (xrManager) {
-      xrManager.addEventListener('sessionstart', () => {
-        document.body.dataset.xrPresenting = 'true';
-      });
-      xrManager.addEventListener('sessionend', () => {
-        document.body.dataset.xrPresenting = 'false';
-      });
+      spatialHud.attachPointerEvents();
+      xrBridge.attachRenderer(
+        xb.core?.renderer?.xr,
+        xb.core?.webXRSessionManager
+      );
+    } catch (err) {
+      console.warn('[Rearview] XR Blocks init warning:', err);
     }
-  } catch (err) {
-    console.warn('[Rearview] XR Blocks init warning:', err);
-  }
+  })();
+
+  return xrInitPromise;
 }
 
 // ---------- UI & Keyboard Event Bindings ----------
@@ -726,6 +837,10 @@ function bindUiEvents() {
     els.dialogVdoErrorText
   );
 
+  els.enterXrBtn?.addEventListener('click', () => handleToggleXr());
+  els.initialEnterXrBtn?.addEventListener('click', () => handleToggleXr());
+  els.dialogEnterXrBtn?.addEventListener('click', () => handleToggleXr());
+
   els.initialVdoForm?.addEventListener('submit', async (e) => {
     e.preventDefault();
     await connectVdoFromForm({
@@ -737,6 +852,7 @@ function bindUiEvents() {
       errorTextEl: els.initialVdoErrorText,
       submitBtn: els.initialConnectBtn,
       closeOverlayOnStart: true,
+      autoEnterXr: true,
     });
   });
 
@@ -748,8 +864,10 @@ function bindUiEvents() {
       inputEl: els.dialogVdoLink,
       errorWrapEl: els.dialogVdoError,
       errorTextEl: els.dialogVdoErrorText,
+      submitBtn: els.dialogConnectVdoBtn,
       closeOverlayOnStart: true,
       closeDialogOnStart: true,
+      autoEnterXr: true,
     });
   });
 
@@ -868,7 +986,9 @@ function bindUiEvents() {
     }
 
     const key = e.key.toLowerCase();
-    if (key === 'm') {
+    if (key === 'x') {
+      handleToggleXr();
+    } else if (key === 'm') {
       spatialHud.setMenuExpanded(!spatialHud.menuExpanded);
     } else if (key === 'f') {
       const cur = authPrefs.getPreferences().mirrorHorizontal;
@@ -949,9 +1069,11 @@ document.addEventListener('DOMContentLoaded', async () => {
   bindUiEvents();
   hydrateDomFromPreferences(authPrefs.getPreferences());
 
+  // Kick off WebXR capability detection immediately
+  xrBridge.detectSupport();
+
   const autoLaunch = processLaunchUrlParams();
   if (!autoLaunch && !els.initialPromptOverlay?.hidden) {
-    // Prompt for the VDO.Ninja link immediately on the initial screen
     els.initialVdoLink?.focus();
   }
 

@@ -281,6 +281,21 @@ export class RearviewSpatialHud extends xb.Script {
     return Boolean(this.preferences.calmVisuals || this.osReducedMotion);
   }
 
+  _getActiveCamera() {
+    try {
+      const xrManager = xb.core?.renderer?.xr;
+      if (
+        xrManager?.isPresenting &&
+        typeof xrManager.getCamera === 'function'
+      ) {
+        return xrManager.getCamera();
+      }
+      return xb.core?.camera || null;
+    } catch {
+      return null;
+    }
+  }
+
   _registerButton(opts) {
     const btn = new GlimmerButton3D(opts);
     opts.parent.add(btn.mesh);
@@ -553,7 +568,7 @@ export class RearviewSpatialHud extends xb.Script {
 
   selectWindowPosition(windowPosition) {
     if (windowPosition === 'world-pin') {
-      const cam = xb.core?.camera;
+      const cam = this._getActiveCamera();
       if (cam) {
         // Anchor in 6DoF room space slightly ahead-upper-right of current viewer pose
         const worldPos = new THREE.Vector3(0.28, 0.16, -1.15);
@@ -632,7 +647,7 @@ export class RearviewSpatialHud extends xb.Script {
           y: 0.1,
           z: -1.1,
         };
-        const cam = xb.core?.camera;
+        const cam = this._getActiveCamera();
         const baseY = cam ? cam.position.y : 1.55;
         this.worldPinGroup.position.set(off.x, baseY + off.y, off.z);
         this._worldAnchorInitialized = true;
@@ -804,7 +819,7 @@ export class RearviewSpatialHud extends xb.Script {
   }
 
   update() {
-    const cam = xb.core?.camera;
+    const cam = this._getActiveCamera();
     if (!cam) return;
 
     this._ensureTransparentBackground();

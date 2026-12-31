@@ -15,9 +15,11 @@ Feature: Initial Screen VDO.Ninja Link Prompt and Direct WebRTC Stream Ingest fo
       | PromptElement               | Purpose                                                                                      |
       | VDO.Ninja Link / ID Input   | Accepts a full "https://vdo.ninja/?view=..." link, "?room=..." link, or bare stream ID       |
       | Optional Stream Password    | Allows entering a plaintext stream/room password when the publisher configured encryption    |
-      | Connect VDO.Ninja Stream    | Validates the input, initiates the WebRTC viewer session, and dismisses the initial prompt   |
+      | Connect & Enter XR          | Validates input, starts WebRTC viewer, and immediately enters WebXR inside the user gesture  |
+      | Enter XR Only               | Enters WebXR ("immersive-ar" / "immersive-vr") immediately even before connecting a stream   |
       | Optional Google Sign-In     | Pre-fills and syncs the user's saved "vdoNinjaLink" from Cloud Firestore across devices      |
     And if the user has a previously saved "vdoNinjaLink" (from Cloud Firestore or guest "localStorage"), the input should pre-fill on the initial screen ready for one-tap confirmation
+    And an explicit "Enter XR" button (and XR Blocks' floating ".XRButton" pill) must remain visible whenever WebXR is supported and not currently presenting, without forcing "hand-tracking" into WebXR "requiredFeatures"
 
   Scenario: Passing the VDO.Ninja stream URL or ID directly via a URL query parameter
     Given the user opens Rearview with a VDO.Ninja launch parameter in the page URL:
