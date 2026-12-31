@@ -193,25 +193,10 @@ export function parseTriggerPhrases(rawInput) {
 
   const hasExplicitDelimiters = /[,;\n|]/.test(remainder);
   if (hasExplicitDelimiters) {
-    // Comma/semicolon separated: keep multi-word phrases intact per segment,
-    // and also split pure space-separated name lists if a segment has no stopwords
+    // Comma/semicolon separated: keep each comma-delimited phrase or keyword intact verbatim
     const segments = remainder.split(/[,;\n|]+/);
     for (const seg of segments) {
-      const trimmed = seg.trim().replace(/\s+/g, ' ');
-      if (!trimmed) continue;
-      const words = trimmed.split(' ').filter(Boolean);
-      const hasStopword = words.some((w) =>
-        STANDALONE_STOPWORDS.has(w.toLowerCase())
-      );
-      if (words.length > 1 && !hasStopword) {
-        // E.g. "Jamie, Mom Dad" -> keep phrase AND individual names
-        addPhrase(trimmed);
-        for (const w of words) {
-          if (w.length >= 2) addPhrase(w);
-        }
-      } else {
-        addPhrase(trimmed);
-      }
+      addPhrase(seg);
     }
   } else {
     // Pure space-separated input (no commas)
@@ -220,21 +205,21 @@ export function parseTriggerPhrases(rawInput) {
       STANDALONE_STOPWORDS.has(w.toLowerCase())
     );
     if (words.length >= 2 && words.length <= 4 && hasStopword) {
-      // E.g. "excuse me" or "talk to me" -> keep the full phrase intact!
+      // E.g. "excuse me" or "talk to me" -> keep the full phrase intact
       addPhrase(words.join(' '));
-    }
-    for (const w of words) {
-      const cleanWord = w.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
-      if (
-        cleanWord.length >= 2 &&
-        !STANDALONE_STOPWORDS.has(cleanWord.toLowerCase())
-      ) {
-        addPhrase(cleanWord);
+    } else {
+      for (const w of words) {
+        const cleanWord = w.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
+        if (
+          cleanWord.length >= 2 &&
+          !STANDALONE_STOPWORDS.has(cleanWord.toLowerCase())
+        ) {
+          addPhrase(cleanWord);
+        }
       }
-    }
-    // If all words were filtered (e.g. short tokens), fall back to the full phrase
-    if (!results.length) {
-      addPhrase(words.join(' '));
+      if (!results.length) {
+        addPhrase(words.join(' '));
+      }
     }
   }
 
