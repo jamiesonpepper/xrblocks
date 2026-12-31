@@ -14,9 +14,9 @@ import {
   createDefaultProfile,
   normalizeProfile,
   hasHardOfHearingOptions,
-} from './services/profile-config.js?v=7';
-import { FeedbackEngine } from './services/feedback-engine.js';
-import { GeminiLiveGuardian } from './services/gemini-live-guardian.js?v=7';
+} from './services/profile-config.js?v=8';
+import { FeedbackEngine } from './services/feedback-engine.js?v=8';
+import { GeminiLiveGuardian } from './services/gemini-live-guardian.js?v=8';
 import {
   OPTICS_MODES,
   detectBrowserDeviceProfile,
@@ -24,13 +24,13 @@ import {
   getEffectiveOpticsMode,
   loadSavedOpticsOverride,
   saveOpticsOverride,
-} from './services/device-profile.js?v=7';
+} from './services/device-profile.js?v=8';
 import {
   getInitialVdoNinjaLink,
   saveVdoNinjaLink,
   clearSavedVdoNinjaLink,
-} from './services/vdo-ninja-camera.js?v=7';
-import { AurallisionSpatialHud } from './xr/aurallision-hud.js?v=7';
+} from './services/vdo-ninja-camera.js?v=8';
+import { AurallisionSpatialHud } from './xr/aurallision-hud.js?v=8';
 
 let edgeGlowTimer = null;
 let xrInitialized = false;

@@ -74,6 +74,16 @@ export class FeedbackEngine {
   playPcmChunk(base64Pcm, direction = 'none') {
     if (!this.profile?.outputs?.spokenAudio) return;
 
+    // Ensure local Web Speech API status announcements never talk simultaneously over Gemini Live
+    if (
+      this.activeSources.size === 0 &&
+      typeof window !== 'undefined' &&
+      'speechSynthesis' in window &&
+      window.speechSynthesis.speaking
+    ) {
+      window.speechSynthesis.cancel();
+    }
+
     const ctx = this.ensureAudioContext();
     const binary = atob(base64Pcm);
     const len = binary.length;
@@ -216,11 +226,16 @@ export class FeedbackEngine {
    * or Deaf/HoH "Speak Aloud" quick replies).
    */
   speakLocal(text, { force = false, interrupt = false } = {}) {
-    if (!('speechSynthesis' in window) || !text) return;
+    if (typeof window === 'undefined' || !('speechSynthesis' in window) || !text) {
+      return;
+    }
     if (!force && !this.profile?.outputs?.spokenAudio) return;
 
     if (interrupt) {
-      window.speechSynthesis.cancel();
+      this.flushAudio();
+    } else if (this.activeSources.size > 0) {
+      // Do not layer local OS speech synthesis on top of active Gemini Live voice playback
+      return;
     }
     const utterance = new SpeechSynthesisUtterance(text);
     utterance.rate = Math.min(1.8, Math.max(0.75, Number(this.profile?.speechRate || 1.0)));

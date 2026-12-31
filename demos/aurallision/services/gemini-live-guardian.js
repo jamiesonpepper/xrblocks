@@ -80,6 +80,7 @@ export class GeminiLiveGuardian {
     this.status = 'idle'; // idle | connecting | active | paused | offline | error
     this.isPaused = false;
     this.shouldRun = false;
+    this._runGeneration = 0;
 
     // Media streams (always offscreen — never displayed visually to the viewport)
     this.micStream = null;
@@ -217,6 +218,7 @@ export class GeminiLiveGuardian {
 
     await this.stop();
 
+    const gen = ++this._runGeneration;
     this.apiKey = apiKey.trim();
     this.profile = normalizeProfile(profile);
     this.vdoNinjaLink = String(vdoNinjaLink || '').trim();
@@ -241,6 +243,9 @@ export class GeminiLiveGuardian {
 
     // Request local mic/camera independently (or adopt pre-acquired gesture streams)
     await this._acquireSensors(preAcquiredStreams);
+    if (gen !== this._runGeneration || !this.shouldRun) {
+      return false;
+    }
 
     const xrRawAvailable = Boolean(
       this.profile.sensors.camera && this.getXRCameraFrameSource()
@@ -269,7 +274,7 @@ export class GeminiLiveGuardian {
       return false;
     }
 
-    await this._connectLiveSession();
+    await this._connectLiveSession(gen);
     return this.status === 'active';
   }
 
@@ -417,8 +422,16 @@ export class GeminiLiveGuardian {
     }
   }
 
-  async _connectLiveSession() {
-    if (!this.shouldRun) return;
+  async _connectLiveSession(gen = this._runGeneration) {
+    if (!this.shouldRun || gen !== this._runGeneration) return;
+
+    // Guarantee any prior WebSocket is closed before opening a new live session
+    if (this.session) {
+      try {
+        this.session.close();
+      } catch {}
+      this.session = null;
+    }
 
     this.ai = new GoogleGenAI({
       apiKey: this.apiKey,
@@ -449,13 +462,15 @@ export class GeminiLiveGuardian {
 
     let lastErr = null;
     for (const model of LIVE_MODEL_CANDIDATES) {
+      if (!this.shouldRun || gen !== this._runGeneration) return;
       try {
         this.activeModel = model;
-        this.session = await this.ai.live.connect({
+        const connectedSession = await this.ai.live.connect({
           model,
           config,
           callbacks: {
             onopen: () => {
+              if (gen !== this._runGeneration || !this.shouldRun) return;
               this.reconnectAttempts = 0;
               this._setStatus(
                 this.isPaused ? 'paused' : 'active',
@@ -468,13 +483,18 @@ export class GeminiLiveGuardian {
                 }
               }
             },
-            onmessage: (message) => this._handleServerMessage(message),
+            onmessage: (message) => {
+              if (gen !== this._runGeneration || !this.shouldRun) return;
+              this._handleServerMessage(message);
+            },
             onerror: (err) => {
+              if (gen !== this._runGeneration) return;
               const msg = err?.message || 'Gemini Live connection error';
               console.error('[Guardian] Live error:', msg);
               this._emit('error', { message: this._sanitizeError(msg) });
             },
             onclose: (event) => {
+              if (gen !== this._runGeneration) return;
               const reason = event?.reason || 'Connection closed';
               this.session = null;
               if (this.shouldRun) {
@@ -484,6 +504,15 @@ export class GeminiLiveGuardian {
           },
         });
 
+        // If another start() or stop() occurred while connect() was awaiting, close stale socket immediately
+        if (gen !== this._runGeneration || !this.shouldRun) {
+          try {
+            connectedSession.close();
+          } catch {}
+          return;
+        }
+
+        this.session = connectedSession;
         await this._startSensorPipelines();
         return;
       } catch (err) {
@@ -492,6 +521,7 @@ export class GeminiLiveGuardian {
       }
     }
 
+    if (gen !== this._runGeneration) return;
     const sanitized = this._sanitizeError(lastErr?.message || 'Unable to connect to Gemini Live.');
     this._setStatus('error', sanitized);
     this._emit('error', { message: sanitized });
@@ -760,17 +790,29 @@ export class GeminiLiveGuardian {
       }
     }
 
-    // 3. Handle incoming audio PCM chunks (both top-level `data` and `modelTurn.parts`)
-    if (message?.data) {
-      this.feedback.playPcmChunk(message.data);
-    }
+    // 3. Handle incoming audio PCM chunks ONCE per message.
+    // Note: In `@google/genai`, `message.data` is a computed getter that concatenates
+    // `serverContent.modelTurn.parts[*].inlineData.data` — reading BOTH `message.data`
+    // and `modelTurn.parts` plays every single audio packet twice!
     const parts = message?.serverContent?.modelTurn?.parts;
-    if (Array.isArray(parts)) {
+    let playedFromParts = false;
+    if (Array.isArray(parts) && parts.length > 0) {
       for (const part of parts) {
-        if (part?.inlineData?.data && /audio\/pcm/i.test(part.inlineData.mimeType || 'audio/pcm')) {
+        if (
+          part?.inlineData?.data &&
+          /audio\/pcm/i.test(part.inlineData.mimeType || 'audio/pcm')
+        ) {
           this.feedback.playPcmChunk(part.inlineData.data);
+          playedFromParts = true;
         }
       }
+    } else if (
+      !playedFromParts &&
+      Object.prototype.hasOwnProperty.call(message || {}, 'data') &&
+      typeof message.data === 'string' &&
+      message.data.length > 0
+    ) {
+      this.feedback.playPcmChunk(message.data);
     }
 
     // 4. Handle live input & output transcriptions
@@ -928,19 +970,21 @@ export class GeminiLiveGuardian {
     if (!this.shouldRun) return;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
 
+    const gen = this._runGeneration;
     const delay =
       customDelayMs ??
       Math.min(15000, 1000 * Math.pow(2, Math.min(this.reconnectAttempts, 4)));
     this.reconnectAttempts++;
 
     this.reconnectTimer = setTimeout(async () => {
-      if (!this.shouldRun || this.session) return;
+      if (!this.shouldRun || this.session || gen !== this._runGeneration) return;
       this._setStatus('connecting', 'Reconnecting to Gemini Live...');
-      await this._connectLiveSession();
+      await this._connectLiveSession(gen);
     }, delay);
   }
 
   async stop() {
+    this._runGeneration++;
     this.shouldRun = false;
     this.isPaused = false;
 
