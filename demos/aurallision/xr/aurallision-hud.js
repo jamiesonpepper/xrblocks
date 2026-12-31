@@ -684,6 +684,15 @@ export class AurallisionSpatialHud extends xb.Script {
       this.vdoVideoTexture.minFilter = THREE.LinearFilter;
       this.vdoVideoTexture.magFilter = THREE.LinearFilter;
       this.vdoVideoTexture.generateMipmaps = false;
+      // Override Three.js's pre-srcObject requestVideoFrameCallback no-op so dynamic
+      // WebRTC MediaStream attachments upload every decoded frame reliably in WebXR.
+      const vid = this.vdoVideoEl;
+      const tex = this.vdoVideoTexture;
+      tex.update = function () {
+        if (vid.readyState >= 2) {
+          tex.needsUpdate = true;
+        }
+      };
     }
 
     const videoGeo = new THREE.PlaneGeometry(0.388, 0.204);
@@ -777,8 +786,15 @@ export class AurallisionSpatialHud extends xb.Script {
     }
   }
 
-  setVdoMonitorState({ enabled, streaming, statusText = '' } = {}) {
-    const nextEnabled = Boolean(enabled);
+  setVdoMonitorState({
+    enabled,
+    streaming,
+    statusText = '',
+    xrPresenting = true,
+  } = {}) {
+    // Render the 3D VDO Rear-View Monitor inside immersive WebXR; in 2D mode `#vdo-pip-card`
+    // renders the live `<video>` natively so there is zero double-PiP overlap.
+    const nextEnabled = Boolean(enabled && xrPresenting);
     const nextStreaming = Boolean(streaming);
     const nextText = String(statusText || '');
 

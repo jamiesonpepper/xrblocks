@@ -14,9 +14,10 @@ import {
   createDefaultProfile,
   normalizeProfile,
   hasHardOfHearingOptions,
-} from './services/profile-config.js?v=8';
-import { FeedbackEngine } from './services/feedback-engine.js?v=8';
-import { GeminiLiveGuardian } from './services/gemini-live-guardian.js?v=8';
+  parseTriggerPhrases,
+} from './services/profile-config.js?v=9';
+import { FeedbackEngine } from './services/feedback-engine.js?v=9';
+import { GeminiLiveGuardian } from './services/gemini-live-guardian.js?v=9';
 import {
   OPTICS_MODES,
   detectBrowserDeviceProfile,
@@ -24,13 +25,13 @@ import {
   getEffectiveOpticsMode,
   loadSavedOpticsOverride,
   saveOpticsOverride,
-} from './services/device-profile.js?v=8';
+} from './services/device-profile.js?v=9';
 import {
   getInitialVdoNinjaLink,
   saveVdoNinjaLink,
   clearSavedVdoNinjaLink,
-} from './services/vdo-ninja-camera.js?v=8';
-import { AurallisionSpatialHud } from './xr/aurallision-hud.js?v=8';
+} from './services/vdo-ninja-camera.js?v=9';
+import { AurallisionSpatialHud } from './xr/aurallision-hud.js?v=9';
 
 let edgeGlowTimer = null;
 let xrInitialized = false;
@@ -52,10 +53,15 @@ let opticsOverride = loadSavedOpticsOverride();
 const authVault = new AuthVaultService();
 const feedback = new FeedbackEngine();
 
-// DOM References (Setup Dialog + Offscreen Sensor Videos + Screen Reader Live Regions)
+// DOM References (Setup Dialog + Split VDO Capture/Display Videos + Screen Reader Live Regions)
 const els = {
   video: document.getElementById('camera-feed'),
   vdoVideo: document.getElementById('vdo-camera-feed'),
+  vdoDisplayVideo: document.getElementById('vdo-display-feed'),
+  vdoPipCard: document.getElementById('vdo-pip-card'),
+  vdoPipBadge: document.getElementById('vdo-pip-badge'),
+  vdoPipHint: document.getElementById('vdo-pip-hint'),
+  vdoPipPlaceholder: document.getElementById('vdo-pip-placeholder'),
   setupOverlay: document.getElementById('setup-overlay'),
   detectedDeviceBadge: document.getElementById('detected-device-badge'),
   optOpticsMode: document.getElementById('opt-optics-mode'),
@@ -258,12 +264,13 @@ const guardian = new GeminiLiveGuardian({
   feedbackEngine: feedback,
   videoElement: els.video,
   rearVideoElement: els.vdoVideo,
+  rearDisplayVideoElement: els.vdoDisplayVideo,
   getXRCameraFrameSource: () => xrRawCameraSampler.getLatestCanvas(),
   onEvent: handleGuardianEvent,
 });
 
 const spatialHud = new AurallisionSpatialHud({
-  vdoVideoElement: els.vdoVideo,
+  vdoVideoElement: els.vdoDisplayVideo,
   onQuickDismiss: () => {
     feedback.flushAudio();
     clearEdgeGlows();
@@ -320,7 +327,12 @@ function isWebXRAvailable() {
 function syncVdoVisualMonitorState() {
   const activeLink = (els.vdoNinjaInput?.value || guardian?.vdoNinjaLink || '').trim();
   const hohActive = hasHardOfHearingOptions(currentProfile);
-  const shouldDisplayVdo = Boolean(activeLink && hohActive);
+  const setupOpen = Boolean(els.setupOverlay && !els.setupOverlay.hidden);
+  const isPresenting = Boolean(xb.core?.renderer?.xr?.isPresenting);
+  const guardianActive = Boolean(
+    guardian && guardian.shouldRun && guardian.status !== 'idle'
+  );
+  const shouldDisplayVdo = Boolean(activeLink && hohActive && (guardianActive || !setupOpen));
 
   let statusText = 'Waiting for VDO.Ninja stream...';
   if (vdoRuntimeState.state === 'connecting') {
@@ -331,10 +343,30 @@ function syncVdoVisualMonitorState() {
     statusText = 'VDO.Ninja disconnected';
   }
 
+  const isStreaming = Boolean(vdoRuntimeState.isStreaming);
+
+  // 1. 2D / Non-immersive PiP Monitor (shows split #vdo-display-feed directly when outside WebXR)
+  if (els.vdoPipCard) {
+    const show2dPip = Boolean(shouldDisplayVdo && !isPresenting && !setupOpen);
+    els.vdoPipCard.classList.toggle('vdo-pip-hidden', !show2dPip);
+    if (!show2dPip) {
+      els.vdoPipCard.classList.remove('zoomed');
+    }
+    if (els.vdoPipBadge) {
+      els.vdoPipBadge.textContent = isStreaming ? '● REAR VDO LIVE' : '◌ REAR VDO';
+    }
+    if (els.vdoPipPlaceholder) {
+      els.vdoPipPlaceholder.hidden = isStreaming;
+      els.vdoPipPlaceholder.textContent = statusText;
+    }
+  }
+
+  // 2. 3D Spatial HUD Monitor (shows split #vdo-display-feed via VideoTexture inside WebXR)
   spatialHud.setVdoMonitorState({
     enabled: shouldDisplayVdo,
-    streaming: Boolean(vdoRuntimeState.isStreaming),
+    streaming: isStreaming,
     statusText,
+    xrPresenting: isPresenting,
   });
 }
 
@@ -386,6 +418,7 @@ function applyDeviceOpticsState() {
 
   spatialHud.setOpticsMode(effectiveOptics);
   spatialHud.setEnterXRVisible(Boolean(xrReady && !isPresenting));
+  syncVdoVisualMonitorState();
 
   try {
     xb.core?.renderer?.setClearColor?.(0x000000, 0);
@@ -603,10 +636,7 @@ function readProfileFromForm() {
     .filter((btn) => btn.getAttribute('aria-pressed') === 'true')
     .map((btn) => btn.dataset.preset);
 
-  const triggerWords = els.optTriggers.value
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const triggerWords = parseTriggerPhrases(els.optTriggers.value);
 
   return normalizeProfile({
     presets: presets.length ? presets : ['deaf_hoh'],
@@ -759,6 +789,16 @@ function handleGuardianEvent(ev) {
           els.vdoStatusText.textContent =
             'Local camera stays hidden offscreen. If a VDO.Ninja link is provided and any Deaf / Hard of Hearing options are enabled, a live Rear-View VDO monitor appears in your HUD.';
         }
+      }
+      break;
+    }
+
+    case 'vdo_capture_active': {
+      if (els.vdoStatusText) {
+        const showingHud = hasHardOfHearingOptions(currentProfile);
+        els.vdoStatusText.textContent = showingHud
+          ? 'Rear VDO.Ninja stream split active: live in Rear-View HUD + sending rear-camera frames to Gemini Live.'
+          : 'Rear VDO.Ninja stream active: sending rear-camera frames offscreen to Gemini Live.';
       }
       break;
     }
@@ -986,6 +1026,21 @@ if (els.setupXrBtn) {
 if (els.xrModeBtn) {
   els.xrModeBtn.addEventListener('click', () => {
     requestImmersiveXRWithGesture();
+  });
+}
+
+if (els.vdoPipCard) {
+  els.vdoPipCard.addEventListener('click', () => {
+    const zoomed = els.vdoPipCard.classList.toggle('zoomed');
+    if (els.vdoPipHint) {
+      els.vdoPipHint.textContent = zoomed ? 'TAP TO SHRINK' : 'TAP TO ZOOM';
+    }
+  });
+}
+
+if (els.optTriggers) {
+  els.optTriggers.addEventListener('change', () => {
+    applyProfileToVisuals(readProfileFromForm());
   });
 }
 

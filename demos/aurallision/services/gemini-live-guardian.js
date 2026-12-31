@@ -62,12 +62,14 @@ export class GeminiLiveGuardian {
     feedbackEngine,
     videoElement,
     rearVideoElement = null,
+    rearDisplayVideoElement = null,
     getXRCameraFrameSource = null,
     onEvent,
   }) {
     this.feedback = feedbackEngine;
     this.videoEl = videoElement;
     this.rearVideoEl = rearVideoElement;
+    this.rearDisplayVideoEl = rearDisplayVideoElement;
     this.getXRCameraFrameSource = getXRCameraFrameSource || (() => null);
     this.onEvent = onEvent || (() => {});
 
@@ -82,13 +84,15 @@ export class GeminiLiveGuardian {
     this.shouldRun = false;
     this._runGeneration = 0;
 
-    // Media streams (always offscreen — never displayed visually to the viewport)
+    // Media streams (local camera always offscreen; VDO split into capture + display)
     this.micStream = null;
     this.camStream = null;
     this.hasMic = false;
     this.hasCam = false;
     this.hasXrRawCam = false;
     this.hasVdoCam = false;
+    this.vdoFramesSent = 0;
+    this._captureTurn = 0;
     this.vdoNinjaLink = '';
     this.runtimeContext = {
       opticsMode: 'desktop_2d',
@@ -100,25 +104,29 @@ export class GeminiLiveGuardian {
     this.audioNode = null;
     this.micSource = null;
 
-    // Optional VDO.Ninja WebRTC rear-camera receiver
+    // Optional VDO.Ninja WebRTC rear-camera receiver (splits track into capture + display streams)
     this.vdoService = new VdoNinjaCameraService({
-      videoElement: this.rearVideoEl,
+      captureVideoElement: this.rearVideoEl,
+      displayVideoElement: this.rearDisplayVideoEl,
       onStateChange: (st) => this._handleVdoStateChange(st),
     });
 
-    // Adaptive camera capture
+    // Adaptive camera capture (independent motion tracking for front & rear VDO streams)
     this.canvas = document.createElement('canvas');
     this.canvas.width = 640;
     this.canvas.height = 360;
     this.canvasCtx = this.canvas.getContext('2d', { willReadFrequently: true });
     this.prevThumb = null;
+    this.prevRearThumb = null;
     this.frameTimer = null;
     this.boostUntil = 0;
     this.currentFps = 1;
 
-    // Transcripts & alert deduplication
+    // Transcripts, spoken-to trigger phrase matcher & alert deduplication
     this.currentInputText = '';
     this.currentOutputText = '';
+    this._triggeredInCurrentTurn = new Set();
+    this._compiledTriggerMatchers = [];
     this.recentAlerts = new Map();
     this.lastFrameSentAt = 0;
 
@@ -221,7 +229,10 @@ export class GeminiLiveGuardian {
     const gen = ++this._runGeneration;
     this.apiKey = apiKey.trim();
     this.profile = normalizeProfile(profile);
+    this._rebuildTriggerMatchers();
     this.vdoNinjaLink = String(vdoNinjaLink || '').trim();
+    this.vdoFramesSent = 0;
+    this._captureTurn = 0;
     this.feedback.setProfile(this.profile);
     this.shouldRun = true;
     this.isPaused = false;
@@ -610,8 +621,16 @@ export class GeminiLiveGuardian {
     }
   }
 
+  _hasFrontVideoSource() {
+    return Boolean(this.hasCam || this.hasXrRawCam);
+  }
+
+  _hasRearVdoVideoSource() {
+    return Boolean(this.hasVdoCam || this.vdoService.getCaptureDrawable());
+  }
+
   _hasAnyActiveVideoSource() {
-    return Boolean(this.hasCam || this.hasXrRawCam || this.hasVdoCam);
+    return Boolean(this._hasFrontVideoSource() || this._hasRearVdoVideoSource());
   }
 
   _scheduleNextFrame() {
@@ -619,7 +638,11 @@ export class GeminiLiveGuardian {
     if (!this.shouldRun || !this._hasAnyActiveVideoSource()) return;
 
     const boosted = Date.now() < this.boostUntil;
-    const delay = boosted ? BOOSTED_FRAME_INTERVAL_MS : BASELINE_FRAME_INTERVAL_MS;
+    const dualActive = this._hasFrontVideoSource() && this._hasRearVdoVideoSource();
+    // When alternating full 16:9 front + rear frames, double the tick rate so BOTH
+    // front and rear VDO cameras send >= 1 full uncropped frame/sec at baseline (3 fps boosted).
+    const baseDelay = boosted ? BOOSTED_FRAME_INTERVAL_MS : BASELINE_FRAME_INTERVAL_MS;
+    const delay = dualActive ? Math.max(180, Math.round(baseDelay / 2)) : baseDelay;
     this.currentFps = boosted ? 3 : 1;
 
     this.frameTimer = setTimeout(() => {
@@ -683,14 +706,18 @@ export class GeminiLiveGuardian {
       }
     }
 
-    // Resolve optional VDO.Ninja rear-camera source
+    // Resolve optional VDO.Ninja rear-camera capture branch (split stream)
     let rearSource = null;
     let rearW = 0;
     let rearH = 0;
-    if (this.vdoService.isStreaming && this.rearVideoEl && this.rearVideoEl.readyState >= 2) {
-      rearSource = this.rearVideoEl;
-      rearW = this.rearVideoEl.videoWidth || 640;
-      rearH = this.rearVideoEl.videoHeight || 360;
+    const vdoDrawable = this.vdoService.getCaptureDrawable();
+    if (vdoDrawable) {
+      rearSource = vdoDrawable;
+      rearW = vdoDrawable.videoWidth || 640;
+      rearH = vdoDrawable.videoHeight || 360;
+      if (!this.hasVdoCam) {
+        this.hasVdoCam = true;
+      }
     }
 
     if (!frontSource && !rearSource) return;
@@ -699,28 +726,31 @@ export class GeminiLiveGuardian {
     const h = this.canvas.height;
     this.canvasCtx.clearRect(0, 0, w, h);
 
+    // Send full uncropped 16:9 frames for rear VDO analysis (alternating with front when both active)
+    let capturingRear = false;
     if (frontSource && rearSource) {
-      // Composite side-by-side 360-degree view: FRONT (left) + REAR VDO.Ninja (right)
-      const halfW = Math.floor(w / 2);
-      this._drawCoverSource(frontSource, frontW, frontH, 0, 0, halfW - 1, h);
-      this._drawCoverSource(rearSource, rearW, rearH, halfW + 1, 0, w - halfW - 1, h);
-      this.canvasCtx.fillStyle = '#ffffff';
-      this.canvasCtx.fillRect(halfW - 1, 0, 2, h);
-      this._drawFrameBadge('FRONT (AHEAD)', 8, 8);
-      this._drawFrameBadge('REAR (BEHIND)', halfW + 8, 8);
+      capturingRear = this._captureTurn % 2 === 1;
+      this._captureTurn++;
     } else if (rearSource) {
-      this._drawCoverSource(rearSource, rearW, rearH, 0, 0, w, h);
-      this._drawFrameBadge('REAR VIEW (BEHIND USER)', 8, 8);
-    } else {
-      this._drawCoverSource(frontSource, frontW, frontH, 0, 0, w, h);
+      capturingRear = true;
     }
 
-    // Lightweight motion detection across active camera view(s) to boost FPS dynamically
-    if (this._detectMotion()) {
+    if (capturingRear) {
+      this._drawCoverSource(rearSource, rearW, rearH, 0, 0, w, h);
+      this._drawFrameBadge('REAR-FACING CAMERA (BEHIND USER — 6 O\'CLOCK)', 8, 8);
+    } else {
+      this._drawCoverSource(frontSource, frontW, frontH, 0, 0, w, h);
+      if (rearSource) {
+        this._drawFrameBadge('FRONT CAMERA (AHEAD — 12 O\'CLOCK)', 8, 8);
+      }
+    }
+
+    // Lightweight motion detection per stream to dynamically boost FPS when scene changes quickly
+    if (this._detectMotion(capturingRear ? 'rear' : 'front')) {
       this.boostUntil = Date.now() + BOOST_HOLD_MS;
     }
 
-    const dataUrl = this.canvas.toDataURL('image/jpeg', 0.65);
+    const dataUrl = this.canvas.toDataURL('image/jpeg', 0.68);
     const base64 = dataUrl.split(',')[1];
     if (!base64) return;
 
@@ -729,12 +759,18 @@ export class GeminiLiveGuardian {
       this.session.sendRealtimeInput({
         video: { data: base64, mimeType: 'image/jpeg' },
       });
+      if (capturingRear) {
+        this.vdoFramesSent++;
+        if (this.vdoFramesSent === 1) {
+          this._emit('vdo_capture_active', { framesSent: this.vdoFramesSent });
+        }
+      }
     } catch {
       // Ignore transient send errors
     }
   }
 
-  _detectMotion() {
+  _detectMotion(channel = 'front') {
     // Sample sparse grid (16x9) from the drawn canvas for <1ms motion estimation
     const img = this.canvasCtx.getImageData(0, 0, this.canvas.width, this.canvas.height).data;
     const sample = new Uint8Array(144);
@@ -748,16 +784,21 @@ export class GeminiLiveGuardian {
       }
     }
 
+    const prev = channel === 'rear' ? this.prevRearThumb : this.prevThumb;
     let moved = false;
-    if (this.prevThumb) {
+    if (prev) {
       let diffSum = 0;
       for (let i = 0; i < sample.length; i++) {
-        diffSum += Math.abs(sample[i] - this.prevThumb[i]);
+        diffSum += Math.abs(sample[i] - prev[i]);
       }
       const meanDiff = diffSum / sample.length;
       if (meanDiff > 16) moved = true;
     }
-    this.prevThumb = sample;
+    if (channel === 'rear') {
+      this.prevRearThumb = sample;
+    } else {
+      this.prevThumb = sample;
+    }
     return moved;
   }
 
@@ -819,12 +860,14 @@ export class GeminiLiveGuardian {
     const inputTx = message?.serverContent?.inputTranscription?.text;
     if (inputTx) {
       this.currentInputText += inputTx;
+      const trimmedInput = this.currentInputText.trim();
       this._emit('caption', {
         source: 'environment',
-        text: this.currentInputText.trim(),
+        text: trimmedInput,
         partial: true,
       });
-      this._checkHandsFreeCommands(this.currentInputText);
+      this._checkHandsFreeCommands(trimmedInput);
+      this._checkTriggerPhrases(trimmedInput);
     }
 
     const outputTx = message?.serverContent?.outputTranscription?.text;
@@ -838,10 +881,12 @@ export class GeminiLiveGuardian {
     }
 
     if (message?.serverContent?.turnComplete) {
-      if (this.currentInputText.trim()) {
+      const finalInput = this.currentInputText.trim();
+      if (finalInput) {
+        this._checkTriggerPhrases(finalInput);
         this._emit('caption', {
           source: 'environment',
-          text: this.currentInputText.trim(),
+          text: finalInput,
           partial: false,
         });
       }
@@ -854,6 +899,7 @@ export class GeminiLiveGuardian {
       }
       this.currentInputText = '';
       this.currentOutputText = '';
+      this._triggeredInCurrentTurn.clear();
     }
   }
 
@@ -864,8 +910,14 @@ export class GeminiLiveGuardian {
     const headline = String(args.headline || 'Attention Needed').trim();
     const detail = String(args.detail || '').trim();
 
-    // Respect Quiet Shield: suppress Tier 1 and non-urgent chatter, NEVER suppress Tier 3
-    if (this.profile?.quietShield && tier < 3 && category !== 'reassurance') {
+    // Respect Quiet Shield: suppress Tier 1 and non-urgent chatter,
+    // NEVER suppress Tier 3 critical hazards OR personal `trigger_name` spoken-to alerts!
+    if (
+      this.profile?.quietShield &&
+      tier < 3 &&
+      category !== 'reassurance' &&
+      category !== 'trigger_name'
+    ) {
       return;
     }
 
@@ -949,8 +1001,60 @@ export class GeminiLiveGuardian {
     }
   }
 
+  _rebuildTriggerMatchers() {
+    const phrases = Array.isArray(this.profile?.triggerWords)
+      ? this.profile.triggerWords
+      : [];
+    // Sort longest multi-word phrases first so e.g. "excuse me" matches before "excuse"
+    const sorted = [...phrases]
+      .map((p) => String(p || '').trim())
+      .filter(Boolean)
+      .sort((a, b) => b.length - a.length);
+
+    this._compiledTriggerMatchers = sorted.map((phrase) => {
+      const escaped = phrase
+        .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        .replace(/\s+/g, '\\s+');
+      return {
+        phrase,
+        key: phrase.toLowerCase(),
+        regex: new RegExp(`(?:^|[^\\p{L}\\p{N}])(${escaped})(?=$|[^\\p{L}\\p{N}])`, 'iu'),
+      };
+    });
+  }
+
+  /**
+   * Deterministic real-time spoken-to phrase matcher running directly on live
+   * microphone transcriptions so user-defined space- or comma-separated phrases
+   * immediately notify the user when they are being spoken to.
+   */
+  _checkTriggerPhrases(transcript) {
+    if (!transcript || !this._compiledTriggerMatchers.length) return;
+    // Ignore self-directed Aurallision system commands
+    if (/\b(aurallision\s+pause|pause\s+guardian|quiet\s+mode|quiet\s+shield)\b/i.test(transcript)) {
+      return;
+    }
+
+    for (const matcher of this._compiledTriggerMatchers) {
+      if (this._triggeredInCurrentTurn.has(matcher.key)) continue;
+      if (matcher.regex.test(transcript)) {
+        this._triggeredInCurrentTurn.add(matcher.key);
+        const snippet = transcript.length > 72 ? `…${transcript.slice(-71)}` : transcript;
+        this._processStructuredAlert({
+          tier: 2,
+          category: 'trigger_name',
+          direction: 'around',
+          headline: `SPOKEN TO: "${matcher.phrase}"`,
+          detail: snippet,
+        });
+        break;
+      }
+    }
+  }
+
   updateProfile(nextProfile) {
     this.profile = normalizeProfile(nextProfile);
+    this._rebuildTriggerMatchers();
     this.feedback.setProfile(this.profile);
   }
 

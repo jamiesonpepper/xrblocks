@@ -10,7 +10,7 @@
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
     <meta http-equiv="Pragma" content="no-cache" />
     <meta http-equiv="Expires" content="0" />
-    <link rel="stylesheet" href="styles.css?v=8" />
+    <link rel="stylesheet" href="styles.css?v=9" />
     <script>
       window.litDisableBundleWarning = true;
     </script>
@@ -51,7 +51,7 @@
     data-device-optics="desktop_2d"
     data-xr-active="false"
   >
-    <!-- Offscreen Sensor Video Elements (always hidden; strictly feed Gemini Live vision) -->
+    <!-- Offscreen Sensor Capture Video Elements (strictly feed Gemini Live front & rear analysis) -->
     <video
       id="camera-feed"
       class="hidden-sensor-video"
@@ -68,6 +68,28 @@
       muted
       aria-hidden="true"
     ></video>
+
+    <!-- Split VDO.Ninja Visual Display Branch (shown in 2D when HoH options are active; feeds 3D VideoTexture in WebXR) -->
+    <div
+      id="vdo-pip-card"
+      class="vdo-pip-card vdo-pip-hidden"
+      role="region"
+      aria-label="Rear VDO.Ninja Live Camera Stream"
+    >
+      <div class="vdo-pip-header">
+        <span id="vdo-pip-badge">◌ REAR VDO</span>
+        <span id="vdo-pip-hint" class="vdo-pip-hint">TAP TO ZOOM</span>
+      </div>
+      <video
+        id="vdo-display-feed"
+        autoplay
+        playsinline
+        muted
+      ></video>
+      <div id="vdo-pip-placeholder" class="vdo-pip-placeholder">
+        Waiting for VDO.Ninja stream...
+      </div>
+    </div>
 
     <!-- Peripheral Directional Edge Glows -->
     <div id="glow-left" class="edge-glow left" aria-hidden="true"></div>
@@ -357,11 +379,13 @@
           </div>
 
           <div class="field-row" style="margin-top: 10px">
-            <label for="opt-triggers" class="sr-only">Personal trigger words or names</label>
+            <label for="opt-triggers" class="sr-only">
+              Spoken-to trigger keywords or phrases (space or comma separated)
+            </label>
             <input
               id="opt-triggers"
               type="text"
-              placeholder="Personal trigger names/words (comma-separated, e.g., Jamie, Mom)"
+              placeholder="Spoken-to phrases — space or comma separated (e.g., Jamie Mom, &quot;excuse me&quot;)"
             />
           </div>
         </section>
@@ -382,6 +406,6 @@
       </div>
     </div>
 
-    <script type="module" src="main.js?v=8"></script>
+    <script type="module" src="main.js?v=9"></script>
   </body>
 </html>

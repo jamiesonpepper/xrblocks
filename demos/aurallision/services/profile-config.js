@@ -110,6 +110,137 @@ export function createDefaultProfile(presetIds = ['deaf_hoh']) {
   return normalizeProfile(merged);
 }
 
+const STANDALONE_STOPWORDS = new Set([
+  'a',
+  'an',
+  'and',
+  'are',
+  'at',
+  'be',
+  'by',
+  'for',
+  'from',
+  'i',
+  'in',
+  'is',
+  'it',
+  'me',
+  'my',
+  'of',
+  'on',
+  'or',
+  'so',
+  'the',
+  'to',
+  'up',
+  'us',
+  'we',
+]);
+
+/**
+ * Parses a user's personal trigger input into a normalized array of phrases/keywords
+ * (max 20 items, each <= 64 chars to strictly satisfy Firestore security rules).
+ * Supports:
+ * - Comma / semicolon / newline separated phrases: `Jamie, excuse me, hey dad`
+ * - Space-separated keywords: `Jamie Mom Dad` -> `['Jamie', 'Mom', 'Dad']`
+ * - Quoted multi-word phrases mixed with spaces: `"excuse me" Jamie Mom`
+ * - Two-to-four word unquoted phrases like `excuse me` (retains full phrase without
+ *   creating false-positive standalone stopwords like `me`).
+ */
+export function parseTriggerPhrases(rawInput) {
+  if (Array.isArray(rawInput)) {
+    const out = [];
+    const seen = new Set();
+    for (const item of rawInput) {
+      const s = String(item || '').trim().replace(/\s+/g, ' ').slice(0, 64);
+      if (!s) continue;
+      const lower = s.toLowerCase();
+      if (!seen.has(lower)) {
+        seen.add(lower);
+        out.push(s);
+      }
+      if (out.length >= 20) break;
+    }
+    return out;
+  }
+
+  let text = String(rawInput || '').trim();
+  if (!text) return [];
+
+  const results = [];
+  const seen = new Set();
+  const addPhrase = (candidate) => {
+    const cleaned = String(candidate || '')
+      .trim()
+      .replace(/\s+/g, ' ')
+      .slice(0, 64);
+    if (!cleaned || results.length >= 20) return;
+    const key = cleaned.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      results.push(cleaned);
+    }
+  };
+
+  // 1. Extract any explicitly quoted multi-word phrases ("excuse me" or 'hey you')
+  text = text.replace(/"([^"]+)"|'([^']+)'/g, (_match, dq, sq) => {
+    addPhrase(dq || sq);
+    return ' ';
+  });
+
+  const remainder = text.trim();
+  if (!remainder) return results;
+
+  const hasExplicitDelimiters = /[,;\n|]/.test(remainder);
+  if (hasExplicitDelimiters) {
+    // Comma/semicolon separated: keep multi-word phrases intact per segment,
+    // and also split pure space-separated name lists if a segment has no stopwords
+    const segments = remainder.split(/[,;\n|]+/);
+    for (const seg of segments) {
+      const trimmed = seg.trim().replace(/\s+/g, ' ');
+      if (!trimmed) continue;
+      const words = trimmed.split(' ').filter(Boolean);
+      const hasStopword = words.some((w) =>
+        STANDALONE_STOPWORDS.has(w.toLowerCase())
+      );
+      if (words.length > 1 && !hasStopword) {
+        // E.g. "Jamie, Mom Dad" -> keep phrase AND individual names
+        addPhrase(trimmed);
+        for (const w of words) {
+          if (w.length >= 2) addPhrase(w);
+        }
+      } else {
+        addPhrase(trimmed);
+      }
+    }
+  } else {
+    // Pure space-separated input (no commas)
+    const words = remainder.split(/\s+/).filter(Boolean);
+    const hasStopword = words.some((w) =>
+      STANDALONE_STOPWORDS.has(w.toLowerCase())
+    );
+    if (words.length >= 2 && words.length <= 4 && hasStopword) {
+      // E.g. "excuse me" or "talk to me" -> keep the full phrase intact!
+      addPhrase(words.join(' '));
+    }
+    for (const w of words) {
+      const cleanWord = w.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
+      if (
+        cleanWord.length >= 2 &&
+        !STANDALONE_STOPWORDS.has(cleanWord.toLowerCase())
+      ) {
+        addPhrase(cleanWord);
+      }
+    }
+    // If all words were filtered (e.g. short tokens), fall back to the full phrase
+    if (!results.length) {
+      addPhrase(words.join(' '));
+    }
+  }
+
+  return results;
+}
+
 /**
  * Normalizes any profile object to strictly match the Firestore security rules schema
  * for `users/{uid}/settings/profile`.
@@ -122,12 +253,7 @@ export function normalizeProfile(raw = {}) {
         .slice(0, 5)
     : ['deaf_hoh'];
 
-  const triggerWords = Array.isArray(raw.triggerWords)
-    ? raw.triggerWords
-        .map((s) => String(s || '').trim().slice(0, 64))
-        .filter(Boolean)
-        .slice(0, 20)
-    : [];
+  const triggerWords = parseTriggerPhrases(raw.triggerWords ?? []);
 
   const rawRate = Number(raw.speechRate);
   const speechRate = Number.isFinite(rawRate)
@@ -186,27 +312,27 @@ export function buildGuardianSystemInstruction(profile, runtimeContext = {}) {
     .map((id) => PROFILE_PRESETS[id]?.label || id)
     .join(', ');
   const triggers = p.triggerWords.length
-    ? `Personal trigger words/names to highlight immediately (Tier 2): ${p.triggerWords.join(', ')}.`
-    : 'Watch for people calling out "excuse me", "watch out", or addressing the user directly.';
+    ? `SPOKEN-TO TRIGGER PHRASES (HIGH PRIORITY — Tier 2): Listen continuously for any of these names, keywords, or phrases so the user knows immediately when they are being spoken to: ${p.triggerWords.map((w) => `"${w}"`).join(', ')}. Whenever anyone says any of these phrases or addresses the user directly, immediately invoke emit_guardian_alert with tier=2, category="trigger_name", headline="SPOKEN TO: <matched phrase>", and detail summarizing what the speaker said.`
+    : 'Watch for people calling out "excuse me", "watch out", or addressing the user directly, and invoke emit_guardian_alert with tier=2 and category="trigger_name".';
 
   const cameraDirectives = [];
   if (runtimeContext.opticsMode === 'display_glasses') {
     cameraDirectives.push(
-      `- WEARABLE CONTEXT: User is wearing optical see-through display glasses (${runtimeContext.deviceName || 'XREAL Aura'}). They see the physical world directly through clear lenses; camera feeds are hidden and used strictly by you to inform them of hazards, signs, or surroundings.`
+      `- WEARABLE CONTEXT: User is wearing optical see-through display glasses (${runtimeContext.deviceName || 'XREAL Aura'}). They see the physical world directly through clear lenses; local camera feeds are hidden and used strictly by you to inform them of hazards, signs, or surroundings.`
     );
   } else if (runtimeContext.opticsMode === 'passthrough_xr') {
     cameraDirectives.push(
-      `- WEARABLE CONTEXT: User is wearing a passthrough XR headset (${runtimeContext.deviceName || 'Meta Quest / Galaxy XR'}). They see native passthrough; camera feeds are hidden and used strictly by you to inform them.`
+      `- WEARABLE CONTEXT: User is wearing a passthrough XR headset (${runtimeContext.deviceName || 'Meta Quest / Galaxy XR'}). They see native passthrough; local camera feeds are hidden and used strictly by you to inform them.`
     );
   }
 
   if (runtimeContext.hasVdoRearCam && runtimeContext.hasFrontCam) {
     cameraDirectives.push(
-      '- DUAL FRONT + REAR CAMERA TOPOLOGY: Video frames are split side-by-side — the LEFT panel ("FRONT (AHEAD)") shows ahead of the user and the RIGHT panel ("REAR (BEHIND)") shows a VDO.Ninja rear camera facing behind the user. Whenever you detect a person, vehicle, cyclist, or hazard in the REAR panel, report direction="behind" (or "6 o\'clock").'
+      '- DUAL FRONT + REAR CAMERA STREAM: You will receive full 16:9 frames alternating between "FRONT CAMERA (AHEAD — 12 O\'CLOCK)" and "REAR-FACING CAMERA (BEHIND USER — 6 O\'CLOCK)" (streamed via VDO.Ninja). Carefully inspect every REAR-FACING CAMERA frame for approaching people, cyclists, vehicles, or someone trying to get the user\'s attention from behind, and ALWAYS report hazards or activity seen in REAR-FACING CAMERA frames with direction="behind" (or "6 o\'clock").'
     );
   } else if (runtimeContext.hasVdoRearCam) {
     cameraDirectives.push(
-      '- REAR CAMERA TOPOLOGY (VDO.Ninja): Video frames labeled "REAR VIEW (BEHIND USER)" come from a rear-facing VDO.Ninja stream behind the user. Report hazards or approaching people/vehicles seen in these frames with direction="behind" (or "6 o\'clock").'
+      '- REAR-FACING CAMERA STREAM (VDO.Ninja): All incoming video frames labeled "REAR-FACING CAMERA (BEHIND USER — 6 O\'CLOCK)" come from a live VDO.Ninja rear-facing camera showing what is behind the user. Analyze these images continuously as a rear-facing camera and ALWAYS report hazards, approaching people, vehicles, or activity seen in this feed with direction="behind" (or "6 o\'clock").'
     );
   }
 

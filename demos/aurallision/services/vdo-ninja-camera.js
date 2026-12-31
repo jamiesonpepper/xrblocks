@@ -70,7 +70,14 @@ export function parseVdoNinjaInput(input) {
     return null;
   }
 
-  const params = url.searchParams;
+  // Support both standard ?query params and #hash params (e.g. vdo.ninja/#view=...)
+  const searchStr =
+    url.search && url.search.length > 1
+      ? url.search
+      : url.hash && url.hash.length > 1
+        ? `?${url.hash.replace(/^#\/?\??/, '')}`
+        : '';
+  const params = new URLSearchParams(searchStr);
   // Support ?view=, ?v=, or forgive accidental ?push= paste by viewing that stream ID
   const rawView =
     params.get('view') ||
@@ -123,23 +130,55 @@ export function parseVdoNinjaInput(input) {
 }
 
 export class VdoNinjaCameraService {
-  constructor({ videoElement, onStateChange } = {}) {
-    this.videoEl = videoElement || null;
+  constructor({
+    videoElement = null,
+    captureVideoElement = null,
+    displayVideoElement = null,
+    onStateChange,
+  } = {}) {
+    // Branch 1: Dedicated offscreen <video> for capturing JPEG frames sent to Gemini Live
+    this.captureVideoEl = captureVideoElement || videoElement || null;
+    // Branch 2: Dedicated <video> for live visual display (2D PiP & WebXR 3D VideoTexture)
+    this.displayVideoEl = displayVideoElement || null;
+    // Backwards-compatible alias
+    this.videoEl = this.captureVideoEl;
+
     this.onStateChange = onStateChange || (() => {});
     this.vdo = null;
     this.autoStopHandle = null;
-    this.mediaStream = null;
+    this.captureStream = null;
+    this.displayStream = null;
+    this._readinessTimer = null;
     this.state = 'idle'; // idle | connecting | streaming | disconnected | error
     this.activeConfig = null;
   }
 
+  /**
+   * Returns whichever active VDO `<video>` element currently has decoded video frames ready
+   * (`readyState >= 2 && videoWidth > 0`), preferring the dedicated capture branch.
+   */
+  getCaptureDrawable() {
+    if (
+      this.captureVideoEl &&
+      this.captureVideoEl.srcObject &&
+      this.captureVideoEl.readyState >= 2 &&
+      this.captureVideoEl.videoWidth > 0
+    ) {
+      return this.captureVideoEl;
+    }
+    if (
+      this.displayVideoEl &&
+      this.displayVideoEl.srcObject &&
+      this.displayVideoEl.readyState >= 2 &&
+      this.displayVideoEl.videoWidth > 0
+    ) {
+      return this.displayVideoEl;
+    }
+    return null;
+  }
+
   get isStreaming() {
-    return Boolean(
-      this.state === 'streaming' &&
-        this.videoEl &&
-        this.videoEl.srcObject &&
-        this.videoEl.readyState >= 2
-    );
+    return Boolean(this.state === 'streaming' && this.getCaptureDrawable());
   }
 
   _setState(state, detail = '') {
@@ -193,41 +232,102 @@ export class VdoNinjaCameraService {
         const track = detail?.track;
         if (!track || track.kind !== 'video') return;
 
-        if (!this.mediaStream) {
-          this.mediaStream = new MediaStream();
-        }
-        // Replace old video tracks if publisher renegotiates
-        for (const existing of this.mediaStream.getVideoTracks()) {
-          if (existing.id !== track.id) {
-            this.mediaStream.removeTrack(existing);
-          }
-        }
-        this.mediaStream.addTrack(track);
+        // Split (tee) the incoming WebRTC video track into two independent MediaStreams:
+        // 1) captureStream -> offscreen <video> dedicated to Gemini Live rear-camera analysis
+        // 2) displayStream -> visible <video> / WebXR VideoTexture when HoH options are active
+        const captureTrack = track;
+        const displayTrack =
+          this.displayVideoEl &&
+          this.displayVideoEl !== this.captureVideoEl &&
+          typeof track.clone === 'function'
+            ? track.clone()
+            : track;
 
-        track.onended = () => {
+        if (this.captureStream) {
+          this.captureStream.getVideoTracks().forEach((t) => {
+            if (t.id !== captureTrack.id) this.captureStream.removeTrack(t);
+          });
+        } else {
+          this.captureStream = new MediaStream();
+        }
+        if (!this.captureStream.getVideoTracks().some((t) => t.id === captureTrack.id)) {
+          this.captureStream.addTrack(captureTrack);
+        }
+
+        if (this.displayVideoEl && this.displayVideoEl !== this.captureVideoEl) {
+          if (this.displayStream) {
+            this.displayStream.getVideoTracks().forEach((t) => {
+              if (t.id !== displayTrack.id) {
+                this.displayStream.removeTrack(t);
+                try {
+                  t.stop();
+                } catch {}
+              }
+            });
+          } else {
+            this.displayStream = new MediaStream();
+          }
+          if (!this.displayStream.getVideoTracks().some((t) => t.id === displayTrack.id)) {
+            this.displayStream.addTrack(displayTrack);
+          }
+        } else {
+          this.displayStream = this.captureStream;
+        }
+
+        const streamLabel = parsed.streamID || parsed.room || 'VDO.Ninja';
+        const markStreamingWhenDecoded = () => {
+          if (this.vdo !== vdo) return;
+          const drawable = this.getCaptureDrawable();
+          if (drawable) {
+            if (this._readinessTimer) {
+              clearInterval(this._readinessTimer);
+              this._readinessTimer = null;
+            }
+            if (this.state !== 'streaming') {
+              this._setState(
+                'streaming',
+                `Rear VDO.Ninja camera active (${streamLabel})`
+              );
+            }
+          }
+        };
+
+        captureTrack.onended = () => {
           if (this.vdo === vdo) {
             this._setState('disconnected', 'VDO.Ninja rear camera stream ended.');
           }
         };
 
-        if (this.videoEl) {
-          this.videoEl.srcObject = this.mediaStream;
-          this.videoEl.onloadedmetadata = () => {
-            this.videoEl.play().catch(() => {});
-            this._setState(
-              'streaming',
-              `Rear VDO.Ninja camera active (${parsed.streamID || parsed.room})`
-            );
-          };
-          this.videoEl.play().then(() => {
-            if (this.videoEl.readyState >= 2) {
-              this._setState(
-                'streaming',
-                `Rear VDO.Ninja camera active (${parsed.streamID || parsed.room})`
-              );
-            }
-          }).catch(() => {});
+        const bindVideoBranch = (el, stream) => {
+          if (!el || !stream) return;
+          el.muted = true;
+          el.playsInline = true;
+          el.autoplay = true;
+          el.srcObject = stream;
+          el.onloadeddata = markStreamingWhenDecoded;
+          el.onplaying = markStreamingWhenDecoded;
+          el.oncanplay = markStreamingWhenDecoded;
+          el.play()
+            .then(markStreamingWhenDecoded)
+            .catch(() => {});
+        };
+
+        bindVideoBranch(this.captureVideoEl, this.captureStream);
+        if (this.displayVideoEl && this.displayVideoEl !== this.captureVideoEl) {
+          bindVideoBranch(this.displayVideoEl, this.displayStream);
         }
+
+        // Poll briefly until the first WebRTC keyframe finishes decoding (readyState >= 2)
+        if (this._readinessTimer) clearInterval(this._readinessTimer);
+        let checks = 0;
+        this._readinessTimer = setInterval(() => {
+          checks++;
+          markStreamingWhenDecoded();
+          if (this.state === 'streaming' || checks >= 60 || this.vdo !== vdo) {
+            clearInterval(this._readinessTimer);
+            this._readinessTimer = null;
+          }
+        }, 250);
       });
 
       vdo.addEventListener('disconnected', (ev) => {
@@ -288,17 +388,30 @@ export class VdoNinjaCameraService {
       } catch {}
     }
 
-    if (this.mediaStream) {
-      this.mediaStream.getTracks().forEach((t) => {
-        try {
-          t.stop();
-        } catch {}
-      });
-      this.mediaStream = null;
+    if (this._readinessTimer) {
+      clearInterval(this._readinessTimer);
+      this._readinessTimer = null;
     }
 
-    if (this.videoEl) {
-      this.videoEl.srcObject = null;
+    for (const stream of [this.captureStream, this.displayStream]) {
+      if (stream) {
+        stream.getTracks().forEach((t) => {
+          try {
+            t.stop();
+          } catch {}
+        });
+      }
+    }
+    this.captureStream = null;
+    this.displayStream = null;
+
+    for (const el of [this.captureVideoEl, this.displayVideoEl]) {
+      if (el) {
+        el.onloadeddata = null;
+        el.onplaying = null;
+        el.oncanplay = null;
+        el.srcObject = null;
+      }
     }
 
     this.activeConfig = null;
