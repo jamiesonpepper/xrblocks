@@ -106,13 +106,32 @@ export async function detectBrowserDeviceProfile() {
   }
 
   let immersiveArSupported = false;
+  let immersiveVrSupported = false;
   if (typeof navigator !== 'undefined' && navigator.xr?.isSessionSupported) {
     try {
-      immersiveArSupported = Boolean(await navigator.xr.isSessionSupported('immersive-ar'));
+      immersiveArSupported = Boolean(
+        await navigator.xr.isSessionSupported('immersive-ar')
+      );
     } catch {
       immersiveArSupported = false;
     }
+    if (!immersiveArSupported) {
+      try {
+        immersiveVrSupported = Boolean(
+          await navigator.xr.isSessionSupported('immersive-vr')
+        );
+      } catch {
+        immersiveVrSupported = false;
+      }
+    }
   }
+
+  const xrSupported = Boolean(immersiveArSupported || immersiveVrSupported);
+  const preferredSessionMode = immersiveArSupported
+    ? 'immersive-ar'
+    : immersiveVrSupported
+      ? 'immersive-vr'
+      : null;
 
   const combinedIdentity = `${ua} ${model} ${platform}`.trim();
   const hasXrFormFactor = formFactors.some((f) => f.toLowerCase() === 'xr');
@@ -126,29 +145,31 @@ export async function detectBrowserDeviceProfile() {
   if (isGlassesHint) {
     detectedOptics = OPTICS_MODES.DISPLAY_GLASSES;
     deviceName = /xreal|aura/i.test(combinedIdentity)
-      ? 'XREAL Aura (Optical See-Through)'
-      : 'Display Glasses (Optical See-Through)';
+      ? `XREAL Aura (${xrSupported ? 'WebXR Optical' : '2D Optical'})`
+      : `Display Glasses (${xrSupported ? 'WebXR Optical' : '2D Optical'})`;
   } else if (isQuestHint) {
     detectedOptics = OPTICS_MODES.PASSTHROUGH_XR;
-    deviceName = model && /quest/i.test(model)
-      ? `Meta ${model} (Passthrough WebXR)`
-      : 'Meta Quest (Passthrough WebXR)';
+    deviceName =
+      model && /quest/i.test(model)
+        ? `Meta ${model} (${xrSupported ? 'Passthrough WebXR' : '2D Panel'})`
+        : `Meta Quest (${xrSupported ? 'Passthrough WebXR' : '2D Panel'})`;
   } else if (isGalaxyXrHint) {
     detectedOptics = OPTICS_MODES.PASSTHROUGH_XR;
-    deviceName = 'Samsung Galaxy XR (Passthrough WebXR)';
-  } else if (immersiveArSupported || hasXrFormFactor) {
-    // Android XR Chrome on Galaxy XR or XREAL Aura may freeze UA strings;
-    // default to WebXR AR and refine immediately via session.environmentBlendMode on sessionstart.
+    deviceName = `Samsung Galaxy XR (${xrSupported ? 'Passthrough WebXR' : '2D Panel'})`;
+  } else if (xrSupported || hasXrFormFactor) {
     detectedOptics = OPTICS_MODES.PASSTHROUGH_XR;
     deviceName = hasXrFormFactor
       ? 'Android XR / WebXR Device'
-      : 'WebXR AR Capable Device';
+      : `WebXR Capable (${preferredSessionMode || 'XR'})`;
   }
 
   return {
     detectedOptics,
     deviceName,
     immersiveArSupported,
+    immersiveVrSupported,
+    xrSupported,
+    preferredSessionMode,
     hasXrFormFactor,
     model,
     formFactors,

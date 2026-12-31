@@ -162,6 +162,21 @@ export function normalizeProfile(raw = {}) {
 }
 
 /**
+ * Returns true if ANY Deaf / Hard of Hearing option is active on the profile:
+ * - Deaf / HoH preset (`deaf_hoh`) is selected (alone or blended), OR
+ * - Live Captions (`outputs.liveCaptions`) is enabled, OR
+ * - Visual HUD is enabled with Spoken Audio turned off.
+ */
+export function hasHardOfHearingOptions(profile) {
+  if (!profile) return false;
+  const presets = Array.isArray(profile.presets) ? profile.presets : [];
+  if (presets.includes('deaf_hoh')) return true;
+  if (profile.outputs?.liveCaptions) return true;
+  if (profile.outputs?.visualHud && !profile.outputs?.spokenAudio) return true;
+  return false;
+}
+
+/**
  * Builds the Gemini Live system instruction tailored to the user's active profile
  * and connected camera topology (headset/glasses outward camera + optional VDO.Ninja rear camera).
  */

@@ -13,9 +13,10 @@ import { AuthVaultService } from './services/auth-vault.js';
 import {
   createDefaultProfile,
   normalizeProfile,
-} from './services/profile-config.js?v=5';
+  hasHardOfHearingOptions,
+} from './services/profile-config.js?v=7';
 import { FeedbackEngine } from './services/feedback-engine.js';
-import { GeminiLiveGuardian } from './services/gemini-live-guardian.js?v=5';
+import { GeminiLiveGuardian } from './services/gemini-live-guardian.js?v=7';
 import {
   OPTICS_MODES,
   detectBrowserDeviceProfile,
@@ -23,22 +24,26 @@ import {
   getEffectiveOpticsMode,
   loadSavedOpticsOverride,
   saveOpticsOverride,
-} from './services/device-profile.js?v=5';
+} from './services/device-profile.js?v=7';
 import {
   getInitialVdoNinjaLink,
   saveVdoNinjaLink,
   clearSavedVdoNinjaLink,
-} from './services/vdo-ninja-camera.js?v=5';
-import { AurallisionSpatialHud } from './xr/aurallision-hud.js?v=6';
+} from './services/vdo-ninja-camera.js?v=7';
+import { AurallisionSpatialHud } from './xr/aurallision-hud.js?v=7';
 
 let edgeGlowTimer = null;
 let xrInitialized = false;
 let xrInitPromise = null;
 let currentProfile = createDefaultProfile(['deaf_hoh']);
+let vdoRuntimeState = { state: 'idle', detail: '', isStreaming: false };
 let deviceProfile = {
   detectedOptics: OPTICS_MODES.DESKTOP_2D,
   deviceName: 'Detecting...',
   immersiveArSupported: false,
+  immersiveVrSupported: false,
+  xrSupported: false,
+  preferredSessionMode: null,
   blendMode: null,
 };
 let opticsOverride = loadSavedOpticsOverride();
@@ -54,6 +59,8 @@ const els = {
   setupOverlay: document.getElementById('setup-overlay'),
   detectedDeviceBadge: document.getElementById('detected-device-badge'),
   optOpticsMode: document.getElementById('opt-optics-mode'),
+  setupXrBtn: document.getElementById('setup-xr-btn'),
+  xrModeBtn: document.getElementById('xr-mode-btn'),
   vdoNinjaInput: document.getElementById('vdo-ninja-input'),
   clearVdoBtn: document.getElementById('clear-vdo-btn'),
   vdoStatusText: document.getElementById('vdo-status-text'),
@@ -256,6 +263,7 @@ const guardian = new GeminiLiveGuardian({
 });
 
 const spatialHud = new AurallisionSpatialHud({
+  vdoVideoElement: els.vdoVideo,
   onQuickDismiss: () => {
     feedback.flushAudio();
     clearEdgeGlows();
@@ -274,6 +282,7 @@ const spatialHud = new AurallisionSpatialHud({
     }
     hydrateProfileForm(currentProfile);
     els.setupOverlay.hidden = false;
+    applyDeviceOpticsState();
   },
   onQuickPrompt: (prompt) => {
     guardian.sendTextPrompt(prompt);
@@ -293,15 +302,47 @@ const spatialHud = new AurallisionSpatialHud({
     els.xrKeyboardBridge.focus({ preventScroll: true });
   },
   onEnterXR: () => {
-    triggerImmersiveXRSyncOrAsync();
+    requestImmersiveXRWithGesture();
   },
 });
 
-// ---------- Device Optics & Unified XR Blocks Initialization ----------
+// ---------- Device Optics, VDO HoH Monitor & Unified XR Blocks Initialization ----------
+
+function isWebXRAvailable() {
+  return Boolean(
+    deviceProfile.xrSupported ||
+      deviceProfile.immersiveArSupported ||
+      deviceProfile.immersiveVrSupported ||
+      xb.core?.webXRSessionManager?.isXRSupported?.()
+  );
+}
+
+function syncVdoVisualMonitorState() {
+  const activeLink = (els.vdoNinjaInput?.value || guardian?.vdoNinjaLink || '').trim();
+  const hohActive = hasHardOfHearingOptions(currentProfile);
+  const shouldDisplayVdo = Boolean(activeLink && hohActive);
+
+  let statusText = 'Waiting for VDO.Ninja stream...';
+  if (vdoRuntimeState.state === 'connecting') {
+    statusText = 'Connecting VDO.Ninja...';
+  } else if (vdoRuntimeState.state === 'error') {
+    statusText = 'VDO.Ninja link error';
+  } else if (vdoRuntimeState.state === 'disconnected') {
+    statusText = 'VDO.Ninja disconnected';
+  }
+
+  spatialHud.setVdoMonitorState({
+    enabled: shouldDisplayVdo,
+    streaming: Boolean(vdoRuntimeState.isStreaming),
+    statusText,
+  });
+}
 
 function applyDeviceOpticsState() {
   const effectiveOptics = getEffectiveOpticsMode(deviceProfile, opticsOverride);
   const isPresenting = Boolean(xb.core?.renderer?.xr?.isPresenting);
+  const xrReady = isWebXRAvailable();
+  const setupOpen = Boolean(els.setupOverlay && !els.setupOverlay.hidden);
 
   document.body.dataset.deviceOptics = effectiveOptics;
   document.body.dataset.xrActive = String(isPresenting);
@@ -320,10 +361,31 @@ function applyDeviceOpticsState() {
     els.detectedDeviceBadge.textContent = modeTag;
   }
 
+  if (els.setupXrBtn) {
+    if (isPresenting) {
+      els.setupXrBtn.disabled = false;
+      els.setupXrBtn.textContent = 'XR Session Active';
+    } else if (xrReady) {
+      els.setupXrBtn.disabled = false;
+      els.setupXrBtn.textContent = 'Enter XR Mode';
+    } else {
+      els.setupXrBtn.disabled = true;
+      els.setupXrBtn.textContent = 'WebXR Unavailable (2D Mode)';
+    }
+  }
+
+  if (els.launchBtn) {
+    els.launchBtn.textContent = xrReady
+      ? 'Activate & Enter XR'
+      : 'Activate Aurallision Guardian';
+  }
+
+  if (els.xrModeBtn) {
+    els.xrModeBtn.hidden = Boolean(!xrReady || isPresenting || setupOpen);
+  }
+
   spatialHud.setOpticsMode(effectiveOptics);
-  spatialHud.setEnterXRVisible(
-    Boolean(deviceProfile.immersiveArSupported && !isPresenting)
-  );
+  spatialHud.setEnterXRVisible(Boolean(xrReady && !isPresenting));
 
   try {
     xb.core?.renderer?.setClearColor?.(0x000000, 0);
@@ -339,10 +401,11 @@ async function initXRBlocks() {
   xrInitPromise = (async () => {
     try {
       const options = new xb.Options();
-      // Disable default 2D "Enter XR" splash & virtual 3D Living Room Simulator:
-      // Activate jumps straight into WebXR, and non-XR/glasses viewports must never render a fake room.
+      // Suppress default full-page XR splash & virtual 3D Living Room Simulator;
+      // we provide explicit Jetpack Glimmer "Enter XR Mode" buttons + direct-to-XR launch.
       if (options.xrButton) options.xrButton.enabled = false;
       options.enableSimulator = false;
+      options.fallbackToVR = true;
       if (options.simulator) {
         options.simulator.scenePath = null;
         options.simulator.scenePlanesPath = null;
@@ -356,8 +419,12 @@ async function initXRBlocks() {
           options.simulator.handPosePanel.enabled = false;
         }
       }
-      if (options.reticles) options.reticles.enabled = false;
-      if (options.controllers) options.controllers.enabled = true;
+      // Keep pointing rays and reticles enabled so XR hands/controllers can aim cleanly
+      if (options.reticles) options.reticles.enabled = true;
+      if (options.controllers) {
+        options.controllers.enabled = true;
+        options.controllers.visualizeRays = true;
+      }
       if (options.hands) options.hands.enabled = true;
 
       xb.add(spatialHud);
@@ -366,7 +433,8 @@ async function initXRBlocks() {
       xrInitialized = true;
 
       // Request optional WebXR Raw Camera Access (`camera-access`) for Galaxy XR & XREAL Aura
-      const sessionOpts = xb.core?.webXRSessionManager?.getSessionOptions?.();
+      const sessionMgr = xb.core?.webXRSessionManager;
+      const sessionOpts = sessionMgr?.getSessionOptions?.();
       if (sessionOpts) {
         const optFeatures = Array.isArray(sessionOpts.optionalFeatures)
           ? sessionOpts.optionalFeatures
@@ -378,6 +446,28 @@ async function initXRBlocks() {
           optFeatures.push('hand-tracking');
         }
         sessionOpts.optionalFeatures = optFeatures;
+      }
+
+      if (sessionMgr) {
+        if (sessionMgr.isXRSupported?.()) {
+          deviceProfile.xrSupported = true;
+        }
+        sessionMgr.addEventListener?.('ready', () => {
+          deviceProfile.xrSupported = true;
+          applyDeviceOpticsState();
+        });
+        sessionMgr.addEventListener?.('unsupported', () => {
+          applyDeviceOpticsState();
+        });
+        sessionMgr.addEventListener?.('sessionerror', (ev) => {
+          const msg = ev?.error?.message || 'Could not start WebXR session.';
+          console.warn('[Aurallision] WebXR sessionerror:', ev?.error || msg);
+          setSetupFeedback(
+            `WebXR notice: ${msg} Tap "Enter XR Mode" once permissions are granted.`,
+            false
+          );
+          applyDeviceOpticsState();
+        });
       }
 
       xb.core?.renderer?.setClearColor?.(0x000000, 0);
@@ -412,37 +502,59 @@ async function initXRBlocks() {
 }
 
 /**
- * Launches straight into an `immersive-ar` WebXR session on supported hardware
- * (Meta Quest 3/3S, Samsung Galaxy XR, XREAL Aura).
- * Kept synchronous on the fast path (`sessionMgr.startSession()`) so `navigator.xr.requestSession`
- * executes in the exact same tick as the user's click/tap gesture.
+ * Requests an immersive WebXR session synchronously on tick 0 of the user's click/tap
+ * gesture, and waits for `sessionstart` (or `sessionerror`) before resolving so subsequent
+ * `getUserMedia` calls never collide with or cancel the browser's XR transition.
  */
-function triggerImmersiveXRSyncOrAsync() {
+function requestImmersiveXRWithGesture() {
   if (xb.core?.renderer?.xr?.isPresenting) return Promise.resolve(true);
 
   const sessionMgr = xb.core?.webXRSessionManager;
   if (sessionMgr?.isXRSupported?.()) {
-    try {
-      sessionMgr.startSession();
-      return Promise.resolve(true);
-    } catch (err) {
-      console.warn('[Aurallision] webXRSessionManager.startSession fallback:', err);
-    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (ok) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        sessionMgr.removeEventListener?.('sessionstart', onStart);
+        sessionMgr.removeEventListener?.('sessionerror', onErr);
+        applyDeviceOpticsState();
+        resolve(ok);
+      };
+      const onStart = () => finish(true);
+      const onErr = () => finish(false);
+      const timer = setTimeout(
+        () => finish(Boolean(xb.core?.renderer?.xr?.isPresenting)),
+        6000
+      );
+
+      sessionMgr.addEventListener?.('sessionstart', onStart);
+      sessionMgr.addEventListener?.('sessionerror', onErr);
+
+      try {
+        sessionMgr.startSession();
+      } catch (err) {
+        console.warn('[Aurallision] startSession warning:', err);
+        finish(false);
+      }
+    });
   }
 
-  if (
-    (deviceProfile.immersiveArSupported || sessionMgr?.isXRSupported?.() === undefined) &&
-    navigator.xr?.requestSession &&
-    xb.core?.renderer?.xr
-  ) {
+  if (navigator.xr?.requestSession && xb.core?.renderer?.xr) {
+    const mode = deviceProfile.preferredSessionMode || 'immersive-ar';
     return navigator.xr
-      .requestSession('immersive-ar', {
+      .requestSession(mode, {
         optionalFeatures: ['local-floor', 'hand-tracking', 'camera-access'],
       })
       .then((session) => xb.core.renderer.xr.setSession(session))
-      .then(() => true)
+      .then(() => {
+        applyDeviceOpticsState();
+        return true;
+      })
       .catch((err) => {
         console.warn('[Aurallision] Direct WebXR requestSession warning:', err?.message || err);
+        applyDeviceOpticsState();
         return false;
       });
   }
@@ -460,6 +572,7 @@ function applyProfileToVisuals(profile) {
   feedback.setProfile(currentProfile);
   spatialHud.setProfile(currentProfile);
   guardian.updateProfile(currentProfile);
+  syncVdoVisualMonitorState();
 }
 
 function hydrateProfileForm(profile) {
@@ -625,16 +738,26 @@ function handleGuardianEvent(ev) {
     }
 
     case 'vdo_status': {
+      vdoRuntimeState = {
+        state: ev.state || 'idle',
+        detail: ev.detail || '',
+        isStreaming: Boolean(ev.isStreaming || ev.state === 'streaming'),
+      };
+      syncVdoVisualMonitorState();
+
       if (els.vdoStatusText) {
+        const showingHud = hasHardOfHearingOptions(currentProfile);
         if (ev.state === 'streaming') {
-          els.vdoStatusText.textContent = `Connected: ${ev.detail} (hidden offscreen — informing Gemini Live).`;
+          els.vdoStatusText.textContent = showingHud
+            ? `Connected: ${ev.detail} (live in Rear-View HUD + informing Gemini Live).`
+            : `Connected: ${ev.detail} (hidden offscreen — informing Gemini Live).`;
         } else if (ev.state === 'connecting') {
           els.vdoStatusText.textContent = ev.detail;
         } else if (ev.state === 'error' || ev.state === 'disconnected') {
           els.vdoStatusText.textContent = ev.detail;
         } else {
           els.vdoStatusText.textContent =
-            'Camera views stay hidden offscreen so passthrough and display glasses show the real world clearly while cameras inform Gemini Live.';
+            'Local camera stays hidden offscreen. If a VDO.Ninja link is provided and any Deaf / Hard of Hearing options are enabled, a live Rear-View VDO monitor appears in your HUD.';
         }
       }
       break;
@@ -673,6 +796,9 @@ authVault.onChange(async (state) => {
     els.closeSetupBtn.hidden = true;
     els.launchBtn.disabled = true;
     els.geminiKeyInput.value = '';
+    vdoRuntimeState = { state: 'idle', detail: '', isStreaming: false };
+    syncVdoVisualMonitorState();
+    applyDeviceOpticsState();
     setSetupFeedback(
       state.eventType === 'signed_out'
         ? 'Signed out. All live sensors and in-memory keys have been cleared.'
@@ -805,6 +931,64 @@ els.optCalm.addEventListener('change', () => {
   applyProfileToVisuals(readProfileFromForm());
 });
 
+for (const toggleEl of [els.optCaptions, els.optHud, els.optAudio]) {
+  if (toggleEl) {
+    toggleEl.addEventListener('change', () => {
+      applyProfileToVisuals(readProfileFromForm());
+    });
+  }
+}
+
+if (els.setupXrBtn) {
+  els.setupXrBtn.addEventListener('click', async () => {
+    const xrPromise = xrInitialized ? requestImmersiveXRWithGesture() : null;
+    const profile = readProfileFromForm();
+    const vdoNinjaLink = saveVdoNinjaLink(els.vdoNinjaInput?.value || '');
+    applyProfileToVisuals(profile);
+
+    if (!xrInitialized) {
+      await initXRBlocks();
+      await requestImmersiveXRWithGesture();
+    } else {
+      await xrPromise;
+    }
+
+    if (xb.core?.renderer?.xr?.isPresenting) {
+      els.setupOverlay.hidden = true;
+      els.closeSetupBtn.hidden = false;
+      spatialHud.setMenuExpanded(false);
+      spatialHud.setActiveVisible(true);
+      applyDeviceOpticsState();
+      syncVdoVisualMonitorState();
+
+      if (authVault.hasSavedKey && guardian.status === 'idle') {
+        authVault.saveProfile(profile).catch(() => {});
+        const effectiveOptics = getEffectiveOpticsMode(deviceProfile, opticsOverride);
+        guardian
+          .start({
+            apiKey: authVault.getGeminiApiKey(),
+            profile,
+            vdoNinjaLink,
+            runtimeContext: {
+              opticsMode: effectiveOptics,
+              deviceName: deviceProfile.deviceName,
+              expectXrCam: Boolean(isWebXRAvailable() && profile.sensors.camera),
+            },
+          })
+          .catch((err) => {
+            console.warn('[Aurallision] Guardian auto-start from Enter XR warning:', err);
+          });
+      }
+    }
+  });
+}
+
+if (els.xrModeBtn) {
+  els.xrModeBtn.addEventListener('click', () => {
+    requestImmersiveXRWithGesture();
+  });
+}
+
 if (els.optOpticsMode) {
   els.optOpticsMode.value = opticsOverride;
   els.optOpticsMode.addEventListener('change', () => {
@@ -827,6 +1011,7 @@ if (els.vdoNinjaInput) {
   els.vdoNinjaInput.addEventListener('input', () => {
     saveVdoNinjaLink(els.vdoNinjaInput.value);
     syncVdoInputControls();
+    syncVdoVisualMonitorState();
   });
 }
 
@@ -834,10 +1019,12 @@ if (els.clearVdoBtn) {
   els.clearVdoBtn.addEventListener('click', () => {
     if (els.vdoNinjaInput) els.vdoNinjaInput.value = '';
     clearSavedVdoNinjaLink();
+    vdoRuntimeState = { state: 'idle', detail: '', isStreaming: false };
     syncVdoInputControls();
+    syncVdoVisualMonitorState();
     if (els.vdoStatusText) {
       els.vdoStatusText.textContent =
-        'Rear VDO.Ninja link cleared. Camera views stay hidden offscreen and only inform Gemini Live.';
+        'Rear VDO.Ninja link cleared. Local camera stays hidden offscreen and only informs Gemini Live.';
     }
   });
 }
@@ -859,11 +1046,11 @@ els.launchBtn.addEventListener('click', async () => {
     return;
   }
 
-  // Trigger WebXR requestSession synchronously on the user's click tick whenever XR Blocks
-  // is already pre-initialized, preserving transient user activation across Quest & Android XR.
+  // Kick off WebXR requestSession synchronously on tick 0 of the click gesture,
+  // and wait for XR transition to settle before starting getUserMedia in Guardian.
   let xrLaunchPromise = null;
-  if (xrInitialized) {
-    xrLaunchPromise = triggerImmersiveXRSyncOrAsync();
+  if (xrInitialized && isWebXRAvailable()) {
+    xrLaunchPromise = requestImmersiveXRWithGesture();
   }
 
   els.launchBtn.disabled = true;
@@ -880,7 +1067,9 @@ els.launchBtn.addEventListener('click', async () => {
 
     if (!xrInitialized) {
       await initXRBlocks();
-      xrLaunchPromise = triggerImmersiveXRSyncOrAsync();
+      if (isWebXRAvailable()) {
+        xrLaunchPromise = requestImmersiveXRWithGesture();
+      }
     }
 
     if (xrLaunchPromise) {
@@ -891,6 +1080,8 @@ els.launchBtn.addEventListener('click', async () => {
     els.closeSetupBtn.hidden = false;
     spatialHud.setMenuExpanded(false);
     spatialHud.setActiveVisible(true);
+    applyDeviceOpticsState();
+    syncVdoVisualMonitorState();
 
     const effectiveOptics = getEffectiveOpticsMode(deviceProfile, opticsOverride);
     await guardian.start({
@@ -900,13 +1091,13 @@ els.launchBtn.addEventListener('click', async () => {
       runtimeContext: {
         opticsMode: effectiveOptics,
         deviceName: deviceProfile.deviceName,
-        expectXrCam: Boolean(
-          deviceProfile.immersiveArSupported && profile.sensors.camera
-        ),
+        expectXrCam: Boolean(isWebXRAvailable() && profile.sensors.camera),
       },
     });
+    applyDeviceOpticsState();
   } catch (err) {
     els.setupOverlay.hidden = false;
+    applyDeviceOpticsState();
     setSetupFeedback(err?.message || 'Failed to activate Guardian Mode.', true);
   } finally {
     els.launchBtn.disabled = !authVault.hasSavedKey;
@@ -914,8 +1105,10 @@ els.launchBtn.addEventListener('click', async () => {
 });
 
 els.closeSetupBtn.addEventListener('click', async () => {
-  const xrPromise = xrInitialized ? triggerImmersiveXRSyncOrAsync() : null;
+  const xrPromise =
+    xrInitialized && isWebXRAvailable() ? requestImmersiveXRWithGesture() : null;
   els.setupOverlay.hidden = true;
+  applyDeviceOpticsState();
   if (xrPromise) {
     await xrPromise;
   }
@@ -993,6 +1186,7 @@ window.addEventListener('keydown', (e) => {
   } else if (e.key === ',' && els.setupOverlay.hidden) {
     hydrateProfileForm(currentProfile);
     els.setupOverlay.hidden = false;
+    applyDeviceOpticsState();
   }
 });
 

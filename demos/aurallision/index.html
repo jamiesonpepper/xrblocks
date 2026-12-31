@@ -10,7 +10,7 @@
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
     <meta http-equiv="Pragma" content="no-cache" />
     <meta http-equiv="Expires" content="0" />
-    <link rel="stylesheet" href="styles.css?v=6" />
+    <link rel="stylesheet" href="styles.css?v=7" />
     <script>
       window.litDisableBundleWarning = true;
     </script>
@@ -75,6 +75,17 @@
     <div id="glow-front" class="edge-glow front" aria-hidden="true"></div>
     <div id="glow-behind" class="edge-glow behind" aria-hidden="true"></div>
 
+    <!-- Persistent Floating XR Mode Button (shown whenever WebXR is supported and not currently presenting) -->
+    <button
+      id="xr-mode-btn"
+      type="button"
+      class="glimmer-btn primary xr-floating-btn"
+      hidden
+      aria-label="Enter immersive WebXR mode"
+    >
+      Enter XR Mode
+    </button>
+
     <!-- Screen Reader Live Regions -->
     <div id="sr-urgent" class="sr-only" aria-live="assertive" aria-atomic="true"></div>
     <div id="sr-polite" class="sr-only" aria-live="polite" aria-atomic="true"></div>
@@ -116,14 +127,14 @@
         <!-- Device Optics & Optional VDO.Ninja Rear Camera (Always visible on initial screen) -->
         <section class="section-block" aria-labelledby="device-cam-heading">
           <div class="section-title-row">
-            <h2 id="device-cam-heading">Device Optics &amp; Rear Camera</h2>
+            <h2 id="device-cam-heading">Device Optics, WebXR &amp; Rear Camera</h2>
             <span id="detected-device-badge" class="device-badge" role="status">
               Detecting device...
             </span>
           </div>
 
-          <div class="field-row" style="margin-top: 8px">
-            <label style="flex: 1 1 240px">
+          <div class="field-row" style="margin-top: 8px; align-items: flex-end">
+            <label style="flex: 1 1 220px">
               <span class="hint-text">Display Optics Mode</span>
               <select id="opt-optics-mode" style="width: 100%; margin-top: 4px">
                 <option value="auto" selected>
@@ -140,6 +151,14 @@
                 </option>
               </select>
             </label>
+            <button
+              id="setup-xr-btn"
+              type="button"
+              class="glimmer-btn"
+              disabled
+            >
+              Checking WebXR...
+            </button>
           </div>
 
           <div class="field-row" style="margin-top: 10px">
@@ -163,7 +182,7 @@
             </button>
           </div>
           <p id="vdo-status-text" class="hint-text">
-            Camera views stay hidden offscreen so passthrough and display glasses show the real world clearly while cameras inform Gemini Live.
+            Local camera stays hidden offscreen. If a VDO.Ninja link is provided and any Deaf / Hard of Hearing options are enabled, a live Rear-View VDO monitor appears in your HUD.
           </p>
         </section>
 
@@ -363,6 +382,6 @@
       </div>
     </div>
 
-    <script type="module" src="main.js?v=6"></script>
+    <script type="module" src="main.js?v=7"></script>
   </body>
 </html>

@@ -208,6 +208,7 @@ class GlimmerButton3D {
 
 export class AurallisionSpatialHud extends xb.Script {
   constructor({
+    vdoVideoElement = null,
     onQuickDismiss,
     onTogglePause,
     onToggleQuiet,
@@ -219,6 +220,7 @@ export class AurallisionSpatialHud extends xb.Script {
     onEnterXR,
   } = {}) {
     super();
+    this.vdoVideoEl = vdoVideoElement;
     this.onQuickDismiss = onQuickDismiss || (() => {});
     this.onTogglePause = onTogglePause || (() => {});
     this.onToggleQuiet = onToggleQuiet || (() => {});
@@ -257,6 +259,15 @@ export class AurallisionSpatialHud extends xb.Script {
     this.buttons = [];
     this.buttonMap = new Map();
     this.hoveredButton = null;
+    this._lastXrTriggerAt = 0;
+
+    // VDO.Ninja 3D Rear-View Monitor state (visible when HoH options + VDO link are active)
+    this.vdoMonitorEnabled = false;
+    this.vdoStreaming = false;
+    this.vdoStatusText = 'CONNECTING VDO.NINJA...';
+    this.vdoZoomed = false;
+    this.vdoHovered = false;
+    this.vdoVideoTexture = null;
 
     // Head-lock smoothing & raycasting helpers
     this._targetPos = new THREE.Vector3();
@@ -272,6 +283,7 @@ export class AurallisionSpatialHud extends xb.Script {
     this._buildExpandableMenu();
     this._buildPhrasesPanel();
     this._buildHistoryPanel();
+    this._buildVdoMonitorPanel();
     this._buildAlertBanner();
     this._buildCaptionRibbon();
     this._buildEdgeGlows();
@@ -323,16 +335,16 @@ export class AurallisionSpatialHud extends xb.Script {
       onClick: () => this.toggleMenu(),
     });
 
-    // Optional `Enter XR` quick-reentry pill (hidden while already inside WebXR or on 2D desktop)
+    // Optional `Enter XR` quick-reentry pill centered just below status bar when outside XR
     this.enterXrButton = this._registerButton({
       id: 'enter_xr',
-      label: 'Enter XR',
-      width: 0.175,
-      height: 0.064,
-      x: 0.48,
-      y: 0,
-      z: 0,
-      canvasW: 360,
+      label: 'Enter XR Mode',
+      width: 0.28,
+      height: 0.056,
+      x: 0.06,
+      y: 0.072,
+      z: 0.004,
+      canvasW: 480,
       canvasH: 120,
       fontSize: 34,
       parent: this.anchorGroup,
@@ -617,6 +629,186 @@ export class AurallisionSpatialHud extends xb.Script {
   }
 
   /**
+   * 3D Jetpack Glimmer Rear-View VDO.Ninja Video Monitor.
+   * Shown automatically in the upper-right peripheral FOV whenever a VDO.Ninja link
+   * is provided AND any Deaf / Hard of Hearing options are active (works inside WebXR
+   * stereo on Quest 3, Galaxy XR, and XREAL Aura as well as 2D browsers).
+   * Tapping/pinching the panel toggles between compact Rear-View Mirror and zoomed view.
+   */
+  _buildVdoMonitorPanel() {
+    this.vdoPanelGroup = new THREE.Group();
+    this.vdoPanelGroup.position.set(0.30, 0.165, -1.36);
+    this.vdoPanelGroup.rotation.set(0.04, -0.13, 0);
+    this.vdoPanelGroup.visible = false;
+    this.hudRoot.add(this.vdoPanelGroup);
+
+    this.vdoFrameCanvas = document.createElement('canvas');
+    this.vdoFrameCanvas.width = 640;
+    this.vdoFrameCanvas.height = 400;
+    this.vdoFrameCtx = this.vdoFrameCanvas.getContext('2d');
+    this.vdoFrameTexture = new THREE.CanvasTexture(this.vdoFrameCanvas);
+    this.vdoFrameTexture.colorSpace = THREE.SRGBColorSpace;
+
+    const frameGeo = new THREE.PlaneGeometry(0.42, 0.262);
+    const frameMat = new THREE.MeshBasicMaterial({
+      map: this.vdoFrameTexture,
+      transparent: true,
+      depthTest: false,
+      depthWrite: false,
+    });
+    this.vdoFrameMesh = new THREE.Mesh(frameGeo, frameMat);
+    this.vdoFrameMesh.renderOrder = 1001;
+
+    // Make the VDO panel interactive for hover highlight & click/pinch-to-zoom
+    const vdoInteractiveTarget = {
+      id: 'vdo_monitor',
+      mesh: this.vdoFrameMesh,
+      setHovered: (hovered) => {
+        const next = Boolean(hovered);
+        if (this.vdoHovered === next) return;
+        this.vdoHovered = next;
+        this._renderVdoFrame();
+      },
+      trigger: () => {
+        this.toggleVdoZoom();
+      },
+      render: () => this._renderVdoFrame(),
+    };
+    this.vdoFrameMesh.userData.glimmerButton = vdoInteractiveTarget;
+    this.buttons.push(vdoInteractiveTarget);
+    this.vdoPanelGroup.add(this.vdoFrameMesh);
+
+    if (this.vdoVideoEl) {
+      this.vdoVideoTexture = new THREE.VideoTexture(this.vdoVideoEl);
+      this.vdoVideoTexture.colorSpace = THREE.SRGBColorSpace;
+      this.vdoVideoTexture.minFilter = THREE.LinearFilter;
+      this.vdoVideoTexture.magFilter = THREE.LinearFilter;
+      this.vdoVideoTexture.generateMipmaps = false;
+    }
+
+    const videoGeo = new THREE.PlaneGeometry(0.388, 0.204);
+    const videoMat = new THREE.MeshBasicMaterial({
+      map: this.vdoVideoTexture || null,
+      color: 0xffffff,
+      transparent: false,
+      depthTest: false,
+      depthWrite: false,
+    });
+    this.vdoVideoMesh = new THREE.Mesh(videoGeo, videoMat);
+    this.vdoVideoMesh.position.set(0, -0.016, 0.003);
+    this.vdoVideoMesh.renderOrder = 1002;
+    this.vdoVideoMesh.visible = false;
+    this.vdoVideoMesh.userData.glimmerButton = vdoInteractiveTarget;
+    this.vdoPanelGroup.add(this.vdoVideoMesh);
+
+    this._renderVdoFrame();
+  }
+
+  _renderVdoFrame() {
+    if (!this.vdoFrameCtx || !this.vdoFrameTexture) return;
+    const ctx = this.vdoFrameCtx;
+    const w = this.vdoFrameCanvas.width;
+    const h = this.vdoFrameCanvas.height;
+    ctx.clearRect(0, 0, w, h);
+
+    const pad = 10;
+    const bw = w - pad * 2;
+    const bh = h - pad * 2;
+
+    drawRoundRect(ctx, pad, pad, bw, bh, 26);
+    ctx.fillStyle = GLIMMER.surfaceAlert;
+    ctx.fill();
+
+    drawRoundRect(ctx, pad + 6, pad + 6, bw - 12, bh - 12, 20);
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = GLIMMER.borderInner;
+    ctx.stroke();
+
+    drawRoundRect(ctx, pad, pad, bw, bh, 26);
+    ctx.lineWidth = this.vdoHovered ? 7 : 4;
+    ctx.strokeStyle = this.vdoHovered ? GLIMMER.borderFocus : GLIMMER.borderDefault;
+    ctx.stroke();
+
+    // Header label bar
+    ctx.fillStyle = GLIMMER.text;
+    ctx.font = '800 22px system-ui, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    const badge = this.vdoStreaming ? '● REAR VDO LIVE' : '◌ REAR VDO';
+    ctx.fillText(badge, pad + 22, pad + 26);
+
+    ctx.fillStyle = GLIMMER.textSoft;
+    ctx.font = '600 18px system-ui, sans-serif';
+    ctx.textAlign = 'right';
+    ctx.fillText(this.vdoZoomed ? 'TAP TO SHRINK' : 'TAP TO ZOOM', w - pad - 22, pad + 26);
+
+    if (!this.vdoStreaming) {
+      ctx.fillStyle = GLIMMER.textSoft;
+      ctx.font = '600 23px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(
+        (this.vdoStatusText || 'Waiting for VDO.Ninja video...').slice(0, 38),
+        w / 2,
+        h / 2 + 16
+      );
+    }
+
+    this.vdoFrameTexture.needsUpdate = true;
+  }
+
+  toggleVdoZoom(force = null) {
+    this.vdoZoomed = force !== null ? Boolean(force) : !this.vdoZoomed;
+    this._syncVdoPanelPlacement();
+    this._renderVdoFrame();
+  }
+
+  _syncVdoPanelPlacement() {
+    if (!this.vdoPanelGroup) return;
+    if (this.vdoZoomed) {
+      this.vdoPanelGroup.position.set(0, 0.08, -1.32);
+      this.vdoPanelGroup.rotation.set(0, 0, 0);
+      this.vdoPanelGroup.scale.setScalar(1.62);
+    } else {
+      // Shift down slightly while an upper Alert Banner is visible so nothing overlaps
+      const yPos = this.alertGroup?.visible ? 0.015 : 0.165;
+      this.vdoPanelGroup.position.set(0.30, yPos, -1.36);
+      this.vdoPanelGroup.rotation.set(0.04, -0.13, 0);
+      this.vdoPanelGroup.scale.setScalar(1.0);
+    }
+  }
+
+  setVdoMonitorState({ enabled, streaming, statusText = '' } = {}) {
+    const nextEnabled = Boolean(enabled);
+    const nextStreaming = Boolean(streaming);
+    const nextText = String(statusText || '');
+
+    const changed =
+      this.vdoMonitorEnabled !== nextEnabled ||
+      this.vdoStreaming !== nextStreaming ||
+      this.vdoStatusText !== nextText;
+
+    this.vdoMonitorEnabled = nextEnabled;
+    this.vdoStreaming = nextStreaming;
+    if (nextText) this.vdoStatusText = nextText;
+
+    if (!nextEnabled) {
+      this.vdoZoomed = false;
+    }
+
+    if (this.vdoPanelGroup) {
+      this.vdoPanelGroup.visible = nextEnabled;
+    }
+    if (this.vdoVideoMesh) {
+      this.vdoVideoMesh.visible = Boolean(nextEnabled && nextStreaming && this.vdoVideoTexture);
+    }
+
+    this._syncVdoPanelPlacement();
+    if (changed) {
+      this._renderVdoFrame();
+    }
+  }
+
+  /**
    * Upper-peripheral transient Alert Banner (hidden while calm so center & top stay open,
    * and tucked inside ~40° vertical FOV limits for optical display glasses).
    */
@@ -802,12 +994,24 @@ export class AurallisionSpatialHud extends xb.Script {
 
   onSelectStart(event) {
     if (!this.hudRoot.visible) return;
-    const hitBtn = this._raycastFromController(event?.target);
+    // 2D mouse/touch is already handled directly via attachPointerEvents()
+    if (event?.source?.type === 'mouse') return;
+
+    const now = performance.now();
+    if (now - this._lastXrTriggerAt < 140) return;
+
+    const controller = event?.source?.controller || event?.target;
+    const hitBtn =
+      event?.hitObject?.userData?.glimmerButton ||
+      this._raycastFromController(controller);
+
     if (hitBtn) {
+      this._lastXrTriggerAt = now;
       hitBtn.trigger();
       return;
     }
     if (this.currentAlert) {
+      this._lastXrTriggerAt = now;
       this.dismissAlert();
       this.onQuickDismiss();
     }
@@ -980,6 +1184,7 @@ export class AurallisionSpatialHud extends xb.Script {
       this.alertGroup.visible = false;
     }
 
+    this._syncVdoPanelPlacement();
     this._updateStatusPillLabel();
   }
 
@@ -1007,6 +1212,7 @@ export class AurallisionSpatialHud extends xb.Script {
     const holdMs = alert.tier >= 3 ? 6500 : 5000;
     this.alertExpiresAt = performance.now() + holdMs;
     this.alertGroup.visible = true;
+    this._syncVdoPanelPlacement();
 
     this.alertHistory.unshift(alert);
     if (this.alertHistory.length > 12) this.alertHistory.pop();
@@ -1019,6 +1225,7 @@ export class AurallisionSpatialHud extends xb.Script {
     this.currentAlert = null;
     this.alertExpiresAt = 0;
     this.alertGroup.visible = this.statusState === 'offline';
+    this._syncVdoPanelPlacement();
     this._clearEdgeGlows();
     this._renderAlertBanner();
   }
@@ -1227,6 +1434,17 @@ export class AurallisionSpatialHud extends xb.Script {
         if (hit) break;
       }
       if (hit) this._setHoveredButton(hit);
+    }
+
+    // Keep live WebRTC VDO.Ninja VideoTexture uploading smoothly every frame
+    if (
+      this.vdoPanelGroup?.visible &&
+      this.vdoStreaming &&
+      this.vdoVideoTexture &&
+      this.vdoVideoEl &&
+      this.vdoVideoEl.readyState >= 2
+    ) {
+      this.vdoVideoTexture.needsUpdate = true;
     }
 
     const now = performance.now();
