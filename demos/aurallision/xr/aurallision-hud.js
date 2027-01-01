@@ -122,6 +122,7 @@ class GlimmerButton3D {
     this.onClick = onClick || (() => {});
     this.hovered = false;
     this.active = false;
+    this.voiceFocused = false;
 
     this.canvas = document.createElement('canvas');
     this.canvas.width = canvasW;
@@ -165,7 +166,15 @@ class GlimmerButton3D {
     const next = Boolean(hovered);
     if (this.hovered === next) return;
     this.hovered = next;
-    this.mesh.scale.setScalar(next ? 1.04 : 1.0);
+    this.mesh.scale.setScalar(next || this.voiceFocused ? 1.04 : 1.0);
+    this.render();
+  }
+
+  setVoiceFocused(focused) {
+    const next = Boolean(focused);
+    if (this.voiceFocused === next) return;
+    this.voiceFocused = next;
+    this.mesh.scale.setScalar(next || this.hovered ? 1.04 : 1.0);
     this.render();
   }
 
@@ -173,7 +182,7 @@ class GlimmerButton3D {
     this.mesh.scale.setScalar(0.96);
     this.render();
     setTimeout(() => {
-      this.mesh.scale.setScalar(this.hovered ? 1.04 : 1.0);
+      this.mesh.scale.setScalar(this.hovered || this.voiceFocused ? 1.04 : 1.0);
       this.render();
     }, 130);
     this.onClick(this);
@@ -189,28 +198,38 @@ class GlimmerButton3D {
     const bw = w - pad * 2;
     const bh = h - pad * 2;
     const radius = bh / 2;
+    const highlighted = this.hovered || this.active || this.voiceFocused;
 
     drawRoundRect(ctx, pad, pad, bw, bh, radius);
     ctx.fillStyle = this.active
       ? GLIMMER.surfaceActive
-      : this.hovered
+      : this.hovered || this.voiceFocused
         ? GLIMMER.surfaceHover
         : GLIMMER.surface;
     ctx.fill();
 
     drawRoundRect(ctx, pad + 6, pad + 6, bw - 12, bh - 12, Math.max(8, radius - 6));
-    ctx.lineWidth = 2;
-    ctx.strokeStyle = GLIMMER.borderInner;
+    ctx.lineWidth = this.voiceFocused ? 3 : 2;
+    ctx.strokeStyle = this.voiceFocused ? GLIMMER.borderFocus : GLIMMER.borderInner;
+    if (this.voiceFocused && typeof ctx.setLineDash === 'function') {
+      ctx.setLineDash([10, 6]);
+    }
     ctx.stroke();
+    if (typeof ctx.setLineDash === 'function') {
+      ctx.setLineDash([]);
+    }
 
     drawRoundRect(ctx, pad, pad, bw, bh, radius);
-    ctx.lineWidth = this.hovered || this.active ? 7 : 4;
-    ctx.strokeStyle =
-      this.hovered || this.active ? GLIMMER.borderFocus : GLIMMER.borderDefault;
+    ctx.lineWidth = highlighted ? 7 : 4;
+    ctx.strokeStyle = highlighted ? GLIMMER.borderFocus : GLIMMER.borderDefault;
     ctx.stroke();
 
     const showingPlaceholder = !this.label && this.placeholder;
-    const textToDraw = showingPlaceholder ? this.placeholder : this.label;
+    const rawText = showingPlaceholder ? this.placeholder : this.label;
+    const textToDraw =
+      this.voiceFocused && !showingPlaceholder && this.align !== 'left'
+        ? `▸ ${rawText}`
+        : rawText;
 
     ctx.fillStyle = showingPlaceholder ? GLIMMER.textSoft : GLIMMER.text;
     ctx.font = `${showingPlaceholder ? 500 : 700} ${this.fontSize}px system-ui, -apple-system, sans-serif`;
@@ -232,6 +251,7 @@ class GlimmerButton3D {
 export class AurallisionSpatialHud extends xb.Script {
   constructor({
     vdoVideoElement = null,
+    getVdoVideoSource = null,
     onQuickDismiss,
     onTogglePause,
     onToggleQuiet,
@@ -245,6 +265,7 @@ export class AurallisionSpatialHud extends xb.Script {
   } = {}) {
     super();
     this.vdoVideoEl = vdoVideoElement;
+    this.getVdoVideoSource = getVdoVideoSource || null;
     this.onQuickDismiss = onQuickDismiss || (() => {});
     this.onTogglePause = onTogglePause || (() => {});
     this.onToggleQuiet = onToggleQuiet || (() => {});
@@ -281,10 +302,14 @@ export class AurallisionSpatialHud extends xb.Script {
       typeof window !== 'undefined' &&
       window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
 
-    // Interactive 3D buttons registry
+    // Interactive 3D buttons registry & voice-only cursor focus
     this.buttons = [];
     this.buttonMap = new Map();
     this.hoveredButton = null;
+    this.voiceNavEnabled = false;
+    this.voiceFocusedButton = null;
+    this._voiceFeedbackText = '';
+    this._voiceFeedbackUntil = 0;
     this._lastXrTriggerAt = 0;
 
     // VDO.Ninja 3D Rear-View Monitor state & customizable viewport prefs
@@ -293,7 +318,7 @@ export class AurallisionSpatialHud extends xb.Script {
     this.vdoStatusText = 'CONNECTING VDO.NINJA...';
     this.vdoZoomed = false;
     this.vdoHovered = false;
-    this.vdoVideoTexture = null;
+    this._lastVdoCanvasDrawAt = 0;
     this.vdoViewportPrefs = {
       hidden: false,
       position: 'top_right',
@@ -809,14 +834,22 @@ export class AurallisionSpatialHud extends xb.Script {
     this.vdoFrameMesh = new THREE.Mesh(frameGeo, frameMat);
     this.vdoFrameMesh.renderOrder = 1001;
 
-    // Make the VDO panel interactive for hover highlight & click/pinch-to-zoom
+    // Make the VDO panel interactive for hover highlight, voice focus & click/pinch-to-zoom
+    this.vdoVoiceFocused = false;
     const vdoInteractiveTarget = {
       id: 'vdo_monitor',
+      label: 'Rear Camera Zoom',
       mesh: this.vdoFrameMesh,
       setHovered: (hovered) => {
         const next = Boolean(hovered);
         if (this.vdoHovered === next) return;
         this.vdoHovered = next;
+        this._renderVdoFrame();
+      },
+      setVoiceFocused: (focused) => {
+        const next = Boolean(focused);
+        if (this.vdoVoiceFocused === next) return;
+        this.vdoVoiceFocused = next;
         this._renderVdoFrame();
       },
       trigger: () => {
@@ -826,41 +859,27 @@ export class AurallisionSpatialHud extends xb.Script {
     };
     this.vdoFrameMesh.userData.glimmerButton = vdoInteractiveTarget;
     this.buttons.push(vdoInteractiveTarget);
+    this.buttonMap.set('vdo_monitor', vdoInteractiveTarget);
     this.vdoPanelGroup.add(this.vdoFrameMesh);
 
-    if (this.vdoVideoEl) {
-      this.vdoVideoTexture = new THREE.VideoTexture(this.vdoVideoEl);
-      this.vdoVideoTexture.colorSpace = THREE.SRGBColorSpace;
-      this.vdoVideoTexture.minFilter = THREE.LinearFilter;
-      this.vdoVideoTexture.magFilter = THREE.LinearFilter;
-      this.vdoVideoTexture.generateMipmaps = false;
-      // Override Three.js's pre-srcObject requestVideoFrameCallback no-op so dynamic
-      // WebRTC MediaStream attachments upload every decoded frame reliably in WebXR.
-      const vid = this.vdoVideoEl;
-      const tex = this.vdoVideoTexture;
-      tex.update = function () {
-        if (vid.readyState >= 2) {
-          tex.needsUpdate = true;
-        }
-      };
-    }
-
-    const videoGeo = new THREE.PlaneGeometry(0.322, 0.172);
-    const videoMat = new THREE.MeshBasicMaterial({
-      map: this.vdoVideoTexture || null,
-      color: 0xffffff,
-      transparent: false,
-      depthTest: false,
-      depthWrite: false,
-    });
-    this.vdoVideoMesh = new THREE.Mesh(videoGeo, videoMat);
-    this.vdoVideoMesh.position.set(0, -0.010, 0.003);
-    this.vdoVideoMesh.renderOrder = 1002;
-    this.vdoVideoMesh.visible = false;
-    this.vdoVideoMesh.userData.glimmerButton = vdoInteractiveTarget;
-    this.vdoPanelGroup.add(this.vdoVideoMesh);
-
     this._renderVdoFrame();
+  }
+
+  _resolveVdoDrawable() {
+    if (typeof this.getVdoVideoSource === 'function') {
+      const dynamicSrc = this.getVdoVideoSource();
+      if (dynamicSrc && dynamicSrc.readyState >= 2 && dynamicSrc.videoWidth > 0) {
+        return dynamicSrc;
+      }
+    }
+    if (
+      this.vdoVideoEl &&
+      this.vdoVideoEl.readyState >= 2 &&
+      this.vdoVideoEl.videoWidth > 0
+    ) {
+      return this.vdoVideoEl;
+    }
+    return null;
   }
 
   _renderVdoFrame() {
@@ -873,19 +892,62 @@ export class AurallisionSpatialHud extends xb.Script {
     const pad = 10;
     const bw = w - pad * 2;
     const bh = h - pad * 2;
+    const highlighted = Boolean(this.vdoHovered || this.vdoVoiceFocused);
 
     drawRoundRect(ctx, pad, pad, bw, bh, 26);
     ctx.fillStyle = GLIMMER.surfaceAlert;
     ctx.fill();
 
-    drawRoundRect(ctx, pad + 6, pad + 6, bw - 12, bh - 12, 20);
-    ctx.lineWidth = 2;
-    ctx.strokeStyle = GLIMMER.borderInner;
-    ctx.stroke();
+    // Draw live WebRTC VDO.Ninja video directly onto the single CanvasTexture mesh
+    // (eliminates Three.js opaque-vs-transparent pass occlusion & WebXR VideoTexture stalls)
+    const vidSrc = this._resolveVdoDrawable();
+    const hasLiveFrames = Boolean(vidSrc);
+    const vx = pad + 12;
+    const vy = pad + 48;
+    const vw = bw - 24;
+    const vh = bh - 60;
+
+    if (hasLiveFrames && typeof ctx.drawImage === 'function') {
+      const srcW = vidSrc.videoWidth || vw;
+      const srcH = vidSrc.videoHeight || vh;
+      const srcAspect = srcW / Math.max(1, srcH);
+      const dstAspect = vw / Math.max(1, vh);
+      let sx = 0;
+      let sy = 0;
+      let sw = srcW;
+      let sh = srcH;
+      if (srcAspect > dstAspect) {
+        sw = srcH * dstAspect;
+        sx = (srcW - sw) / 2;
+      } else {
+        sh = srcW / dstAspect;
+        sy = (srcH - sh) / 2;
+      }
+
+      if (typeof ctx.save === 'function') ctx.save();
+      drawRoundRect(ctx, vx, vy, vw, vh, 16);
+      if (typeof ctx.clip === 'function') ctx.clip();
+      try {
+        ctx.drawImage(vidSrc, sx, sy, sw, sh, vx, vy, vw, vh);
+      } catch {
+        // Ignore transient decode frame races
+      }
+      if (typeof ctx.restore === 'function') ctx.restore();
+
+      drawRoundRect(ctx, vx, vy, vw, vh, 16);
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = GLIMMER.borderInner;
+      ctx.stroke();
+    } else {
+      drawRoundRect(ctx, pad + 6, pad + 6, bw - 12, bh - 12, 20);
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = GLIMMER.borderInner;
+      ctx.stroke();
+    }
 
     drawRoundRect(ctx, pad, pad, bw, bh, 26);
-    ctx.lineWidth = this.vdoHovered ? 7 : 4;
-    ctx.strokeStyle = this.vdoHovered ? GLIMMER.borderFocus : GLIMMER.borderDefault;
+    ctx.lineWidth = highlighted ? 7 : 4;
+    ctx.strokeStyle = highlighted ? GLIMMER.borderFocus : GLIMMER.borderDefault;
     ctx.stroke();
 
     // Header label bar
@@ -893,20 +955,21 @@ export class AurallisionSpatialHud extends xb.Script {
     ctx.font = '800 22px system-ui, sans-serif';
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    const badge = this.vdoStreaming ? '● REAR VDO LIVE' : '◌ REAR VDO';
-    ctx.fillText(badge, pad + 22, pad + 26);
+    const liveFlag = Boolean(this.vdoStreaming || hasLiveFrames);
+    const badge = liveFlag ? '● REAR VDO LIVE' : '◌ REAR VDO';
+    ctx.fillText(badge, pad + 22, pad + 28);
 
     ctx.fillStyle = GLIMMER.textSoft;
     ctx.font = '600 18px system-ui, sans-serif';
     ctx.textAlign = 'right';
-    ctx.fillText(this.vdoZoomed ? 'TAP TO SHRINK' : 'TAP TO ZOOM', w - pad - 22, pad + 26);
+    ctx.fillText(this.vdoZoomed ? 'TAP TO SHRINK' : 'TAP TO ZOOM', w - pad - 22, pad + 28);
 
-    if (!this.vdoStreaming) {
+    if (!hasLiveFrames) {
       ctx.fillStyle = GLIMMER.textSoft;
       ctx.font = '600 23px system-ui, sans-serif';
       ctx.textAlign = 'center';
       ctx.fillText(
-        (this.vdoStatusText || 'Waiting for VDO.Ninja video...').slice(0, 38),
+        (this.vdoStatusText || 'Waiting for VDO.Ninja video...').slice(0, 42),
         w / 2,
         h / 2 + 16
       );
@@ -980,13 +1043,9 @@ export class AurallisionSpatialHud extends xb.Script {
     if (this.vdoPanelGroup) {
       const showNow = Boolean(this.vdoMonitorEnabled && !hidden);
       this.vdoPanelGroup.visible = showNow;
-      if (this.vdoVideoMesh) {
-        this.vdoVideoMesh.visible = Boolean(
-          showNow && this.vdoStreaming && this.vdoVideoTexture
-        );
-      }
     }
     this._syncVdoPanelPlacement();
+    this._renderVdoFrame();
   }
 
   setVdoMonitorState({
@@ -998,7 +1057,7 @@ export class AurallisionSpatialHud extends xb.Script {
     // Render the 3D VDO Rear-View Monitor inside immersive WebXR; in 2D mode `#vdo-pip-card`
     // renders the live `<video>` natively so there is zero double-PiP overlap.
     const nextEnabled = Boolean(enabled && xrPresenting);
-    const nextStreaming = Boolean(streaming);
+    const nextStreaming = Boolean(streaming || this._resolveVdoDrawable());
     const nextText = String(statusText || '');
 
     const changed =
@@ -1018,14 +1077,9 @@ export class AurallisionSpatialHud extends xb.Script {
     if (this.vdoPanelGroup) {
       this.vdoPanelGroup.visible = showNow;
     }
-    if (this.vdoVideoMesh) {
-      this.vdoVideoMesh.visible = Boolean(
-        showNow && nextStreaming && this.vdoVideoTexture
-      );
-    }
 
     this._syncVdoPanelPlacement();
-    if (changed) {
+    if (changed || showNow) {
       this._renderVdoFrame();
     }
   }
@@ -1261,6 +1315,7 @@ export class AurallisionSpatialHud extends xb.Script {
     if (tab !== 'ask') {
       this.setInputFocused(false);
     }
+    this._syncVoiceFocusAfterLayoutChange();
   }
 
   setMenuExpanded(expanded) {
@@ -1275,6 +1330,9 @@ export class AurallisionSpatialHud extends xb.Script {
       const alertsBtn = this.buttonMap.get('alerts');
       if (alertsBtn) alertsBtn.setActive(false);
       this.setMenuTab('ask');
+      this._setVoiceFocusedButton(null);
+    } else if (this.voiceNavEnabled) {
+      this._syncVoiceFocusAfterLayoutChange();
     }
 
     this._updateStatusPillLabel();
@@ -1435,7 +1493,151 @@ export class AurallisionSpatialHud extends xb.Script {
     this._updateStatusPillLabel();
   }
 
+  // ---------- Hands-Free Voice Menu Cursor & Feedback ----------
+
+  setVoiceNavEnabled(enabled) {
+    const next = Boolean(enabled);
+    if (this.voiceNavEnabled === next) return;
+    this.voiceNavEnabled = next;
+    if (!next) {
+      this._setVoiceFocusedButton(null);
+    } else if (this.menuExpanded) {
+      this._syncVoiceFocusAfterLayoutChange();
+    }
+    this._updateStatusPillLabel();
+  }
+
+  showVoiceFeedback(commandLabel, holdMs = 2400) {
+    this._voiceFeedbackText = String(commandLabel || '').trim();
+    this._voiceFeedbackUntil = this._voiceFeedbackText
+      ? performance.now() + holdMs
+      : 0;
+    this._updateStatusPillLabel();
+  }
+
+  _setVoiceFocusedButton(btn) {
+    if (this.voiceFocusedButton === btn) return;
+    if (this.voiceFocusedButton?.setVoiceFocused) {
+      this.voiceFocusedButton.setVoiceFocused(false);
+    }
+    this.voiceFocusedButton = btn || null;
+    if (this.voiceFocusedButton?.setVoiceFocused) {
+      this.voiceFocusedButton.setVoiceFocused(true);
+    }
+  }
+
+  _getVoiceNavigableButtons() {
+    // Ordered logical traversal when navigating the 3D HUD using "Next" / "Previous" / "Select"
+    const orderedIds = [];
+    if (this.alertGroup?.visible) orderedIds.push('dismiss');
+    if (this.showPhrasesPanel) {
+      orderedIds.push('phr_excuse', 'phr_repeat', 'phr_deaf', 'phr_moment');
+    }
+    if (this.menuExpanded) {
+      orderedIds.push('pause', 'quiet', 'tab_prompts', 'tab_rear', 'setup');
+      if (this.activeMenuTab === 'ask') {
+        orderedIds.push('ask_input', 'ask_send', 'speak_aloud', 'alerts');
+      } else if (this.activeMenuTab === 'prompts') {
+        orderedIds.push(
+          'quick_safety',
+          'quick_noise',
+          'quick_stove',
+          'quick_orient',
+          'phrases_toggle'
+        );
+      } else if (this.activeMenuTab === 'rear') {
+        orderedIds.push(
+          'vdo_vis_toggle',
+          'vdo_pos_cycle',
+          'vdo_size_down',
+          'vdo_size_up'
+        );
+      }
+    } else {
+      orderedIds.push('status_pill');
+      if (this.enterXrButton?.mesh?.visible) orderedIds.push('enter_xr');
+    }
+    if (this.vdoPanelGroup?.visible) {
+      orderedIds.push('vdo_monitor');
+    }
+
+    return orderedIds
+      .map((id) => this.buttonMap.get(id))
+      .filter((b) => b && this._isButtonVisible(b));
+  }
+
+  _syncVoiceFocusAfterLayoutChange() {
+    if (!this.voiceNavEnabled) return;
+    const navBtns = this._getVoiceNavigableButtons();
+    if (!navBtns.length) {
+      this._setVoiceFocusedButton(null);
+      return;
+    }
+    if (!this.voiceFocusedButton || !navBtns.includes(this.voiceFocusedButton)) {
+      this._setVoiceFocusedButton(navBtns[0]);
+    }
+  }
+
+  moveVoiceFocus(delta = 1) {
+    if (!this.menuExpanded && !this.showPhrasesPanel && !this.alertGroup?.visible) {
+      this.setMenuExpanded(true);
+    }
+    const navBtns = this._getVoiceNavigableButtons();
+    if (!navBtns.length) return null;
+
+    const curIdx = navBtns.indexOf(this.voiceFocusedButton);
+    let nextIdx = 0;
+    if (curIdx >= 0) {
+      nextIdx = (curIdx + delta + navBtns.length) % navBtns.length;
+    } else {
+      nextIdx = delta >= 0 ? 0 : navBtns.length - 1;
+    }
+    const target = navBtns[nextIdx];
+    this._setVoiceFocusedButton(target);
+    const label = target.label || target.placeholder || target.id;
+    this.showVoiceFeedback(`Focus: ${label}`);
+    return label;
+  }
+
+  activateVoiceFocusedButton() {
+    if (this.voiceFocusedButton && this._isButtonVisible(this.voiceFocusedButton)) {
+      const target = this.voiceFocusedButton;
+      const label = target.label || target.placeholder || target.id;
+      target.trigger();
+      this.showVoiceFeedback(`Selected: ${label}`);
+      return label;
+    }
+    if (!this.menuExpanded) {
+      this.setMenuExpanded(true);
+      this.showVoiceFeedback('Menu Opened');
+      return 'Menu Opened';
+    }
+    const navBtns = this._getVoiceNavigableButtons();
+    if (navBtns.length) {
+      this._setVoiceFocusedButton(navBtns[0]);
+      const label = navBtns[0].label || navBtns[0].id;
+      navBtns[0].trigger();
+      this.showVoiceFeedback(`Selected: ${label}`);
+      return label;
+    }
+    return null;
+  }
+
+  triggerButtonById(id) {
+    const btn = this.buttonMap.get(id);
+    if (!btn) return false;
+    btn.trigger();
+    return true;
+  }
+
   _updateStatusPillLabel() {
+    if (this._voiceFeedbackText && performance.now() < this._voiceFeedbackUntil) {
+      const chevron = this.menuExpanded ? '▾' : '▴';
+      this.statusButton.setLabel(`🎙 ${this._voiceFeedbackText.slice(0, 26)}  ${chevron}`);
+      this.statusButton.setActive(true);
+      return;
+    }
+
     const stateLabel =
       this.statusState === 'active'
         ? '● ACTIVE'
@@ -1453,10 +1655,11 @@ export class AurallisionSpatialHud extends xb.Script {
       .replace('Rear VDO', 'VDO')
       .trim();
 
+    const voiceIcon = this.voiceNavEnabled ? '🎙 ' : '';
     const chevron = this.menuExpanded ? '▾' : '▴';
     const label = compactSensors
-      ? `${stateLabel} • ${compactSensors}  ${chevron}`
-      : `${stateLabel}  ${chevron}`;
+      ? `${voiceIcon}${stateLabel} • ${compactSensors}  ${chevron}`
+      : `${voiceIcon}${stateLabel}  ${chevron}`;
     this.statusButton.setLabel(label);
     this.statusButton.setActive(this.statusState === 'offline' || this.menuExpanded);
   }
@@ -1693,18 +1896,23 @@ export class AurallisionSpatialHud extends xb.Script {
       }
     }
 
-    // Keep live WebRTC VDO.Ninja VideoTexture uploading smoothly every frame
-    if (
-      this.vdoPanelGroup?.visible &&
-      this.vdoStreaming &&
-      this.vdoVideoTexture &&
-      this.vdoVideoEl &&
-      this.vdoVideoEl.readyState >= 2
-    ) {
-      this.vdoVideoTexture.needsUpdate = true;
+    const now = performance.now();
+    if (this._voiceFeedbackText && now >= this._voiceFeedbackUntil) {
+      this._voiceFeedbackText = '';
+      this._voiceFeedbackUntil = 0;
+      this._updateStatusPillLabel();
     }
 
-    const now = performance.now();
+    // Paint live WebRTC VDO.Ninja frames directly onto the 3D Rear-View CanvasTexture (~24 FPS)
+    if (this.vdoPanelGroup?.visible && now - this._lastVdoCanvasDrawAt >= 40) {
+      const vidSrc = this._resolveVdoDrawable();
+      if (vidSrc) {
+        if (!this.vdoStreaming) this.vdoStreaming = true;
+        this._lastVdoCanvasDrawAt = now;
+        this._renderVdoFrame();
+      }
+    }
+
     if (this.currentAlert && now > this.alertExpiresAt) {
       this.dismissAlert();
       return;

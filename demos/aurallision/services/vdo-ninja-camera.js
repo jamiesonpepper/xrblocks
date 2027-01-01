@@ -1,10 +1,12 @@
 /**
  * vdo-ninja-camera.js
  * Headless WebRTC rear-camera receiver powered by `@vdoninja/sdk`.
- * Connects to any VDO.Ninja view URL, room link, or raw Stream ID and attaches
- * the remote video track to an offscreen `<video>` element so Gemini Live can
- * inspect rear-camera frames directly inside WebXR (Quest 3/3S, Galaxy XR, XREAL Aura)
- * with zero visible camera clutter and zero cross-origin iframe restrictions.
+ * Connects to any VDO.Ninja view URL, room link, or raw Stream ID, keeps fast
+ * 5-second WebRTC view retries active if the phone publisher connects after Aurallision,
+ * and splits the incoming video into:
+ *   1) `displayVideoEl` (`#vdo-display-feed`) for 2D PiP & 3D WebXR HUD rendering
+ *   2) `captureVideoEl` (`#vdo-camera-feed`) for Gemini Live & Local WebAI analysis
+ * with automatic cross-fallback so hardware-limited XR browsers never stall.
  */
 
 import { VDONinjaSDK } from '@vdoninja/sdk';
@@ -26,7 +28,7 @@ export const VDO_VIEWPORT_POSITIONS = [
 const VALID_POSITION_IDS = new Set(VDO_VIEWPORT_POSITIONS.map((p) => p.id));
 
 /**
- * Loads user preferences for the Rear VDO camera viewport:
+ * Normalizes user preferences for the Rear VDO camera viewport:
  * - `hidden`: boolean (completely hides visual viewport while keeping offscreen AI capture active)
  * - `position`: one of the 8 anchor positions (defaults to `'top_right'`)
  * - `scale`: number in `[0.45, 1.50]` (defaults to `0.72` — compact non-impairing peripheral size)
@@ -101,20 +103,31 @@ export function clearSavedVdoNinjaLink() {
 
 /**
  * Parses a VDO.Ninja link (`https://vdo.ninja/?view=abc123&password=xyz`,
- * `?room=myroom`, `?push=abc123`, or a bare stream ID `abc123`) into SDK options.
+ * `?room=myroom`, `?push=abc123`, `rtc.ninja/?v=...`, or a bare stream ID `abc123`)
+ * into normalized `@vdoninja/sdk` connection options.
  */
 export function parseVdoNinjaInput(input) {
-  const raw = String(input || '').trim();
+  let raw = String(input || '').trim();
+  if (!raw) return null;
+
+  // If user pasted surrounding text (e.g. "View link: https://vdo.ninja/?view=xyz"), extract the URL
+  const embeddedUrlMatch = raw.match(/https?:\/\/[^\s"'<>]+/i);
+  if (embeddedUrlMatch) {
+    raw = embeddedUrlMatch[0];
+  } else {
+    raw = raw.replace(/^["']+|["']+$/g, '').trim();
+  }
   if (!raw) return null;
 
   // Bare stream ID (e.g. "myRearCam01")
   if (!raw.includes('://') && !raw.includes('?') && !raw.includes('&') && !raw.includes('/')) {
-    const streamID = raw.replace(/[^\w-]/g, '');
+    const streamID = raw.replace(/[\W]+/g, '_');
     if (!streamID) return null;
     return {
       streamID,
       room: undefined,
       password: null, // null/undefined -> VDO.Ninja default encryption key
+      hasHashWithoutPassword: false,
       host: 'wss://wss.vdo.ninja',
       salt: 'vdo.ninja',
     };
@@ -135,25 +148,43 @@ export function parseVdoNinjaInput(input) {
         ? `?${url.hash.replace(/^#\/?\??/, '')}`
         : '';
   const params = new URLSearchParams(searchStr);
-  // Support ?view=, ?v=, or forgive accidental ?push= paste by viewing that stream ID
+
+  // Match all VDO.Ninja view/stream query parameter aliases (including accidental ?push= paste)
   const rawView =
     params.get('view') ||
     params.get('v') ||
+    params.get('V') ||
     params.get('streamid') ||
+    params.get('streamID') ||
+    params.get('pull') ||
+    params.get('permaid') ||
     params.get('push') ||
     '';
   const streamID = rawView
     .split(',')[0]
     .trim()
-    .replace(/[^\w-]/g, '');
+    .replace(/[\W]+/g, '_');
 
   const rawRoom = (params.get('room') || params.get('r') || '').trim();
-  const room = rawRoom ? rawRoom.replace(/[^\w-]/g, '') : undefined;
+  const room = rawRoom ? rawRoom.replace(/[\W]+/g, '_') : undefined;
 
   let password = null;
-  const hasPassParam = params.has('password') || params.has('p');
+  const hasPassParam =
+    params.has('password') ||
+    params.has('pass') ||
+    params.has('pw') ||
+    params.has('p');
   if (hasPassParam) {
-    const pVal = (params.get('password') ?? params.get('p') ?? '').trim();
+    const pRaw =
+      params.get('password') ??
+      params.get('pass') ??
+      params.get('pw') ??
+      params.get('p') ??
+      '';
+    let pVal = String(pRaw).trim();
+    try {
+      pVal = decodeURIComponent(pVal);
+    } catch {}
     if (pVal === 'false' || pVal === '0' || pVal === 'off') {
       password = false;
     } else if (pVal.length > 0) {
@@ -161,17 +192,32 @@ export function parseVdoNinjaInput(input) {
     }
   }
 
-  let host = 'wss://wss.vdo.ninja';
-  const wssParam = (params.get('wss') || params.get('host') || '').trim();
-  if (wssParam) {
-    host = wssParam.startsWith('wss://') || wssParam.startsWith('ws://')
-      ? wssParam
-      : `wss://${wssParam}`;
+  const hasHashParam = Boolean(
+    (params.get('hash') || params.get('crc') || params.get('check') || '').trim()
+  );
+  const hasHashWithoutPassword = Boolean(hasHashParam && !hasPassParam);
+
+  const hostname = (url.hostname || '').toLowerCase();
+  let defaultHost = 'wss://wss.vdo.ninja';
+  let defaultSalt = 'vdo.ninja';
+  if (hostname.endsWith('rtc.ninja')) {
+    defaultHost = 'wss://wss.rtc.ninja';
+    defaultSalt = 'rtc.ninja';
+  } else if (hostname.endsWith('obs.ninja')) {
+    defaultSalt = 'obs.ninja';
   }
 
-  const salt = url.hostname && !url.hostname.includes('localhost')
-    ? 'vdo.ninja'
-    : 'vdo.ninja';
+  let host = defaultHost;
+  const wssParam = (params.get('wss') || params.get('host') || '').trim();
+  if (wssParam) {
+    host =
+      wssParam.startsWith('wss://') || wssParam.startsWith('ws://')
+        ? wssParam
+        : `wss://${wssParam}`;
+  }
+
+  const saltParam = (params.get('salt') || '').trim();
+  const salt = saltParam || defaultSalt;
 
   if (!streamID && !room) {
     return null;
@@ -181,9 +227,20 @@ export function parseVdoNinjaInput(input) {
     streamID: streamID || undefined,
     room,
     password,
+    hasHashWithoutPassword,
     host,
     salt,
   };
+}
+
+function isVideoDecoded(el) {
+  return Boolean(
+    el &&
+      el.srcObject &&
+      el.readyState >= 2 &&
+      el.videoWidth > 0 &&
+      el.videoHeight > 0
+  );
 }
 
 export class VdoNinjaCameraService {
@@ -193,9 +250,9 @@ export class VdoNinjaCameraService {
     displayVideoElement = null,
     onStateChange,
   } = {}) {
-    // Branch 1: Dedicated offscreen <video> for capturing JPEG frames sent to Gemini Live
+    // Branch 1: Dedicated offscreen <video> for capturing frames sent to Gemini Live & Local WebAI
     this.captureVideoEl = captureVideoElement || videoElement || null;
-    // Branch 2: Dedicated <video> for live visual display (2D PiP & WebXR 3D VideoTexture)
+    // Branch 2: Primary visual <video> for live 2D PiP & WebXR 3D HUD canvas rendering
     this.displayVideoEl = displayVideoElement || null;
     // Backwards-compatible alias
     this.videoEl = this.captureVideoEl;
@@ -206,36 +263,69 @@ export class VdoNinjaCameraService {
     this.captureStream = null;
     this.displayStream = null;
     this._readinessTimer = null;
+    this._viewRetryLoop = null;
+    this._activeLinkKey = '';
     this.state = 'idle'; // idle | connecting | streaming | disconnected | error
     this.activeConfig = null;
   }
 
   /**
-   * Returns whichever active VDO `<video>` element currently has decoded video frames ready
-   * (`readyState >= 2 && videoWidth > 0`), preferring the dedicated capture branch.
+   * Returns the best decoded `<video>` element for AI frame capture (`captureVideoEl` first,
+   * seamlessly falling back to `displayVideoEl`).
    */
   getCaptureDrawable() {
-    if (
-      this.captureVideoEl &&
-      this.captureVideoEl.srcObject &&
-      this.captureVideoEl.readyState >= 2 &&
-      this.captureVideoEl.videoWidth > 0
-    ) {
-      return this.captureVideoEl;
-    }
-    if (
-      this.displayVideoEl &&
-      this.displayVideoEl.srcObject &&
-      this.displayVideoEl.readyState >= 2 &&
-      this.displayVideoEl.videoWidth > 0
-    ) {
-      return this.displayVideoEl;
-    }
+    if (isVideoDecoded(this.captureVideoEl)) return this.captureVideoEl;
+    if (isVideoDecoded(this.displayVideoEl)) return this.displayVideoEl;
+    return null;
+  }
+
+  /**
+   * Returns the best decoded `<video>` element for visual display (`displayVideoEl` first,
+   * seamlessly falling back to `captureVideoEl`).
+   */
+  getDisplayDrawable() {
+    if (isVideoDecoded(this.displayVideoEl)) return this.displayVideoEl;
+    if (isVideoDecoded(this.captureVideoEl)) return this.captureVideoEl;
     return null;
   }
 
   get isStreaming() {
-    return Boolean(this.state === 'streaming' && this.getCaptureDrawable());
+    return Boolean(this.state === 'streaming' && this.getDisplayDrawable());
+  }
+
+  /**
+   * Ensures both `<video>` elements resume playback (useful inside user click/tap gestures).
+   */
+  resumePlayback() {
+    for (const el of [this.displayVideoEl, this.captureVideoEl]) {
+      if (el && el.srcObject && el.paused) {
+        el.muted = true;
+        el.playsInline = true;
+        el.play().catch(() => {});
+      }
+    }
+  }
+
+  /**
+   * Connects if `rawLink` changed or if the current connection is idle/disconnected/errored.
+   */
+  async ensureConnected(rawLink) {
+    const trimmed = String(rawLink || '').trim();
+    if (!trimmed) {
+      if (this.state !== 'idle') {
+        await this.disconnect();
+      }
+      return false;
+    }
+    if (
+      trimmed === this._activeLinkKey &&
+      this.vdo &&
+      (this.state === 'streaming' || this.state === 'connecting')
+    ) {
+      this.resumePlayback();
+      return true;
+    }
+    return this.connect(trimmed);
   }
 
   _setState(state, detail = '') {
@@ -245,27 +335,34 @@ export class VdoNinjaCameraService {
       detail,
       isStreaming: this.state === 'streaming',
       streamID: this.activeConfig?.streamID || this.activeConfig?.room || '',
+      hasHashWithoutPassword: Boolean(this.activeConfig?.hasHashWithoutPassword),
     });
   }
 
   async connect(rawLink) {
     await this.disconnect();
 
-    const parsed = parseVdoNinjaInput(rawLink);
+    const trimmed = String(rawLink || '').trim();
+    const parsed = parseVdoNinjaInput(trimmed);
     if (!parsed) {
-      if (String(rawLink || '').trim()) {
+      if (trimmed) {
         this._setState(
           'error',
-          'Invalid VDO.Ninja link. Use https://vdo.ninja/?view=YOUR_STREAM_ID or a stream ID.'
+          'Invalid VDO.Ninja link. Paste https://vdo.ninja/?view=YOUR_STREAM_ID or a bare Stream ID.'
         );
       }
       return false;
     }
 
+    this._activeLinkKey = trimmed;
     this.activeConfig = parsed;
+    const targetName = parsed.streamID || parsed.room || 'stream';
+    const pwHint = parsed.hasHashWithoutPassword
+      ? ' (link has &hash= — add &password=YOUR_PW if publisher set a password)'
+      : '';
     this._setState(
       'connecting',
-      `Connecting to VDO.Ninja rear camera (${parsed.streamID || parsed.room})...`
+      `Connecting to VDO.Ninja (${targetName})...${pwHint}`
     );
 
     try {
@@ -282,60 +379,78 @@ export class VdoNinjaCameraService {
       }
 
       const vdo = new VDONinjaSDK(sdkOptions);
+      // Override SDK's default 15-minute (900,000 ms) retry delay to 4 seconds
+      vdo._viewRetryInterval = 4000;
       this.vdo = vdo;
 
-      vdo.addEventListener('track', (ev) => {
-        const detail = ev?.detail || ev;
-        const track = detail?.track;
-        if (!track || track.kind !== 'video') return;
+      const handleIncomingVideoTrack = (track, incomingStreams = []) => {
+        if (!track || track.kind !== 'video' || this.vdo !== vdo) return;
 
-        // Split (tee) the incoming WebRTC video track into two independent MediaStreams:
-        // 1) captureStream -> offscreen <video> dedicated to Gemini Live rear-camera analysis
-        // 2) displayStream -> visible <video> / WebXR VideoTexture when HoH options are active
-        const captureTrack = track;
-        const displayTrack =
+        // Attach the primary remote track directly to `displayVideoEl` so the visual
+        // viewport never suffers mobile/XR hardware decoder starvation from cloned tracks,
+        // and split a cloned track to `captureVideoEl` for independent AI frame capture.
+        const primaryEl = this.displayVideoEl || this.captureVideoEl;
+        const secondaryEl =
           this.displayVideoEl &&
-          this.displayVideoEl !== this.captureVideoEl &&
-          typeof track.clone === 'function'
-            ? track.clone()
-            : track;
+          this.captureVideoEl &&
+          this.displayVideoEl !== this.captureVideoEl
+            ? this.captureVideoEl
+            : null;
 
-        if (this.captureStream) {
-          this.captureStream.getVideoTracks().forEach((t) => {
-            if (t.id !== captureTrack.id) this.captureStream.removeTrack(t);
-          });
+        const remoteStream =
+          Array.isArray(incomingStreams) && incomingStreams[0] instanceof MediaStream
+            ? incomingStreams[0]
+            : null;
+
+        if (remoteStream && remoteStream.getVideoTracks().some((t) => t.id === track.id)) {
+          this.displayStream = remoteStream;
         } else {
-          this.captureStream = new MediaStream();
-        }
-        if (!this.captureStream.getVideoTracks().some((t) => t.id === captureTrack.id)) {
-          this.captureStream.addTrack(captureTrack);
-        }
-
-        if (this.displayVideoEl && this.displayVideoEl !== this.captureVideoEl) {
           if (this.displayStream) {
             this.displayStream.getVideoTracks().forEach((t) => {
-              if (t.id !== displayTrack.id) {
-                this.displayStream.removeTrack(t);
-                try {
-                  t.stop();
-                } catch {}
-              }
+              if (t.id !== track.id) this.displayStream.removeTrack(t);
             });
           } else {
             this.displayStream = new MediaStream();
           }
-          if (!this.displayStream.getVideoTracks().some((t) => t.id === displayTrack.id)) {
-            this.displayStream.addTrack(displayTrack);
+          if (!this.displayStream.getVideoTracks().some((t) => t.id === track.id)) {
+            this.displayStream.addTrack(track);
+          }
+        }
+
+        if (secondaryEl) {
+          let clonedTrack = track;
+          if (typeof track.clone === 'function') {
+            try {
+              clonedTrack = track.clone();
+            } catch {
+              clonedTrack = track;
+            }
+          }
+          if (this.captureStream && this.captureStream !== this.displayStream) {
+            this.captureStream.getVideoTracks().forEach((t) => {
+              if (t.id !== clonedTrack.id) {
+                this.captureStream.removeTrack(t);
+                if (t !== track) {
+                  try {
+                    t.stop();
+                  } catch {}
+                }
+              }
+            });
+          } else {
+            this.captureStream = new MediaStream();
+          }
+          if (!this.captureStream.getVideoTracks().some((t) => t.id === clonedTrack.id)) {
+            this.captureStream.addTrack(clonedTrack);
           }
         } else {
-          this.displayStream = this.captureStream;
+          this.captureStream = this.displayStream;
         }
 
         const streamLabel = parsed.streamID || parsed.room || 'VDO.Ninja';
         const markStreamingWhenDecoded = () => {
           if (this.vdo !== vdo) return;
-          const drawable = this.getCaptureDrawable();
-          if (drawable) {
+          if (this.getDisplayDrawable() || this.getCaptureDrawable()) {
             if (this._readinessTimer) {
               clearInterval(this._readinessTimer);
               this._readinessTimer = null;
@@ -343,24 +458,26 @@ export class VdoNinjaCameraService {
             if (this.state !== 'streaming') {
               this._setState(
                 'streaming',
-                `Rear VDO.Ninja camera active (${streamLabel})`
+                `Rear VDO.Ninja live (${streamLabel})`
               );
             }
-          }
-        };
-
-        captureTrack.onended = () => {
-          if (this.vdo === vdo) {
-            this._setState('disconnected', 'VDO.Ninja rear camera stream ended.');
           }
         };
 
         const bindVideoBranch = (el, stream) => {
           if (!el || !stream) return;
           el.muted = true;
+          el.defaultMuted = true;
           el.playsInline = true;
           el.autoplay = true;
-          el.srcObject = stream;
+          el.setAttribute('playsinline', '');
+          el.setAttribute('muted', '');
+          if (el.srcObject !== stream) {
+            el.srcObject = stream;
+          }
+          el.onloadedmetadata = () => {
+            el.play().then(markStreamingWhenDecoded).catch(() => {});
+          };
           el.onloadeddata = markStreamingWhenDecoded;
           el.onplaying = markStreamingWhenDecoded;
           el.oncanplay = markStreamingWhenDecoded;
@@ -369,22 +486,54 @@ export class VdoNinjaCameraService {
             .catch(() => {});
         };
 
-        bindVideoBranch(this.captureVideoEl, this.captureStream);
-        if (this.displayVideoEl && this.displayVideoEl !== this.captureVideoEl) {
-          bindVideoBranch(this.displayVideoEl, this.displayStream);
+        bindVideoBranch(primaryEl, this.displayStream);
+        if (secondaryEl) {
+          bindVideoBranch(secondaryEl, this.captureStream);
         }
 
-        // Poll briefly until the first WebRTC keyframe finishes decoding (readyState >= 2)
+        // WebRTC `ontrack` often fires while `track.muted === true` before the first keyframe arrives;
+        // re-trigger `.play()` immediately on `unmute` so mobile & WebXR decoders never stall.
+        track.onunmute = () => {
+          if (this.vdo !== vdo) return;
+          this.resumePlayback();
+          markStreamingWhenDecoded();
+        };
+
+        track.onended = () => {
+          if (this.vdo === vdo) {
+            this._setState(
+              'connecting',
+              `VDO.Ninja stream paused or ended — waiting for ${streamLabel}...`
+            );
+          }
+        };
+
         if (this._readinessTimer) clearInterval(this._readinessTimer);
         let checks = 0;
         this._readinessTimer = setInterval(() => {
           checks++;
+          this.resumePlayback();
           markStreamingWhenDecoded();
-          if (this.state === 'streaming' || checks >= 60 || this.vdo !== vdo) {
+          if (this.state === 'streaming' || checks >= 80 || this.vdo !== vdo) {
             clearInterval(this._readinessTimer);
             this._readinessTimer = null;
           }
         }, 250);
+      };
+
+      vdo.addEventListener('track', (ev) => {
+        const detail = ev?.detail || ev;
+        handleIncomingVideoTrack(detail?.track, detail?.streams);
+      });
+
+      // Fallback listener if SDK emits `stream` / `remoteStream` event variants
+      vdo.addEventListener('stream', (ev) => {
+        const detail = ev?.detail || ev;
+        const stream = detail?.stream;
+        const vidTrack = stream?.getVideoTracks?.()?.[0];
+        if (vidTrack) {
+          handleIncomingVideoTrack(vidTrack, [stream]);
+        }
       });
 
       vdo.addEventListener('disconnected', (ev) => {
@@ -400,6 +549,9 @@ export class VdoNinjaCameraService {
       });
 
       if (parsed.streamID) {
+        // Start persistent 5-second retry loop whenever publisher isn't streaming yet
+        this._startFastViewRetryLoop(vdo, parsed);
+
         await vdo.quickView({
           streamID: parsed.streamID,
           room: parsed.room,
@@ -429,7 +581,55 @@ export class VdoNinjaCameraService {
     }
   }
 
+  _startFastViewRetryLoop(vdo, parsed) {
+    if (this._viewRetryLoop) {
+      clearInterval(this._viewRetryLoop);
+      this._viewRetryLoop = null;
+    }
+    this._viewRetryLoop = setInterval(() => {
+      if (this.vdo !== vdo) {
+        clearInterval(this._viewRetryLoop);
+        this._viewRetryLoop = null;
+        return;
+      }
+      if (this.getDisplayDrawable() || this.getCaptureDrawable()) {
+        return;
+      }
+      if (!vdo.state?.connected) return;
+
+      // Check if an active peer connection already has live receivers
+      let hasLiveViewerConn = false;
+      if (vdo.connections instanceof Map) {
+        for (const [, conns] of vdo.connections) {
+          const pc = conns?.viewer?.pc;
+          if (
+            pc &&
+            (pc.connectionState === 'connected' || pc.connectionState === 'connecting')
+          ) {
+            hasLiveViewerConn = true;
+            break;
+          }
+        }
+      }
+      if (!hasLiveViewerConn && parsed.streamID) {
+        vdo
+          .view(parsed.streamID, {
+            video: true,
+            audio: false,
+            label: 'Aurallision_Rear_Guardian',
+          })
+          .catch(() => {});
+      }
+    }, 5500);
+  }
+
   async disconnect() {
+    this._activeLinkKey = '';
+    if (this._viewRetryLoop) {
+      clearInterval(this._viewRetryLoop);
+      this._viewRetryLoop = null;
+    }
+
     if (this.autoStopHandle?.stop) {
       try {
         this.autoStopHandle.stop();
@@ -450,8 +650,10 @@ export class VdoNinjaCameraService {
       this._readinessTimer = null;
     }
 
+    const seenStreams = new Set();
     for (const stream of [this.captureStream, this.displayStream]) {
-      if (stream) {
+      if (stream && !seenStreams.has(stream)) {
+        seenStreams.add(stream);
         stream.getTracks().forEach((t) => {
           try {
             t.stop();
@@ -464,6 +666,7 @@ export class VdoNinjaCameraService {
 
     for (const el of [this.captureVideoEl, this.displayVideoEl]) {
       if (el) {
+        el.onloadedmetadata = null;
         el.onloadeddata = null;
         el.onplaying = null;
         el.oncanplay = null;

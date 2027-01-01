@@ -230,13 +230,20 @@ export class GeminiLiveGuardian {
       throw new Error('A valid Gemini API key is required to activate Guardian Mode.');
     }
 
-    await this.stop();
+    const incomingLink = String(vdoNinjaLink || '').trim();
+    const preserveLiveVdo = Boolean(
+      incomingLink &&
+        incomingLink === this.vdoNinjaLink &&
+        (this.vdoService.state === 'streaming' || this.vdoService.state === 'connecting')
+    );
+
+    await this.stop({ keepVdo: preserveLiveVdo });
 
     const gen = ++this._runGeneration;
     this.apiKey = apiKey.trim();
     this.profile = normalizeProfile(profile);
     this._rebuildTriggerMatchers();
-    this.vdoNinjaLink = String(vdoNinjaLink || '').trim();
+    this.vdoNinjaLink = incomingLink;
     this.vdoFramesSent = 0;
     this._captureTurn = 0;
     this.feedback.setProfile(this.profile);
@@ -249,11 +256,11 @@ export class GeminiLiveGuardian {
 
     this._setStatus('connecting', 'Requesting sensors and opening Gemini Live...');
 
-    // Start optional VDO.Ninja rear-camera WebRTC handshake in parallel
+    // Start optional VDO.Ninja rear-camera WebRTC handshake in parallel (reusing live connection if already streaming)
     let vdoConnectRequested = false;
     if (this.vdoNinjaLink) {
       vdoConnectRequested = true;
-      this.vdoService.connect(this.vdoNinjaLink).catch((err) => {
+      this.vdoService.ensureConnected(this.vdoNinjaLink).catch((err) => {
         console.warn('[Guardian] VDO.Ninja rear camera warning:', err);
       });
     }
@@ -264,16 +271,21 @@ export class GeminiLiveGuardian {
       return false;
     }
 
-    // Start local WebAI audio & rear-VDO reflex pipelines immediately (works even before/without cloud socket!)
+    // Start local WebAI audio, rear-VDO & FaceID pipelines immediately (works even before/without cloud socket!)
     if (this.localReflex) {
       this.localReflex.setPaused(false);
       this.localReflex.warmup({
         audio: Boolean(this.hasMic),
         vdo: Boolean(vdoConnectRequested),
+        face: true,
       });
       if (vdoConnectRequested) {
         this.localReflex.startVdoLoop(() => this.vdoService.getCaptureDrawable());
       }
+      this.localReflex.startFaceLoop({
+        getFrontDrawable: () => this.getFrontCaptureDrawable(),
+        getVdoDrawable: () => this.vdoService.getCaptureDrawable(),
+      });
     }
     if (this.hasMic && this.micStream && !this.captureAudioCtx) {
       await this._startAudioCapture();
@@ -649,6 +661,22 @@ export class GeminiLiveGuardian {
     }
   }
 
+  getFrontCaptureDrawable() {
+    if (
+      this.hasCam &&
+      this.videoEl &&
+      this.videoEl.readyState >= 2 &&
+      this.videoEl.videoWidth > 0
+    ) {
+      return this.videoEl;
+    }
+    const xrCanvas = this.getXRCameraFrameSource();
+    if (xrCanvas && xrCanvas.width > 0 && xrCanvas.height > 0) {
+      return xrCanvas;
+    }
+    return null;
+  }
+
   _hasFrontVideoSource() {
     return Boolean(this.hasCam || this.hasXrRawCam);
   }
@@ -894,6 +922,10 @@ export class GeminiLiveGuardian {
         text: trimmedInput,
         partial: true,
       });
+      this._emit('voice_transcript', {
+        text: trimmedInput,
+        isFinal: false,
+      });
       this._checkHandsFreeCommands(trimmedInput);
       this._checkTriggerPhrases(trimmedInput);
     }
@@ -911,6 +943,10 @@ export class GeminiLiveGuardian {
     if (message?.serverContent?.turnComplete) {
       const finalInput = this.currentInputText.trim();
       if (finalInput) {
+        this._emit('voice_transcript', {
+          text: finalInput,
+          isFinal: true,
+        });
         this._checkTriggerPhrases(finalInput);
         this._emit('caption', {
           source: 'environment',
@@ -1145,7 +1181,28 @@ export class GeminiLiveGuardian {
     }, delay);
   }
 
-  async stop() {
+  async setVdoNinjaLink(rawLink) {
+    const cleaned = String(rawLink || '').trim();
+    this.vdoNinjaLink = cleaned;
+    if (!cleaned) {
+      this.localReflex?.stopVdoLoop();
+      await this.vdoService.disconnect();
+      return false;
+    }
+    const ok = await this.vdoService.ensureConnected(cleaned);
+    if (this.shouldRun) {
+      this.runtimeContext.hasVdoRearCam = true;
+      if (this.localReflex) {
+        this.localReflex.startVdoLoop(() => this.vdoService.getCaptureDrawable());
+      }
+      if (!this.frameTimer) {
+        this._scheduleNextFrame();
+      }
+    }
+    return ok;
+  }
+
+  async stop({ keepVdo = false } = {}) {
     this._runGeneration++;
     this.shouldRun = false;
     this.isPaused = false;
@@ -1189,7 +1246,10 @@ export class GeminiLiveGuardian {
     }
 
     this.localReflex?.stopVdoLoop();
-    await this.vdoService.disconnect();
+    this.localReflex?.stopFaceLoop();
+    if (!keepVdo) {
+      await this.vdoService.disconnect();
+    }
 
     if (this.micStream) {
       this.micStream.getTracks().forEach((t) => t.stop());
@@ -1206,7 +1266,7 @@ export class GeminiLiveGuardian {
     this.hasMic = false;
     this.hasCam = false;
     this.hasXrRawCam = false;
-    this.hasVdoCam = false;
+    this.hasVdoCam = Boolean(keepVdo && this.vdoService.state === 'streaming');
     this.feedback.flushAudio();
     this._setStatus('idle', 'Guardian Stopped');
   }

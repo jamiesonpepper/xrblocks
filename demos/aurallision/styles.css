@@ -192,12 +192,16 @@ body {
   right: auto !important;
   bottom: auto !important;
   transform: none !important;
-  width: 2px !important;
-  height: 2px !important;
+  width: 64px !important;
+  height: 36px !important;
   opacity: 0.001 !important;
   pointer-events: none !important;
   z-index: -10 !important;
   border: 0 !important;
+}
+.vdo-pip-card.vdo-pip-hidden .vdo-pip-header,
+.vdo-pip-card.vdo-pip-hidden .vdo-pip-placeholder {
+  display: none !important;
 }
 .vdo-pip-header {
   display: flex;
@@ -687,4 +691,71 @@ input[type="range"] {
   background: var(--glimmer-surface-hover);
   border-color: var(--glimmer-border-focus);
   outline: none;
+}
+
+/* Live Setup VDO Preview & Local Face Recognition Video Trainer */
+.vdo-setup-preview-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+  padding: 6px 10px;
+  border-radius: 12px;
+  border: 1px solid var(--glimmer-border-inner);
+  background: rgba(0, 0, 0, 0.45);
+}
+.vdo-setup-preview-row[hidden] {
+  display: none !important;
+}
+.vdo-setup-preview-canvas {
+  width: 112px;
+  height: 64px;
+  border-radius: 8px;
+  border: 1.5px solid var(--glimmer-border);
+  background: #000000;
+  flex-shrink: 0;
+  object-fit: cover;
+}
+.face-trainer-block {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--glimmer-border-inner);
+}
+.face-trainer-preview-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+}
+.face-trainer-preview-row[hidden] {
+  display: none !important;
+}
+.face-crop-canvas {
+  width: 72px;
+  height: 72px;
+  border-radius: 12px;
+  border: 1.5px solid var(--glimmer-border-focus);
+  background: #000000;
+  flex-shrink: 0;
+}
+.voice-status-pill {
+  position: fixed;
+  bottom: 14px;
+  left: 14px;
+  z-index: 54;
+  max-width: min(360px, calc(100vw - 28px));
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1.5px solid var(--glimmer-border);
+  background: var(--glimmer-surface-strong);
+  color: var(--glimmer-text);
+  font-size: 0.76rem;
+  font-weight: 700;
+  pointer-events: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.voice-status-pill[hidden] {
+  display: none !important;
 }

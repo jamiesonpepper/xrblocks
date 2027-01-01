@@ -37,6 +37,7 @@ export class AuthVaultService {
     this.profile = createDefaultProfile(['deaf_hoh']);
     this.hasSavedProfile = false;
     this.reflexWeights = null;
+    this.faceWeights = null;
     this.listeners = new Set();
     this._unsubscribeAuth = null;
     this._initPromise = null;
@@ -78,6 +79,7 @@ export class AuthVaultService {
       hasSavedProfile: this.hasSavedProfile,
       profile: this.profile,
       reflexWeights: this.reflexWeights,
+      faceWeights: this.faceWeights,
       ...extra,
     };
     for (const cb of this.listeners) {
@@ -96,6 +98,7 @@ export class AuthVaultService {
     this.hasSavedProfile = false;
     this.profile = createDefaultProfile(['deaf_hoh']);
     this.reflexWeights = null;
+    this.faceWeights = null;
     this.currentUser = user;
 
     if (!user) {
@@ -108,6 +111,7 @@ export class AuthVaultService {
         this.loadGeminiApiKey(user.uid),
         this.loadProfile(user.uid),
         this.loadReflexWeights(user.uid),
+        this.loadFaceWeights(user.uid),
       ]);
       this._emit('signed_in');
     } catch (err) {
@@ -145,6 +149,7 @@ export class AuthVaultService {
     this.hasSavedProfile = false;
     this.profile = createDefaultProfile(['deaf_hoh']);
     this.reflexWeights = null;
+    this.faceWeights = null;
     this._emit('signing_out');
     await signOut(this.auth);
   }
@@ -302,26 +307,24 @@ export class AuthVaultService {
     return this.profile;
   }
 
-  _reflexCacheKey(uid) {
-    return `aurallision_reflex_weights_${uid}`;
+  _modelCacheKey(uid, modelId) {
+    return `aurallision_${modelId}_${uid}`;
   }
 
-  /**
-   * Loads user-trained WebAI `f16` custom reflex weights from local cache + Cloud Firestore
-   * (`users/{uid}/models/reflex_weights`).
-   */
-  async loadReflexWeights(uid = this._requireUid()) {
+  async _loadUserModelDoc(uid, modelId, defaultFeatureDim = 544) {
+    const cacheKey = this._modelCacheKey(uid, modelId);
+    let loaded = null;
     try {
-      const cachedRaw = localStorage.getItem(this._reflexCacheKey(uid));
+      const cachedRaw = localStorage.getItem(cacheKey);
       if (cachedRaw) {
-        this.reflexWeights = JSON.parse(cachedRaw);
+        loaded = JSON.parse(cachedRaw);
       }
     } catch {
       // Ignore storage errors
     }
 
     try {
-      const ref = doc(this.db, 'users', uid, 'models', 'reflex_weights');
+      const ref = doc(this.db, 'users', uid, 'models', modelId);
       const snap = await getDoc(ref);
       if (snap.exists()) {
         const data = snap.data();
@@ -331,9 +334,9 @@ export class AuthVaultService {
         } catch {
           classes = [];
         }
-        this.reflexWeights = {
+        loaded = {
           version: Number(data.version || 1),
-          featureDim: Number(data.featureDim || 544),
+          featureDim: Number(data.featureDim || defaultFeatureDim),
           precision: data.precision === 'f32' ? 'f32' : 'f16',
           classCount: Number(data.classCount || classes.length || 0),
           classes,
@@ -342,39 +345,30 @@ export class AuthVaultService {
           biasBase64: String(data.biasBase64 || ''),
         };
         try {
-          localStorage.setItem(
-            this._reflexCacheKey(uid),
-            JSON.stringify(this.reflexWeights)
-          );
+          localStorage.setItem(cacheKey, JSON.stringify(loaded));
         } catch {}
       } else {
-        this.reflexWeights = null;
+        loaded = null;
         try {
-          localStorage.removeItem(this._reflexCacheKey(uid));
+          localStorage.removeItem(cacheKey);
         } catch {}
       }
     } catch (err) {
-      console.warn('[AuthVault] Could not load reflex weights from Firestore:', err?.message || err);
+      console.warn(`[AuthVault] Could not load ${modelId} from Firestore:`, err?.message || err);
     }
 
-    return this.reflexWeights;
+    return loaded;
   }
 
-  /**
-   * Saves user-trained WebAI `f16` custom reflex weights strictly under
-   * `users/{uid}/models/reflex_weights` in Cloud Firestore.
-   */
-  async saveReflexWeights(modelPayload) {
-    const uid = this._requireUid();
-    const ref = doc(this.db, 'users', uid, 'models', 'reflex_weights');
+  async _saveUserModelDoc(uid, modelId, modelPayload, defaultFeatureDim = 544) {
+    const ref = doc(this.db, 'users', uid, 'models', modelId);
+    const cacheKey = this._modelCacheKey(uid, modelId);
 
     if (!modelPayload || !Number(modelPayload.classCount)) {
       await deleteDoc(ref).catch(() => {});
-      this.reflexWeights = null;
       try {
-        localStorage.removeItem(this._reflexCacheKey(uid));
+        localStorage.removeItem(cacheKey);
       } catch {}
-      this._emit('reflex_weights_updated');
       return null;
     }
 
@@ -396,7 +390,7 @@ export class AuthVaultService {
       version: Math.min(10, Math.max(1, Math.round(Number(modelPayload.version || 1)))),
       featureDim: Math.min(
         2048,
-        Math.max(16, Math.round(Number(modelPayload.featureDim || 544)))
+        Math.max(16, Math.round(Number(modelPayload.featureDim || defaultFeatureDim)))
       ),
       precision: modelPayload.precision === 'f32' ? 'f32' : 'f16',
       classCount: Math.min(16, Math.max(0, classes.length)),
@@ -418,7 +412,7 @@ export class AuthVaultService {
 
     await setDoc(ref, firestorePayload);
 
-    this.reflexWeights = {
+    const saved = {
       version: baseDoc.version,
       featureDim: baseDoc.featureDim,
       precision: baseDoc.precision,
@@ -428,15 +422,33 @@ export class AuthVaultService {
       weightsBase64,
       biasBase64,
     };
-
     try {
-      localStorage.setItem(
-        this._reflexCacheKey(uid),
-        JSON.stringify(this.reflexWeights)
-      );
+      localStorage.setItem(cacheKey, JSON.stringify(saved));
     } catch {}
+    return saved;
+  }
 
+  async loadReflexWeights(uid = this._requireUid()) {
+    this.reflexWeights = await this._loadUserModelDoc(uid, 'reflex_weights', 544);
+    return this.reflexWeights;
+  }
+
+  async saveReflexWeights(modelPayload) {
+    const uid = this._requireUid();
+    this.reflexWeights = await this._saveUserModelDoc(uid, 'reflex_weights', modelPayload, 544);
     this._emit('reflex_weights_updated');
     return this.reflexWeights;
+  }
+
+  async loadFaceWeights(uid = this._requireUid()) {
+    this.faceWeights = await this._loadUserModelDoc(uid, 'face_weights', 1280);
+    return this.faceWeights;
+  }
+
+  async saveFaceWeights(modelPayload) {
+    const uid = this._requireUid();
+    this.faceWeights = await this._saveUserModelDoc(uid, 'face_weights', modelPayload, 1280);
+    this._emit('face_weights_updated');
+    return this.faceWeights;
   }
 }

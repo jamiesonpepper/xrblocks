@@ -10,7 +10,7 @@
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
     <meta http-equiv="Pragma" content="no-cache" />
     <meta http-equiv="Expires" content="0" />
-    <link rel="stylesheet" href="styles.css?v=11" />
+    <link rel="stylesheet" href="styles.css?v=12" />
     <script>
       window.litDisableBundleWarning = true;
     </script>
@@ -157,6 +157,9 @@
       Enter XR Mode
     </button>
 
+    <!-- Transient 2D Voice Command Confirmation Pill -->
+    <div id="voice-status-pill" class="voice-status-pill" hidden aria-live="polite"></div>
+
     <!-- Screen Reader Live Regions -->
     <div id="sr-urgent" class="sr-only" aria-live="assertive" aria-atomic="true"></div>
     <div id="sr-polite" class="sr-only" aria-live="polite" aria-atomic="true"></div>
@@ -238,11 +241,18 @@
             </label>
             <input
               id="vdo-ninja-input"
-              type="url"
-              placeholder="Optional Rear Camera VDO.Ninja link (https://vdo.ninja/?view=...)"
+              type="text"
+              placeholder="Rear Camera VDO.Ninja link or Stream ID (https://vdo.ninja/?view=...)"
               autocomplete="off"
               spellcheck="false"
             />
+            <button
+              id="connect-vdo-btn"
+              type="button"
+              class="glimmer-btn compact"
+            >
+              Connect
+            </button>
             <button
               id="clear-vdo-btn"
               type="button"
@@ -253,8 +263,26 @@
             </button>
           </div>
 
+          <div id="vdo-setup-preview-row" class="vdo-setup-preview-row" hidden>
+            <canvas
+              id="vdo-setup-preview-canvas"
+              class="vdo-setup-preview-canvas"
+              width="224"
+              height="128"
+              aria-label="Live VDO.Ninja rear camera preview"
+            ></canvas>
+            <div style="min-width: 0; flex: 1">
+              <strong id="vdo-setup-preview-title" style="font-size: 0.82rem; display: block">
+                Connecting VDO.Ninja...
+              </strong>
+              <p id="vdo-status-text" class="hint-text" style="margin-top: 3px">
+                Waiting for remote VDO.Ninja video frames...
+              </p>
+            </div>
+          </div>
+
           <div class="field-row compact-vdo-controls" style="margin-top: 8px; align-items: center">
-            <label style="flex: 1 1 150px">
+            <label style="flex: 1 1 145px">
               <span class="hint-text">Rear Viewport Position</span>
               <select id="opt-vdo-pos" style="width: 100%; margin-top: 3px">
                 <option value="top_right" selected>Top Right</option>
@@ -267,7 +295,7 @@
                 <option value="bottom_right">Bottom Right</option>
               </select>
             </label>
-            <label style="flex: 1 1 140px">
+            <label style="flex: 1 1 130px">
               <span class="hint-text">Size (<span id="vdo-scale-val">72%</span>)</span>
               <input
                 id="opt-vdo-scale"
@@ -285,9 +313,22 @@
             </label>
           </div>
 
-          <p id="vdo-status-text" class="hint-text">
-            Local camera stays hidden offscreen. Rear VDO viewport shows only when HoH options are active and not hidden.
-          </p>
+          <div class="field-row" style="margin-top: 8px; align-items: center">
+            <label class="toggle-item compact-pill">
+              <input id="opt-voice-nav" type="checkbox" checked />
+              Voice-Only Menu Navigation
+            </label>
+            <button
+              id="voice-commands-btn"
+              type="button"
+              class="glimmer-btn compact"
+            >
+              Voice Commands
+            </button>
+            <span id="voice-nav-badge" class="hint-text" style="margin: 0">
+              Say "Open menu", "Next", "Select", "Rear cam top left", "Hide rear cam"
+            </span>
+          </div>
         </section>
 
         <!-- 1. Firebase Google Sign-In -->
@@ -471,7 +512,7 @@
           </div>
         </section>
 
-        <!-- 4. Local WebAI Reflexes & Custom Firestore Weight Trainer (Compact Collapsible Drawer) -->
+        <!-- 4. Local WebAI Reflexes, Face Recognition & Custom Firestore Weight Trainer -->
         <section
           id="webai-section"
           class="section-block"
@@ -480,7 +521,7 @@
         >
           <details class="compact-details">
             <summary class="details-summary-flex">
-              <span id="webai-heading">4. Local WebAI Reflexes &amp; Custom Trainer</span>
+              <span id="webai-heading">4. Local WebAI Reflexes &amp; Video Face Recognition</span>
               <span id="webai-status-badge" class="device-badge" role="status">
                 WebAI Standby
               </span>
@@ -489,39 +530,43 @@
             <div class="toggle-grid" style="margin-top: 8px">
               <label class="toggle-item">
                 <input id="opt-webai-audio" type="checkbox" checked />
-                Local Audio (YAMNet 3.9MB)
+                Local Audio (YAMNet)
               </label>
               <label class="toggle-item">
                 <input id="opt-webai-vdo" type="checkbox" checked />
-                Local Rear-VDO (EfficientDet 4.4MB)
+                Rear-VDO Reflex
+              </label>
+              <label class="toggle-item">
+                <input id="opt-webai-face" type="checkbox" checked />
+                Local Face Recognition
               </label>
             </div>
 
             <div class="field-row" style="margin-top: 8px">
-              <label for="cue-label-input" class="sr-only">Custom cue name</label>
+              <label for="cue-label-input" class="sr-only">Custom sound or rear visual cue name</label>
               <input
                 id="cue-label-input"
                 type="text"
-                placeholder="Train custom cue (e.g., My Doorbell, Rear Driveway)"
+                placeholder="Train sound/VDO cue (e.g., My Doorbell, Driveway)"
                 maxlength="48"
               />
               <label for="cue-modality-select" class="sr-only">Cue sensor source</label>
-              <select id="cue-modality-select" style="flex: 0 1 155px">
+              <select id="cue-modality-select" style="flex: 0 1 150px">
                 <option value="audio" selected>Audio (3.5s Mic)</option>
                 <option value="vdo">Rear VDO (3.5s)</option>
               </select>
               <label for="cue-tier-select" class="sr-only">Cue urgency tier</label>
-              <select id="cue-tier-select" style="flex: 0 1 140px">
+              <select id="cue-tier-select" style="flex: 0 1 135px">
                 <option value="2" selected>Tier 2 (Heads-Up)</option>
                 <option value="3">Tier 3 (Critical)</option>
               </select>
               <button id="train-cue-btn" type="button" class="glimmer-btn compact">
-                Record &amp; Train
+                Train Cue
               </button>
             </div>
 
             <p id="webai-train-status" class="hint-text" role="status" aria-live="polite">
-              Small models cache locally on-device for sub-50ms alerts; custom trained f16 weights (~1.1 KB/cue) sync privately to your Firestore vault.
+              Models cache on-device for sub-50ms alerts; trained f16 weights sync privately to your Firestore vault.
             </p>
 
             <div
@@ -529,6 +574,59 @@
               class="cue-chip-list"
               aria-label="Trained custom WebAI cues stored in Firestore"
             ></div>
+
+            <!-- Local Video Face Recognition Trainer (Front Camera, Rear VDO, or Local Video File) -->
+            <div class="face-trainer-block">
+              <div class="field-row">
+                <label for="face-name-input" class="sr-only">Person name for face recognition</label>
+                <input
+                  id="face-name-input"
+                  type="text"
+                  placeholder="Enroll person's face (e.g., Alex, Mom)"
+                  maxlength="48"
+                />
+                <label for="face-source-select" class="sr-only">Video source for face training</label>
+                <select id="face-source-select" style="flex: 0 1 185px">
+                  <option value="front" selected>Front Cam (5s Video)</option>
+                  <option value="vdo">Rear VDO (5s Video)</option>
+                  <option value="video_file">Local Video File</option>
+                </select>
+                <button id="train-face-btn" type="button" class="glimmer-btn compact">
+                  Train Face Video
+                </button>
+              </div>
+
+              <div id="face-file-row" class="field-row" style="margin-top: 6px" hidden>
+                <label for="face-video-file" class="hint-text" style="flex: 1 1 auto">
+                  Select local video clip (.mp4 / .webm / .mov — processed 100% on-device):
+                  <input
+                    id="face-video-file"
+                    type="file"
+                    accept="video/*"
+                    style="display: block; margin-top: 4px; color: #ffffff"
+                  />
+                </label>
+              </div>
+
+              <div id="face-preview-row" class="face-trainer-preview-row" hidden>
+                <canvas
+                  id="face-crop-canvas"
+                  class="face-crop-canvas"
+                  width="72"
+                  height="72"
+                  aria-label="Aligned face capture preview"
+                ></canvas>
+                <p id="face-train-status" class="hint-text" role="status" aria-live="polite" style="margin: 0">
+                  Ready to capture multi-angle face video...
+                </p>
+              </div>
+
+              <div
+                id="trained-faces-list"
+                class="cue-chip-list"
+                aria-label="Enrolled local FaceID profiles stored in Firestore"
+              ></div>
+            </div>
           </details>
         </section>
 
@@ -548,6 +646,6 @@
       </div>
     </div>
 
-    <script type="module" src="main.js?v=11"></script>
+    <script type="module" src="main.js?v=12"></script>
   </body>
 </html>

@@ -9,16 +9,16 @@
 import * as THREE from 'three';
 import { FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
 import * as xb from 'xrblocks';
-import { AuthVaultService } from './services/auth-vault.js?v=11';
+import { AuthVaultService } from './services/auth-vault.js?v=12';
 import {
   createDefaultProfile,
   normalizeProfile,
   hasHardOfHearingOptions,
   parseTriggerPhrases,
-} from './services/profile-config.js?v=11';
-import { FeedbackEngine } from './services/feedback-engine.js?v=11';
-import { GeminiLiveGuardian } from './services/gemini-live-guardian.js?v=11';
-import { LocalReflexEngine } from './services/local-reflex-engine.js?v=11';
+} from './services/profile-config.js?v=12';
+import { FeedbackEngine } from './services/feedback-engine.js?v=12';
+import { GeminiLiveGuardian } from './services/gemini-live-guardian.js?v=12';
+import { LocalReflexEngine } from './services/local-reflex-engine.js?v=12';
 import {
   OPTICS_MODES,
   detectBrowserDeviceProfile,
@@ -26,18 +26,26 @@ import {
   getEffectiveOpticsMode,
   loadSavedOpticsOverride,
   saveOpticsOverride,
-} from './services/device-profile.js?v=11';
+} from './services/device-profile.js?v=12';
 import {
   VDO_VIEWPORT_POSITIONS,
+  parseVdoNinjaInput,
   getInitialVdoNinjaLink,
   saveVdoNinjaLink,
   clearSavedVdoNinjaLink,
   loadVdoViewportPrefs,
   saveVdoViewportPrefs,
-} from './services/vdo-ninja-camera.js?v=11';
-import { AurallisionSpatialHud } from './xr/aurallision-hud.js?v=11';
+} from './services/vdo-ninja-camera.js?v=12';
+import {
+  VoiceMenuNavigator,
+  VOICE_COMMAND_CHEATSHEET,
+} from './services/voice-menu-navigator.js?v=12';
+import { AurallisionSpatialHud } from './xr/aurallision-hud.js?v=12';
 
 let edgeGlowTimer = null;
+let vdoInputDebounceTimer = null;
+let vdoSetupPreviewTimer = null;
+let voiceStatusPillTimer = null;
 let xrInitialized = false;
 let xrInitPromise = null;
 let currentProfile = createDefaultProfile(['deaf_hoh']);
@@ -76,12 +84,20 @@ const els = {
   optOpticsMode: document.getElementById('opt-optics-mode'),
   setupXrBtn: document.getElementById('setup-xr-btn'),
   xrModeBtn: document.getElementById('xr-mode-btn'),
+  voiceStatusPill: document.getElementById('voice-status-pill'),
   vdoNinjaInput: document.getElementById('vdo-ninja-input'),
+  connectVdoBtn: document.getElementById('connect-vdo-btn'),
   clearVdoBtn: document.getElementById('clear-vdo-btn'),
+  vdoSetupPreviewRow: document.getElementById('vdo-setup-preview-row'),
+  vdoSetupPreviewCanvas: document.getElementById('vdo-setup-preview-canvas'),
+  vdoSetupPreviewTitle: document.getElementById('vdo-setup-preview-title'),
   optVdoPos: document.getElementById('opt-vdo-pos'),
   optVdoScale: document.getElementById('opt-vdo-scale'),
   vdoScaleVal: document.getElementById('vdo-scale-val'),
   optVdoHidden: document.getElementById('opt-vdo-hidden'),
+  optVoiceNav: document.getElementById('opt-voice-nav'),
+  voiceCommandsBtn: document.getElementById('voice-commands-btn'),
+  voiceNavBadge: document.getElementById('voice-nav-badge'),
   vdoStatusText: document.getElementById('vdo-status-text'),
   vaultDetails: document.getElementById('vault-details'),
   xrKeyboardBridge: document.getElementById('xr-keyboard-bridge'),
@@ -117,12 +133,22 @@ const els = {
   webaiStatusBadge: document.getElementById('webai-status-badge'),
   optWebaiAudio: document.getElementById('opt-webai-audio'),
   optWebaiVdo: document.getElementById('opt-webai-vdo'),
+  optWebaiFace: document.getElementById('opt-webai-face'),
   cueLabelInput: document.getElementById('cue-label-input'),
   cueModalitySelect: document.getElementById('cue-modality-select'),
   cueTierSelect: document.getElementById('cue-tier-select'),
   trainCueBtn: document.getElementById('train-cue-btn'),
   webaiTrainStatus: document.getElementById('webai-train-status'),
   trainedCuesList: document.getElementById('trained-cues-list'),
+  faceNameInput: document.getElementById('face-name-input'),
+  faceSourceSelect: document.getElementById('face-source-select'),
+  faceFileRow: document.getElementById('face-file-row'),
+  faceVideoFile: document.getElementById('face-video-file'),
+  trainFaceBtn: document.getElementById('train-face-btn'),
+  facePreviewRow: document.getElementById('face-preview-row'),
+  faceCropCanvas: document.getElementById('face-crop-canvas'),
+  faceTrainStatus: document.getElementById('face-train-status'),
+  trainedFacesList: document.getElementById('trained-faces-list'),
   setupFeedback: document.getElementById('setup-feedback'),
   saveProfileBtn: document.getElementById('save-profile-btn'),
   launchBtn: document.getElementById('launch-btn'),
@@ -317,6 +343,33 @@ const localReflex = new LocalReflexEngine({
         }
       });
   },
+  onFaceWeightsChanged: (modelPayload) => {
+    if (!authVault.currentUser) return;
+    authVault
+      .saveFaceWeights(modelPayload)
+      .then((saved) => {
+        if (els.facePreviewRow) els.facePreviewRow.hidden = false;
+        if (els.faceTrainStatus) {
+          if (saved && saved.classCount > 0) {
+            const kb = (
+              ((saved.weightsBase64?.length || 0) * 0.75 +
+                (saved.biasBase64?.length || 0) * 0.75) /
+              1024
+            ).toFixed(1);
+            els.faceTrainStatus.textContent = `Synced ${saved.classCount} enrolled FaceID profile(s) (${kb} KB f16 weights) to your Firestore vault.`;
+          } else {
+            els.faceTrainStatus.textContent =
+              'Cleared enrolled FaceID profiles from your Firestore vault.';
+          }
+        }
+      })
+      .catch((err) => {
+        console.warn('[Aurallision] Failed saving face weights to Firestore:', err);
+        if (els.faceTrainStatus) {
+          els.faceTrainStatus.textContent = `Enrolled locally (Firestore sync notice: ${err?.message || 'save failed'}).`;
+        }
+      });
+  },
 });
 
 const guardian = new GeminiLiveGuardian({
@@ -331,6 +384,7 @@ const guardian = new GeminiLiveGuardian({
 
 const spatialHud = new AurallisionSpatialHud({
   vdoVideoElement: els.vdoDisplayVideo,
+  getVdoVideoSource: () => guardian.vdoService.getDisplayDrawable(),
   onQuickDismiss: () => {
     feedback.flushAudio();
     clearEdgeGlows();
@@ -402,17 +456,20 @@ function isWebXRAvailable() {
 
 function syncVdoVisualMonitorState() {
   const activeLink = (els.vdoNinjaInput?.value || guardian?.vdoNinjaLink || '').trim();
-  const hohActive = hasHardOfHearingOptions(currentProfile);
+  const parsedLink = parseVdoNinjaInput(activeLink);
   const setupOpen = Boolean(els.setupOverlay && !els.setupOverlay.hidden);
   const isPresenting = Boolean(xb.core?.renderer?.xr?.isPresenting);
-  const guardianActive = Boolean(
-    guardian && guardian.shouldRun && guardian.status !== 'idle'
-  );
-  const eligibleToDisplay = Boolean(activeLink && hohActive && (guardianActive || !setupOpen));
+  const liveDrawable = guardian?.vdoService?.getDisplayDrawable?.() || null;
+  const isStreaming = Boolean(vdoRuntimeState.isStreaming || liveDrawable);
+
+  // Display whenever a valid VDO.Ninja link is configured and user has not checked "Hide Viewport"
+  const eligibleToDisplay = Boolean(parsedLink);
   const shouldDisplayVdo = Boolean(eligibleToDisplay && !vdoViewportPrefs.hidden);
 
   let statusText = 'Waiting for VDO.Ninja...';
-  if (vdoRuntimeState.state === 'connecting') {
+  if (isStreaming) {
+    statusText = 'Rear VDO Live';
+  } else if (vdoRuntimeState.state === 'connecting') {
     statusText = 'Connecting VDO...';
   } else if (vdoRuntimeState.state === 'error') {
     statusText = 'VDO link error';
@@ -420,7 +477,18 @@ function syncVdoVisualMonitorState() {
     statusText = 'VDO disconnected';
   }
 
-  const isStreaming = Boolean(vdoRuntimeState.isStreaming);
+  // Inline Setup Live VDO Preview row (lets user verify stream immediately before entering XR)
+  if (els.vdoSetupPreviewRow) {
+    els.vdoSetupPreviewRow.hidden = !activeLink;
+    if (els.vdoSetupPreviewTitle) {
+      els.vdoSetupPreviewTitle.textContent = isStreaming
+        ? '● VDO.Ninja Rear Stream Live'
+        : vdoRuntimeState.state === 'error'
+          ? '⚠ VDO.Ninja Link Issue'
+          : '◌ Connecting VDO.Ninja Stream...';
+    }
+  }
+  syncVdoSetupPreviewLoop(Boolean(setupOpen && activeLink));
 
   // 1. 2D / Non-immersive PiP Monitor (customizable 8 positions, scalable, hideable)
   if (els.vdoPipCard) {
@@ -454,6 +522,44 @@ function syncVdoVisualMonitorState() {
     statusText,
     xrPresenting: isPresenting,
   });
+}
+
+function syncVdoSetupPreviewLoop(shouldRunPreview) {
+  if (!shouldRunPreview) {
+    if (vdoSetupPreviewTimer) {
+      clearInterval(vdoSetupPreviewTimer);
+      vdoSetupPreviewTimer = null;
+    }
+    return;
+  }
+  if (vdoSetupPreviewTimer) return;
+
+  vdoSetupPreviewTimer = setInterval(() => {
+    const canvas = els.vdoSetupPreviewCanvas;
+    if (!canvas || els.setupOverlay?.hidden) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    const vid = guardian?.vdoService?.getDisplayDrawable?.();
+    if (vid && vid.readyState >= 2 && vid.videoWidth > 0) {
+      ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
+      if (!vdoRuntimeState.isStreaming) {
+        vdoRuntimeState.isStreaming = true;
+        syncVdoVisualMonitorState();
+      }
+    } else {
+      ctx.fillStyle = '#07090e';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = 'rgba(255,255,255,0.72)';
+      ctx.font = '600 12px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(
+        vdoRuntimeState.state === 'error' ? 'Invalid Link' : 'Waiting for video...',
+        canvas.width / 2,
+        canvas.height / 2
+      );
+    }
+  }, 90);
 }
 
 function applyDeviceOpticsState() {
@@ -754,16 +860,23 @@ function renderWebAiStatus(st) {
   if (els.optWebaiVdo && st?.prefs) {
     els.optWebaiVdo.checked = st.prefs.enableVdoReflex;
   }
+  if (els.optWebaiFace && st?.prefs) {
+    els.optWebaiFace.checked = st.prefs.enableFaceRecognition;
+  }
 
   if (els.webaiStatusBadge && st) {
     const parts = [];
-    if (st.audio?.state === 'ready') parts.push('YAMNet Ready');
-    else if (st.audio?.state === 'loading') parts.push('Loading YAMNet...');
-    if (st.vdo?.state === 'ready') parts.push('EfficientDet Ready');
-    else if (st.vdo?.state === 'loading') parts.push('Loading EfficientDet...');
+    if (st.audio?.state === 'ready') parts.push('YAMNet');
+    else if (st.audio?.state === 'loading') parts.push('YAMNet...');
+    if (st.vdo?.state === 'ready') parts.push('EfficientDet');
+    else if (st.vdo?.state === 'loading') parts.push('EfficientDet...');
+    if (st.face?.state === 'ready') parts.push('FaceID');
+    else if (st.face?.state === 'loading') parts.push('FaceID...');
 
     const cueCount = st.trainedClasses?.length || 0;
-    if (cueCount > 0) parts.push(`${cueCount} Firestore Cue${cueCount > 1 ? 's' : ''}`);
+    const faceCount = st.trainedFaces?.length || 0;
+    if (cueCount > 0) parts.push(`${cueCount} Cue${cueCount > 1 ? 's' : ''}`);
+    if (faceCount > 0) parts.push(`${faceCount} Face${faceCount > 1 ? 's' : ''}`);
     els.webaiStatusBadge.textContent = parts.length ? parts.join(' • ') : 'WebAI Ready on Activate';
   }
 
@@ -786,6 +899,27 @@ function renderWebAiStatus(st) {
       chip.appendChild(labelSpan);
       chip.appendChild(delBtn);
       els.trainedCuesList.appendChild(chip);
+    }
+  }
+
+  if (els.trainedFacesList && st) {
+    els.trainedFacesList.textContent = '';
+    const faces = Array.isArray(st.trainedFaces) ? st.trainedFaces : [];
+    for (const person of faces) {
+      const chip = document.createElement('span');
+      chip.className = 'cue-chip';
+      const labelSpan = document.createElement('span');
+      labelSpan.textContent = `[FaceID] ${person.label} (${person.sampleCount || 0}f)`;
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.textContent = '×';
+      delBtn.setAttribute('aria-label', `Delete enrolled face ${person.label}`);
+      delBtn.addEventListener('click', () => {
+        localReflex.removeFace(person.id);
+      });
+      chip.appendChild(labelSpan);
+      chip.appendChild(delBtn);
+      els.trainedFacesList.appendChild(chip);
     }
   }
 }
@@ -847,6 +981,9 @@ function handleGuardianEvent(ev) {
         : 'Sensors Off';
 
       spatialHud.setStatus(ev.status, ev.detail, sensorSummary);
+      voiceNav.setCloudTranscriptActive(
+        Boolean(ev.status === 'active' && ev.hasMic && !guardian.isPaused)
+      );
 
       if (ev.status === 'offline') {
         els.srUrgent.textContent = 'Guardian offline. Not monitoring. Reconnecting automatically.';
@@ -905,18 +1042,18 @@ function handleGuardianEvent(ev) {
       syncVdoVisualMonitorState();
 
       if (els.vdoStatusText) {
-        const showingHud = hasHardOfHearingOptions(currentProfile);
+        const showingHud = !vdoViewportPrefs.hidden;
         if (ev.state === 'streaming') {
           els.vdoStatusText.textContent = showingHud
-            ? `Connected: ${ev.detail} (live in Rear-View HUD + informing Gemini Live).`
-            : `Connected: ${ev.detail} (hidden offscreen — informing Gemini Live).`;
+            ? `Connected: ${ev.detail} (live in Rear-View HUD + informing Gemini Live & WebAI).`
+            : `Connected: ${ev.detail} (viewport hidden — informing Gemini Live & WebAI).`;
         } else if (ev.state === 'connecting') {
           els.vdoStatusText.textContent = ev.detail;
         } else if (ev.state === 'error' || ev.state === 'disconnected') {
           els.vdoStatusText.textContent = ev.detail;
         } else {
           els.vdoStatusText.textContent =
-            'Local camera stays hidden offscreen. If a VDO.Ninja link is provided and any Deaf / Hard of Hearing options are enabled, a live Rear-View VDO monitor appears in your HUD.';
+            'Paste a VDO.Ninja view link or Stream ID above to connect your rear camera.';
         }
       }
       break;
@@ -924,10 +1061,21 @@ function handleGuardianEvent(ev) {
 
     case 'vdo_capture_active': {
       if (els.vdoStatusText) {
-        const showingHud = hasHardOfHearingOptions(currentProfile);
+        const showingHud = !vdoViewportPrefs.hidden;
         els.vdoStatusText.textContent = showingHud
           ? 'Rear VDO.Ninja stream split active: live in Rear-View HUD + sending rear-camera frames to Gemini Live.'
           : 'Rear VDO.Ninja stream active: sending rear-camera frames offscreen to Gemini Live.';
+      }
+      break;
+    }
+
+    case 'voice_transcript': {
+      const matchedCmd = voiceNav.processTranscript(ev.text, {
+        isFinal: Boolean(ev.isFinal),
+      });
+      if (matchedCmd) {
+        // Prevent Gemini Live from reading out an unrelated conversational reply to a menu command
+        feedback.flushAudio();
       }
       break;
     }
@@ -967,6 +1115,8 @@ authVault.onChange(async (state) => {
     els.launchBtn.disabled = true;
     els.geminiKeyInput.value = '';
     localReflex.hydrateWeights(null);
+    localReflex.hydrateFaceWeights(null);
+    voiceNav.setCloudTranscriptActive(false);
     vdoRuntimeState = { state: 'idle', detail: '', isStreaming: false };
     syncVdoVisualMonitorState();
     applyDeviceOpticsState();
@@ -988,6 +1138,7 @@ authVault.onChange(async (state) => {
 
     if (state.eventType === 'signed_in') {
       localReflex.hydrateWeights(state.reflexWeights || null);
+      localReflex.hydrateFaceWeights(state.faceWeights || null);
     }
 
     els.userName.textContent = state.user.displayName || 'Google Account';
@@ -1119,10 +1270,15 @@ for (const toggleEl of [els.optCaptions, els.optHud, els.optAudio]) {
 
 if (els.setupXrBtn) {
   els.setupXrBtn.addEventListener('click', async () => {
+    voiceNav.nudgeFromUserGesture();
+    guardian.vdoService.resumePlayback();
     const xrPromise = xrInitialized ? requestImmersiveXRWithGesture() : null;
     const profile = readProfileFromForm();
     const vdoNinjaLink = saveVdoNinjaLink(els.vdoNinjaInput?.value || '');
     applyProfileToVisuals(profile);
+    if (vdoNinjaLink) {
+      guardian.setVdoNinjaLink(vdoNinjaLink).catch(() => {});
+    }
 
     if (!xrInitialized) {
       await initXRBlocks();
@@ -1239,19 +1395,117 @@ if (els.optTriggers) {
   });
 }
 
-if (els.optWebaiAudio || els.optWebaiVdo) {
+if (els.optWebaiAudio || els.optWebaiVdo || els.optWebaiFace) {
   const initPrefs = localReflex.prefs;
   if (els.optWebaiAudio) els.optWebaiAudio.checked = initPrefs.enableAudioReflex;
   if (els.optWebaiVdo) els.optWebaiVdo.checked = initPrefs.enableVdoReflex;
+  if (els.optWebaiFace) els.optWebaiFace.checked = initPrefs.enableFaceRecognition;
 
   const onToggleWebAi = () => {
     localReflex.setPreferences({
       enableAudioReflex: els.optWebaiAudio ? els.optWebaiAudio.checked : true,
       enableVdoReflex: els.optWebaiVdo ? els.optWebaiVdo.checked : true,
+      enableFaceRecognition: els.optWebaiFace ? els.optWebaiFace.checked : true,
     });
   };
   els.optWebaiAudio?.addEventListener('change', onToggleWebAi);
   els.optWebaiVdo?.addEventListener('change', onToggleWebAi);
+  els.optWebaiFace?.addEventListener('change', onToggleWebAi);
+}
+
+if (els.faceSourceSelect && els.faceFileRow) {
+  const syncFaceSourceUi = () => {
+    els.faceFileRow.hidden = els.faceSourceSelect.value !== 'video_file';
+  };
+  syncFaceSourceUi();
+  els.faceSourceSelect.addEventListener('change', syncFaceSourceUi);
+}
+
+if (els.trainFaceBtn) {
+  els.trainFaceBtn.addEventListener('click', async () => {
+    const label = els.faceNameInput?.value?.trim() || '';
+    const source = els.faceSourceSelect?.value || 'front';
+    const videoFile = els.faceVideoFile?.files?.[0] || null;
+    if (!label) {
+      if (els.facePreviewRow) els.facePreviewRow.hidden = false;
+      if (els.faceTrainStatus) {
+        els.faceTrainStatus.textContent =
+          'Enter the person\'s name first (e.g., "Alex" or "Mom").';
+      }
+      els.faceNameInput?.focus();
+      return;
+    }
+
+    els.trainFaceBtn.disabled = true;
+    if (els.facePreviewRow) els.facePreviewRow.hidden = false;
+    try {
+      if (source === 'vdo' && !guardian.vdoService.getCaptureDrawable()) {
+        const vdoLink = saveVdoNinjaLink(els.vdoNinjaInput?.value || '');
+        if (!vdoLink) {
+          throw new Error('Paste a VDO.Ninja rear-camera link above before training from Rear VDO.');
+        }
+        if (els.faceTrainStatus) {
+          els.faceTrainStatus.textContent = 'Connecting to VDO.Ninja rear stream for face capture...';
+        }
+        await guardian.setVdoNinjaLink(vdoLink);
+        const waitStart = Date.now();
+        while (!guardian.vdoService.getCaptureDrawable() && Date.now() - waitStart < 7000) {
+          await new Promise((r) => setTimeout(r, 200));
+        }
+      }
+
+      if (els.faceTrainStatus) {
+        els.faceTrainStatus.textContent =
+          source === 'video_file'
+            ? `Analyzing local video frames for "${label}"...`
+            : `Capturing 5s of face video for "${label}" — gently turn head left/center/right...`;
+      }
+
+      const { person } = await localReflex.trainFaceFromVideo({
+        label,
+        source,
+        videoFile,
+        tier: 2,
+        durationMs: 5000,
+        getFrontDrawable: () => guardian.getFrontCaptureDrawable(),
+        getVdoDrawable: () => guardian.vdoService.getCaptureDrawable(),
+        onProgress: ({ collected, faceDetected, previewBitmap }) => {
+          if (previewBitmap && els.faceCropCanvas) {
+            const ctx = els.faceCropCanvas.getContext('2d');
+            if (ctx) {
+              ctx.clearRect(0, 0, els.faceCropCanvas.width, els.faceCropCanvas.height);
+              ctx.drawImage(
+                previewBitmap,
+                0,
+                0,
+                els.faceCropCanvas.width,
+                els.faceCropCanvas.height
+              );
+            }
+            try {
+              previewBitmap.close?.();
+            } catch {}
+          }
+          if (els.faceTrainStatus) {
+            els.faceTrainStatus.textContent = faceDetected
+              ? `Face locked for "${label}" — ${collected} pose embedding(s) captured...`
+              : `Looking for a clear face in video... (${collected} captured so far)`;
+          }
+        },
+      });
+
+      if (els.faceNameInput) els.faceNameInput.value = '';
+      if (els.faceTrainStatus) {
+        els.faceTrainStatus.textContent = `Enrolled "${person.label}" (${person.sampleCount} face frames) — syncing f16 weights to Firestore...`;
+      }
+    } catch (err) {
+      if (els.faceTrainStatus) {
+        els.faceTrainStatus.textContent = err?.message || 'Could not train face model.';
+      }
+    } finally {
+      els.trainFaceBtn.disabled = false;
+    }
+  });
 }
 
 if (els.trainCueBtn) {
@@ -1335,22 +1589,56 @@ function syncVdoInputControls() {
   if (els.clearVdoBtn) {
     els.clearVdoBtn.hidden = !val;
   }
+  if (els.connectVdoBtn) {
+    els.connectVdoBtn.disabled = !val;
+  }
+}
+
+function connectCurrentVdoLinkImmediate() {
+  const link = saveVdoNinjaLink(els.vdoNinjaInput?.value || '');
+  syncVdoInputControls();
+  syncVdoVisualMonitorState();
+  if (!link) return;
+  guardian.vdoService.resumePlayback();
+  guardian.setVdoNinjaLink(link).catch((err) => {
+    console.warn('[Aurallision] VDO.Ninja connect warning:', err);
+  });
 }
 
 if (els.vdoNinjaInput) {
   els.vdoNinjaInput.value = getInitialVdoNinjaLink();
   syncVdoInputControls();
+  if (els.vdoNinjaInput.value.trim()) {
+    // Auto-connect saved VDO.Ninja stream immediately so live preview is ready
+    guardian.setVdoNinjaLink(els.vdoNinjaInput.value.trim()).catch(() => {});
+  }
   els.vdoNinjaInput.addEventListener('input', () => {
-    saveVdoNinjaLink(els.vdoNinjaInput.value);
+    const saved = saveVdoNinjaLink(els.vdoNinjaInput.value);
     syncVdoInputControls();
     syncVdoVisualMonitorState();
+    if (vdoInputDebounceTimer) clearTimeout(vdoInputDebounceTimer);
+    if (saved && parseVdoNinjaInput(saved)) {
+      vdoInputDebounceTimer = setTimeout(() => {
+        guardian.setVdoNinjaLink(saved).catch(() => {});
+      }, 550);
+    } else if (!saved) {
+      guardian.setVdoNinjaLink('').catch(() => {});
+    }
+  });
+}
+
+if (els.connectVdoBtn) {
+  els.connectVdoBtn.addEventListener('click', () => {
+    connectCurrentVdoLinkImmediate();
   });
 }
 
 if (els.clearVdoBtn) {
   els.clearVdoBtn.addEventListener('click', () => {
+    if (vdoInputDebounceTimer) clearTimeout(vdoInputDebounceTimer);
     if (els.vdoNinjaInput) els.vdoNinjaInput.value = '';
     clearSavedVdoNinjaLink();
+    guardian.setVdoNinjaLink('').catch(() => {});
     vdoRuntimeState = { state: 'idle', detail: '', isStreaming: false };
     syncVdoInputControls();
     syncVdoVisualMonitorState();
@@ -1377,6 +1665,9 @@ els.launchBtn.addEventListener('click', async () => {
     setSetupFeedback('Save a valid Gemini API key first.', true);
     return;
   }
+
+  voiceNav.nudgeFromUserGesture();
+  guardian.vdoService.resumePlayback();
 
   // Kick off WebXR requestSession synchronously on tick 0 of the click gesture,
   // and wait for XR transition to settle before starting getUserMedia in Guardian.
@@ -1437,6 +1728,12 @@ els.launchBtn.addEventListener('click', async () => {
 });
 
 els.closeSetupBtn.addEventListener('click', async () => {
+  voiceNav.nudgeFromUserGesture();
+  guardian.vdoService.resumePlayback();
+  const updatedLink = saveVdoNinjaLink(els.vdoNinjaInput?.value || '');
+  if (updatedLink !== guardian.vdoNinjaLink) {
+    guardian.setVdoNinjaLink(updatedLink).catch(() => {});
+  }
   const xrPromise =
     xrInitialized && isWebXRAvailable() ? requestImmersiveXRWithGesture() : null;
   els.setupOverlay.hidden = true;
@@ -1522,8 +1819,285 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
-// Boot device/optics detection, XR Blocks pre-check, and Firebase Auth Vault on page load
+// ---------- Hands-Free Voice-Only Menu Navigation ----------
+
+function showVoiceToast(label) {
+  spatialHud.showVoiceFeedback(label);
+  if (els.voiceStatusPill) {
+    els.voiceStatusPill.textContent = `🎙 Voice: ${label}`;
+    els.voiceStatusPill.hidden = false;
+    if (voiceStatusPillTimer) clearTimeout(voiceStatusPillTimer);
+    voiceStatusPillTimer = setTimeout(() => {
+      if (els.voiceStatusPill) els.voiceStatusPill.hidden = true;
+    }, 2400);
+  }
+  if (els.srPolite) {
+    els.srPolite.textContent = `Voice command: ${label}`;
+  }
+}
+
+function executeVoiceMenuCommand(cmd) {
+  if (!cmd) return;
+  feedback.playEarcon('active');
+
+  switch (cmd.id) {
+    case 'open_menu':
+      spatialHud.setMenuExpanded(true);
+      showVoiceToast('Menu Opened');
+      break;
+    case 'close_menu':
+      spatialHud.setMenuExpanded(false);
+      showVoiceToast('Menu Closed');
+      break;
+    case 'toggle_menu':
+      spatialHud.toggleMenu();
+      showVoiceToast(spatialHud.menuExpanded ? 'Menu Opened' : 'Menu Closed');
+      break;
+    case 'tab_prompts':
+      spatialHud.setMenuExpanded(true);
+      spatialHud.setMenuTab('prompts');
+      showVoiceToast('Prompts Tab');
+      break;
+    case 'tab_rear':
+      spatialHud.setMenuExpanded(true);
+      spatialHud.setMenuTab('rear');
+      showVoiceToast('Rear Cam Controls');
+      break;
+    case 'tab_ask':
+      spatialHud.setMenuExpanded(true);
+      spatialHud.setMenuTab('ask');
+      showVoiceToast('Ask / Speak Tab');
+      break;
+    case 'cursor_next': {
+      const focused = spatialHud.moveVoiceFocus(1);
+      if (focused) showVoiceToast(`Focus: ${focused}`);
+      break;
+    }
+    case 'cursor_prev': {
+      const focused = spatialHud.moveVoiceFocus(-1);
+      if (focused) showVoiceToast(`Focus: ${focused}`);
+      break;
+    }
+    case 'cursor_select': {
+      const activated = spatialHud.activateVoiceFocusedButton();
+      if (activated) showVoiceToast(`Selected: ${activated}`);
+      break;
+    }
+    case 'vdo_position':
+      applyVdoViewportPrefs({
+        ...vdoViewportPrefs,
+        hidden: false,
+        position: cmd.position,
+      });
+      showVoiceToast(cmd.label);
+      break;
+    case 'vdo_hide':
+      applyVdoViewportPrefs({ ...vdoViewportPrefs, hidden: true });
+      showVoiceToast('Rear Cam Hidden');
+      break;
+    case 'vdo_show':
+      applyVdoViewportPrefs({ ...vdoViewportPrefs, hidden: false });
+      showVoiceToast('Rear Cam Shown');
+      break;
+    case 'vdo_smaller': {
+      els.vdoPipCard?.classList.remove('zoomed');
+      const nextScale = Math.max(
+        0.45,
+        Math.round((vdoViewportPrefs.scale - 0.12) * 100) / 100
+      );
+      applyVdoViewportPrefs({ ...vdoViewportPrefs, hidden: false, scale: nextScale });
+      showVoiceToast(`Rear Cam ${Math.round(nextScale * 100)}%`);
+      break;
+    }
+    case 'vdo_larger': {
+      els.vdoPipCard?.classList.remove('zoomed');
+      const nextScale = Math.min(
+        1.5,
+        Math.round((vdoViewportPrefs.scale + 0.12) * 100) / 100
+      );
+      applyVdoViewportPrefs({ ...vdoViewportPrefs, hidden: false, scale: nextScale });
+      showVoiceToast(`Rear Cam ${Math.round(nextScale * 100)}%`);
+      break;
+    }
+    case 'vdo_zoom':
+      spatialHud.toggleVdoZoom(true);
+      els.vdoPipCard?.classList.add('zoomed');
+      showVoiceToast('Rear Cam Zoomed');
+      break;
+    case 'vdo_unzoom':
+      spatialHud.toggleVdoZoom(false);
+      els.vdoPipCard?.classList.remove('zoomed');
+      showVoiceToast('Rear Cam Unzoomed');
+      break;
+    case 'vdo_cycle_pos': {
+      const ids = VDO_VIEWPORT_POSITIONS.map((p) => p.id);
+      const idx = ids.indexOf(vdoViewportPrefs.position);
+      const nextPos = ids[(idx + 1) % ids.length];
+      applyVdoViewportPrefs({ ...vdoViewportPrefs, hidden: false, position: nextPos });
+      showVoiceToast(`Rear Cam → ${nextPos.replace('_', ' ')}`);
+      break;
+    }
+    case 'show_alerts':
+      spatialHud.setMenuExpanded(true);
+      spatialHud.toggleHistoryPanel(true);
+      showVoiceToast('Recent Alerts');
+      break;
+    case 'hide_alerts':
+      spatialHud.toggleHistoryPanel(false);
+      showVoiceToast('Alerts Closed');
+      break;
+    case 'dismiss_alert':
+      feedback.flushAudio();
+      clearEdgeGlows();
+      spatialHud.dismissAlert();
+      showVoiceToast('Alert Dismissed');
+      break;
+    case 'show_phrases':
+      spatialHud.setMenuExpanded(true);
+      spatialHud.setMenuTab('prompts');
+      spatialHud.togglePhrasesPanel(true);
+      showVoiceToast('Quick Phrases');
+      break;
+    case 'hide_phrases':
+      spatialHud.togglePhrasesPanel(false);
+      showVoiceToast('Phrases Closed');
+      break;
+    case 'phrase_excuse':
+    case 'phrase_repeat':
+    case 'phrase_deaf':
+    case 'phrase_moment':
+    case 'speak_custom':
+      if (cmd.text) {
+        feedback.speakLocal(cmd.text, { force: true, interrupt: true });
+        spatialHud.togglePhrasesPanel(false);
+        showVoiceToast(cmd.label);
+      }
+      break;
+    case 'quick_safety':
+    case 'quick_noise':
+    case 'quick_stove':
+    case 'quick_orient':
+      spatialHud.triggerButtonById(cmd.id);
+      showVoiceToast(cmd.label);
+      break;
+    case 'pause_guardian':
+      guardian.setPaused(true);
+      voiceNav.setCloudTranscriptActive(false);
+      showVoiceToast('Guardian Paused');
+      break;
+    case 'resume_guardian':
+      guardian.setPaused(false);
+      voiceNav.setCloudTranscriptActive(
+        Boolean(guardian.shouldRun && guardian.status === 'active' && guardian.hasMic)
+      );
+      showVoiceToast('Guardian Resumed');
+      break;
+    case 'quiet_on':
+      if (!currentProfile.quietShield) toggleQuietShield();
+      showVoiceToast('Quiet Shield ON');
+      break;
+    case 'quiet_off':
+      if (currentProfile.quietShield) toggleQuietShield();
+      showVoiceToast('Quiet Shield OFF');
+      break;
+    case 'quiet_toggle':
+      toggleQuietShield();
+      showVoiceToast('Toggled Quiet Shield');
+      break;
+    case 'open_setup': {
+      const activeSession = xb.core?.renderer?.xr?.getSession?.();
+      if (activeSession) activeSession.end().catch(() => {});
+      hydrateProfileForm(currentProfile);
+      els.setupOverlay.hidden = false;
+      applyDeviceOpticsState();
+      showVoiceToast('Opened Setup');
+      break;
+    }
+    case 'close_setup':
+      if (!els.setupOverlay.hidden && !els.closeSetupBtn.hidden) {
+        els.closeSetupBtn.click();
+        showVoiceToast('Returned to Guardian');
+      }
+      break;
+    case 'activate_guardian':
+      if (!els.launchBtn.disabled) {
+        els.launchBtn.click();
+        showVoiceToast('Activating Guardian');
+      }
+      break;
+    case 'enter_xr':
+      requestImmersiveXRWithGesture();
+      showVoiceToast('Entering XR');
+      break;
+    case 'voice_help':
+      spatialHud.setCaption(VOICE_COMMAND_CHEATSHEET);
+      setSetupFeedback(VOICE_COMMAND_CHEATSHEET, false);
+      if (currentProfile.outputs?.spokenAudio) {
+        feedback.speakLocal(VOICE_COMMAND_CHEATSHEET, { force: true, interrupt: true });
+      }
+      showVoiceToast('Showing Voice Commands');
+      break;
+    case 'voice_nav_off':
+      voiceNav.setEnabled(false);
+      if (els.optVoiceNav) els.optVoiceNav.checked = false;
+      spatialHud.setVoiceNavEnabled(false);
+      showVoiceToast('Voice Navigation Off');
+      break;
+    default:
+      break;
+  }
+}
+
+const voiceNav = new VoiceMenuNavigator({
+  getContext: () => ({
+    menuExpanded: Boolean(spatialHud.menuExpanded),
+    phrasesOpen: Boolean(spatialHud.showPhrasesPanel),
+    alertVisible: Boolean(spatialHud.currentAlert),
+    setupOpen: Boolean(els.setupOverlay && !els.setupOverlay.hidden),
+  }),
+  onCommand: (cmd) => executeVoiceMenuCommand(cmd),
+  onListeningChange: (st) => {
+    spatialHud.setVoiceNavEnabled(st.enabled);
+    if (els.voiceNavBadge) {
+      if (!st.enabled) {
+        els.voiceNavBadge.textContent = 'Voice menu navigation disabled.';
+      } else if (st.mode === 'gemini_live') {
+        els.voiceNavBadge.textContent =
+          '🎙 Voice Menu Active (via Guardian Mic) — say "Open menu", "Next", "Select"';
+      } else if (st.mode === 'web_speech') {
+        els.voiceNavBadge.textContent =
+          '🎙 Voice Menu Listening — say "Open menu", "Next", "Select", "Activate guardian"';
+      } else {
+        els.voiceNavBadge.textContent =
+          '🎙 Voice Menu Enabled — say "Open menu", "Next", "Select", "Rear cam top left"';
+      }
+    }
+  },
+});
+
+if (els.optVoiceNav) {
+  els.optVoiceNav.checked = voiceNav.enabled;
+  spatialHud.setVoiceNavEnabled(voiceNav.enabled);
+  els.optVoiceNav.addEventListener('change', () => {
+    const on = voiceNav.setEnabled(els.optVoiceNav.checked);
+    spatialHud.setVoiceNavEnabled(on);
+    if (on) voiceNav.nudgeFromUserGesture();
+  });
+}
+
+if (els.voiceCommandsBtn) {
+  els.voiceCommandsBtn.addEventListener('click', () => {
+    voiceNav.nudgeFromUserGesture();
+    setSetupFeedback(VOICE_COMMAND_CHEATSHEET, false);
+    if (currentProfile.outputs?.spokenAudio) {
+      feedback.speakLocal(VOICE_COMMAND_CHEATSHEET, { force: true, interrupt: true });
+    }
+  });
+}
+
+// Boot device/optics detection, XR Blocks pre-check, Voice Nav, and Firebase Auth Vault on page load
 document.addEventListener('DOMContentLoaded', async () => {
+  voiceNav.setEnabled(voiceNav.enabled);
   detectBrowserDeviceProfile()
     .then((detected) => {
       deviceProfile = detected;
