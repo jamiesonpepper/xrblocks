@@ -1027,11 +1027,20 @@ async function processAudioWindow(windowCopy, options) {
   }
 }
 
-// ---------- Rear-VDO Vision & Looming Inference Step ----------
+function isVisualModality(mod) {
+  return mod === 'video' || mod === 'vdo';
+}
 
-async function processVdoBitmap(bitmap, timestampMs, options) {
+// ---------- Front-Camera Custom Video Cue Training & Inference Step ----------
+
+async function processFrontVideoBitmap(bitmap, timestampMs) {
   const startMs = performance.now();
   try {
+    const isTrainingVisual =
+      activeTrainingSession && isVisualModality(activeTrainingSession.modality);
+    const hasCustomVisual = customModel.classes.some((c) => isVisualModality(c.modality));
+    if (!isTrainingVisual && !hasCustomVisual) return;
+
     const detector = await ensureObjectDetector();
     const bw = bitmap.width || 320;
     const bh = bitmap.height || 180;
@@ -1039,12 +1048,8 @@ async function processVdoBitmap(bitmap, timestampMs, options) {
     const detections = result?.detections || [];
     const inferMs = Math.max(1, Math.round(performance.now() - startMs));
 
-    // Extract 12x12 coarse colour grid only when training or running custom VDO cues
     let patchPixels = null;
-    const hasCustomVdo =
-      (activeTrainingSession && activeTrainingSession.modality === 'vdo') ||
-      customModel.classes.some((c) => c.modality === 'vdo');
-    if (hasCustomVdo && typeof OffscreenCanvas !== 'undefined') {
+    if (typeof OffscreenCanvas !== 'undefined') {
       if (!offscreenVdoCanvas) {
         offscreenVdoCanvas = new OffscreenCanvas(12, 12);
         offscreenVdoCtx = offscreenVdoCanvas.getContext('2d', {
@@ -1055,44 +1060,61 @@ async function processVdoBitmap(bitmap, timestampMs, options) {
       patchPixels = offscreenVdoCtx.getImageData(0, 0, 12, 12).data;
     }
 
-    if (hasCustomVdo) {
-      const vdoEmbedding = buildVdoEmbedding(detections, bw, bh, patchPixels);
-      if (activeTrainingSession && activeTrainingSession.modality === 'vdo') {
-        activeTrainingSession.samples.push(vdoEmbedding);
-        self.postMessage({
-          type: 'training_progress',
-          id: activeTrainingSession.id,
-          collected: activeTrainingSession.samples.length,
-        });
-      }
-      if (customModel.classes.some((c) => c.modality === 'vdo')) {
-        const scores = await runCustomHead(vdoEmbedding);
-        for (let k = 0; k < customModel.classes.length; k++) {
-          const cls = customModel.classes[k];
-          if (cls.modality !== 'vdo') continue;
-          const prob = scores[k];
-          const thresh = Number(cls.threshold || 0.78);
-          const streak = prob >= thresh ? (customCueStreaks.get(cls.id) || 0) + 1 : 0;
-          customCueStreaks.set(cls.id, streak);
-          if (streak >= 2 && canFireAlert(`custom:${cls.id}`, 7000)) {
-            self.postMessage({
-              type: 'reflex_alert',
-              source: 'custom_vdo',
-              inferMs,
-              alert: {
-                tier: cls.tier || 2,
-                category: 'hazard',
-                direction: 'behind',
-                headline: `${cls.label.toUpperCase()} (BEHIND)`,
-                detail: `Local VDO WebAI matched your trained rear cue (${Math.round(prob * 100)}%, ${inferMs}ms).`,
-              },
-            });
-          }
+    const visualEmbedding = buildVdoEmbedding(detections, bw, bh, patchPixels);
+    if (isTrainingVisual) {
+      activeTrainingSession.samples.push(visualEmbedding);
+      self.postMessage({
+        type: 'training_progress',
+        id: activeTrainingSession.id,
+        collected: activeTrainingSession.samples.length,
+      });
+    }
+
+    if (hasCustomVisual) {
+      const scores = await runCustomHead(visualEmbedding);
+      for (let k = 0; k < customModel.classes.length; k++) {
+        const cls = customModel.classes[k];
+        if (!isVisualModality(cls.modality)) continue;
+        const prob = scores[k];
+        const thresh = Number(cls.threshold || 0.78);
+        const streak = prob >= thresh ? (customCueStreaks.get(cls.id) || 0) + 1 : 0;
+        customCueStreaks.set(cls.id, streak);
+        if (streak >= 2 && canFireAlert(`custom:${cls.id}`, 7000)) {
+          self.postMessage({
+            type: 'reflex_alert',
+            source: 'custom_video',
+            inferMs,
+            alert: {
+              tier: cls.tier || 2,
+              category: 'hazard',
+              direction: 'front',
+              headline: `${cls.label.toUpperCase()} (AHEAD)`,
+              detail: `Local WebAI matched your trained front-camera cue (${Math.round(prob * 100)}%, ${inferMs}ms).`,
+            },
+          });
         }
       }
     }
+  } finally {
+    try {
+      bitmap.close?.();
+    } catch {}
+  }
+}
 
+// ---------- Rear-VDO Built-In Looming Hazard Reflex Step (Zero Training on VDO) ----------
+
+async function processVdoBitmap(bitmap, timestampMs, options) {
+  const startMs = performance.now();
+  try {
     if (!options?.enableBuiltinVdo) return;
+
+    const detector = await ensureObjectDetector();
+    const bw = bitmap.width || 320;
+    const bh = bitmap.height || 180;
+    const result = detector.detect(bitmap);
+    const detections = result?.detections || [];
+    const inferMs = Math.max(1, Math.round(performance.now() - startMs));
 
     // Looming / time-to-collision tracking per hazard class behind the user
     const nowMs = timestampMs || Date.now();
@@ -1261,10 +1283,9 @@ function finalizeActiveTraining() {
     self.postMessage({
       type: 'training_error',
       id: session.id,
-      message:
-        session.modality === 'vdo'
-          ? 'No VDO.Ninja video frames were captured. Ensure your VDO.Ninja rear stream is connected first.'
-          : 'No audio frames exceeded background silence. Make sure the sound is playing near your microphone.',
+      message: isVisualModality(session.modality)
+        ? 'No front-facing camera video frames were captured. Allow camera permission and keep the target in front view.'
+        : 'No audio frames exceeded background silence. Make sure the sound is playing near your microphone.',
     });
     return;
   }
@@ -1300,9 +1321,9 @@ function finalizeActiveTraining() {
         ? customModel.classes[existingIdx].id
         : `cue_${Date.now().toString(36)}`,
     label: session.label.slice(0, 48),
-    modality: session.modality,
+    modality: isVisualModality(session.modality) ? 'video' : 'audio',
     tier: session.tier || 2,
-    direction: session.modality === 'vdo' ? 'behind' : 'around',
+    direction: isVisualModality(session.modality) ? 'front' : 'around',
     sampleCount: session.samples.length,
     threshold: 0.78,
   };
@@ -1700,7 +1721,8 @@ function hydrateFaceModel(payload) {
   invalidateUploadedGpuWeights('face');
 }
 
-async function processFaceBitmap(bitmap, source = 'front', timestampMs = Date.now()) {
+async function processFaceBitmap(bitmap, _source = 'front', timestampMs = Date.now()) {
+  const source = 'front';
   const startMs = performance.now();
   try {
     const isTraining = Boolean(activeFaceTrainingSession);
@@ -1774,18 +1796,15 @@ async function processFaceBitmap(bitmap, source = 'front', timestampMs = Date.no
       if (k === bestIdx && bestProb >= thresh && marginOk) {
         const streak = (faceMatchStreaks.get(cls.id) || 0) + 1;
         faceMatchStreaks.set(cls.id, streak);
-        if (streak >= 2 && canFireAlert(`face:${cls.id}:${source}`, 16000)) {
-          const isRear = source === 'vdo';
-          const direction = isRear
-            ? 'behind'
-            : faceRes.cx < 0.34
+        if (streak >= 2 && canFireAlert(`face:${cls.id}:front`, 16000)) {
+          const direction =
+            faceRes.cx < 0.34
               ? 'left'
               : faceRes.cx > 0.66
                 ? 'right'
                 : 'front';
-          const posDesc = isRear
-            ? 'behind you on Rear VDO'
-            : direction === 'left'
+          const posDesc =
+            direction === 'left'
               ? 'ahead-left (10 o\'clock)'
               : direction === 'right'
                 ? 'ahead-right (2 o\'clock)'
@@ -1797,7 +1816,7 @@ async function processFaceBitmap(bitmap, source = 'front', timestampMs = Date.no
               id: cls.id,
               label: cls.label,
               confidence: bestProb,
-              source,
+              source: 'front',
               direction,
               timestampMs,
             },
@@ -1806,7 +1825,7 @@ async function processFaceBitmap(bitmap, source = 'front', timestampMs = Date.no
               tier: cls.tier || 2,
               category: 'trigger_name',
               direction,
-              headline: `${cls.label.toUpperCase()} IN VIEW${isRear ? ' (BEHIND)' : ''}`,
+              headline: `${cls.label.toUpperCase()} IN VIEW`,
               detail: `Recognized ${posDesc} (${Math.round(bestProb * 100)}% local FaceID, ${inferMs}ms).`,
             },
           });
@@ -2007,7 +2026,7 @@ self.addEventListener('message', (ev) => {
       activeFaceTrainingSession = {
         id: data.id || `ftr_${Date.now()}`,
         label: String(data.label || 'Person').trim().slice(0, 48),
-        source: data.source || 'front',
+        source: 'front',
         tier: Number(data.tier) === 3 ? 3 : 2,
         samples: [],
       };
@@ -2023,10 +2042,19 @@ self.addEventListener('message', (ev) => {
     case 'face_frame': {
       const bitmap = data.bitmap;
       if (!bitmap) return;
-      const src = data.source || 'front';
       const ts = data.timestampMs || Date.now();
       workerQueue = workerQueue.then(() =>
-        processFaceBitmap(bitmap, src, ts).catch(() => {})
+        processFaceBitmap(bitmap, 'front', ts).catch(() => {})
+      );
+      break;
+    }
+
+    case 'front_video_frame': {
+      const bitmap = data.bitmap;
+      if (!bitmap) return;
+      const ts = data.timestampMs || Date.now();
+      workerQueue = workerQueue.then(() =>
+        processFrontVideoBitmap(bitmap, ts).catch(() => {})
       );
       break;
     }
@@ -2056,14 +2084,15 @@ self.addEventListener('message', (ev) => {
     }
 
     case 'start_training': {
+      const mod = data.modality === 'video' || data.modality === 'vdo' ? 'video' : 'audio';
       activeTrainingSession = {
         id: data.id || `tr_${Date.now()}`,
         label: String(data.label || 'Custom Cue').trim().slice(0, 48),
-        modality: data.modality === 'vdo' ? 'vdo' : 'audio',
+        modality: mod,
         tier: Number(data.tier) === 3 ? 3 : 2,
         samples: [],
       };
-      if (activeTrainingSession.modality === 'audio') {
+      if (mod === 'audio') {
         workerQueue = workerQueue.then(() => ensureAudioClassifier().catch(() => {}));
       } else {
         workerQueue = workerQueue.then(() => ensureObjectDetector().catch(() => {}));

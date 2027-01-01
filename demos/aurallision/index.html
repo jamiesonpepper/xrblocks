@@ -10,7 +10,7 @@
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
     <meta http-equiv="Pragma" content="no-cache" />
     <meta http-equiv="Expires" content="0" />
-    <link rel="stylesheet" href="styles.css?v=12" />
+    <link rel="stylesheet" href="styles.css?v=13" />
     <script>
       window.litDisableBundleWarning = true;
     </script>
@@ -543,17 +543,17 @@
             </div>
 
             <div class="field-row" style="margin-top: 8px">
-              <label for="cue-label-input" class="sr-only">Custom sound or rear visual cue name</label>
+              <label for="cue-label-input" class="sr-only">Custom sound or front-camera visual cue name</label>
               <input
                 id="cue-label-input"
                 type="text"
-                placeholder="Train sound/VDO cue (e.g., My Doorbell, Driveway)"
+                placeholder="Train sound or front-cam cue (e.g., My Doorbell, Crosswalk)"
                 maxlength="48"
               />
               <label for="cue-modality-select" class="sr-only">Cue sensor source</label>
-              <select id="cue-modality-select" style="flex: 0 1 150px">
+              <select id="cue-modality-select" style="flex: 0 1 165px">
                 <option value="audio" selected>Audio (3.5s Mic)</option>
-                <option value="vdo">Rear VDO (3.5s)</option>
+                <option value="video">Front Cam Video (3.5s)</option>
               </select>
               <label for="cue-tier-select" class="sr-only">Cue urgency tier</label>
               <select id="cue-tier-select" style="flex: 0 1 135px">
@@ -575,37 +575,20 @@
               aria-label="Trained custom WebAI cues stored in Firestore"
             ></div>
 
-            <!-- Local Video Face Recognition Trainer (Front Camera, Rear VDO, or Local Video File) -->
+            <!-- Local Front-Camera Video Face Recognition Trainer (Never uses VDO.Ninja) -->
             <div class="face-trainer-block">
-              <div class="field-row">
-                <label for="face-name-input" class="sr-only">Person name for face recognition</label>
+              <div class="field-row" style="align-items: center">
+                <label for="face-name-input" class="sr-only">Person name for front-camera face recognition</label>
                 <input
                   id="face-name-input"
                   type="text"
-                  placeholder="Enroll person's face (e.g., Alex, Mom)"
+                  placeholder="Enroll face via Front Camera (e.g., Alex, Mom)"
                   maxlength="48"
                 />
-                <label for="face-source-select" class="sr-only">Video source for face training</label>
-                <select id="face-source-select" style="flex: 0 1 185px">
-                  <option value="front" selected>Front Cam (5s Video)</option>
-                  <option value="vdo">Rear VDO (5s Video)</option>
-                  <option value="video_file">Local Video File</option>
-                </select>
+                <span class="device-badge" aria-hidden="true">Front Cam • 5s Video</span>
                 <button id="train-face-btn" type="button" class="glimmer-btn compact">
                   Train Face Video
                 </button>
-              </div>
-
-              <div id="face-file-row" class="field-row" style="margin-top: 6px" hidden>
-                <label for="face-video-file" class="hint-text" style="flex: 1 1 auto">
-                  Select local video clip (.mp4 / .webm / .mov — processed 100% on-device):
-                  <input
-                    id="face-video-file"
-                    type="file"
-                    accept="video/*"
-                    style="display: block; margin-top: 4px; color: #ffffff"
-                  />
-                </label>
               </div>
 
               <div id="face-preview-row" class="face-trainer-preview-row" hidden>
@@ -614,10 +597,10 @@
                   class="face-crop-canvas"
                   width="72"
                   height="72"
-                  aria-label="Aligned face capture preview"
+                  aria-label="Aligned front-camera face capture preview"
                 ></canvas>
                 <p id="face-train-status" class="hint-text" role="status" aria-live="polite" style="margin: 0">
-                  Ready to capture multi-angle face video...
+                  Ready to capture multi-angle face video from front-facing camera...
                 </p>
               </div>
 
@@ -646,6 +629,6 @@
       </div>
     </div>
 
-    <script type="module" src="main.js?v=12"></script>
+    <script type="module" src="main.js?v=13"></script>
   </body>
 </html>

@@ -1,10 +1,10 @@
 /**
  * local-reflex-engine.js
  * Main-thread coordinator for Aurallision's off-thread Local WebAI Reflex & FaceID Worker:
- * - Streams 16 kHz PCM microphone chunks, ~8 FPS Rear-VDO `ImageBitmap` frames, and ~3 FPS
- *   Front/Rear Face Recognition `ImageBitmap` frames zero-copy into `local-reflex-worker.js`
- * - Orchestrates 3.5s few-shot training for custom audio/VDO hazard cues AND 5s local video
- *   face recognition enrollment (from Front Camera, Rear VDO.Ninja Stream, or Local Video File)
+ * - Streams 16 kHz PCM microphone chunks, ~8 FPS Rear-VDO looming frames, and Front-Camera
+ *   custom video cue & Face Recognition `ImageBitmap` frames zero-copy into `local-reflex-worker.js`
+ * - Enforces that ALL Face and Video training happens strictly via the Front-Facing Camera
+ *   (never via VDO.Ninja)
  * - Syncs compact `f16` trained weights with Cloud Firestore (`users/{uid}/models/reflex_weights`
  *   and `users/{uid}/models/face_weights`).
  */
@@ -44,15 +44,17 @@ export function saveLocalReflexPrefs(prefs) {
 
 function isDrawableReady(src) {
   if (!src) return false;
-  // HTMLCanvasElement / OffscreenCanvas
   if (typeof src.getContext === 'function' && src.width > 0 && src.height > 0) {
     return true;
   }
-  // HTMLVideoElement
   if (src.readyState >= 2 && src.videoWidth > 0 && src.videoHeight > 0) {
     return true;
   }
   return false;
+}
+
+function isVisualCueModality(mod) {
+  return mod === 'video' || mod === 'vdo';
 }
 
 export class LocalReflexEngine {
@@ -71,14 +73,18 @@ export class LocalReflexEngine {
 
     this.prefs = loadLocalReflexPrefs();
     this.worker = null;
+
     this.vdoTimer = null;
     this.vdoSourceGetter = null;
     this._vdoFrameInFlight = false;
 
+    this.frontVideoTimer = null;
+    this.frontVideoSourceGetter = null;
+    this._frontVideoInFlight = false;
+
     this.faceTimer = null;
-    this.faceSources = null;
+    this.faceFrontSourceGetter = null;
     this._faceFrameInFlight = false;
-    this._faceTurn = 0;
 
     this._isPaused = false;
 
@@ -94,7 +100,7 @@ export class LocalReflexEngine {
 
   ensureWorker() {
     if (this.worker) return this.worker;
-    const workerUrl = new URL('./local-reflex-worker.js?v=12', import.meta.url);
+    const workerUrl = new URL('./local-reflex-worker.js?v=13', import.meta.url);
     // Classic Worker (not type: 'module') so MediaPipe's internal `importScripts` WASM loader works natively
     this.worker = new Worker(workerUrl);
     this.worker.addEventListener('message', (ev) => this._handleWorkerMessage(ev.data || {}));
@@ -146,14 +152,15 @@ export class LocalReflexEngine {
 
   warmup({ audio = true, vdo = false, face = false } = {}) {
     const worker = this.ensureWorker();
+    const hasVisualCues = this.trainedClasses.some((c) => isVisualCueModality(c.modality));
     worker.postMessage({
       type: 'configure',
       enableBuiltinAudio: this.prefs.enableAudioReflex,
       enableBuiltinVdo: this.prefs.enableVdoReflex,
       enableFaceRecognition: this.prefs.enableFaceRecognition,
       warmupAudio: Boolean(audio && (this.prefs.enableAudioReflex || this.trainedClasses.length)),
-      warmupVdo: Boolean(vdo && (this.prefs.enableVdoReflex || this.trainedClasses.length)),
-      warmupFace: Boolean(face && (this.prefs.enableFaceRecognition && this.trainedFaces.length)),
+      warmupVdo: Boolean((vdo && this.prefs.enableVdoReflex) || hasVisualCues),
+      warmupFace: Boolean(face && this.prefs.enableFaceRecognition && this.trainedFaces.length),
     });
   }
 
@@ -173,20 +180,20 @@ export class LocalReflexEngine {
     worker.postMessage({ type: 'audio_pcm', pcmBuffer: copy }, [copy]);
   }
 
+  /**
+   * Built-in zero-shot rear hazard looming loop on VDO.Ninja (vehicles/bikes/people approaching behind).
+   * Note: VDO.Ninja is never used for custom cue or face training.
+   */
   startVdoLoop(getVdoDrawableFn) {
     this.stopVdoLoop();
     this.vdoSourceGetter = getVdoDrawableFn;
-    this.warmup({ audio: false, vdo: true });
+    if (this.prefs.enableVdoReflex) {
+      this.warmup({ audio: false, vdo: true });
+    }
 
     const tick = async () => {
       if (!this.vdoSourceGetter) return;
-      if (
-        !this._vdoFrameInFlight &&
-        (!this._isPaused || this.isTraining) &&
-        (this.prefs.enableVdoReflex ||
-          this.isTraining ||
-          this.trainedClasses.some((c) => c.modality === 'vdo'))
-      ) {
+      if (!this._vdoFrameInFlight && !this._isPaused && this.prefs.enableVdoReflex) {
         const videoEl = this.vdoSourceGetter();
         if (isDrawableReady(videoEl) && typeof createImageBitmap === 'function') {
           this._vdoFrameInFlight = true;
@@ -224,20 +231,68 @@ export class LocalReflexEngine {
   }
 
   /**
-   * Starts ~3 FPS off-thread Face Recognition loop across Front/XR Camera and Rear VDO stream.
+   * Front-facing camera loop for user-trained custom visual cues (`modality === 'video'`).
    */
-  startFaceLoop({ getFrontDrawable, getVdoDrawable } = {}) {
-    this.stopFaceLoop();
-    this.faceSources = {
-      getFrontDrawable: getFrontDrawable || (() => null),
-      getVdoDrawable: getVdoDrawable || (() => null),
+  startFrontVideoLoop(getFrontDrawableFn) {
+    this.stopFrontVideoLoop();
+    this.frontVideoSourceGetter = getFrontDrawableFn;
+
+    const tick = async () => {
+      if (!this.frontVideoSourceGetter) return;
+      const hasVisualCues = this.trainedClasses.some((c) => isVisualCueModality(c.modality));
+      if (
+        !this._frontVideoInFlight &&
+        (!this._isPaused || this.isTraining) &&
+        (hasVisualCues || this.isTraining)
+      ) {
+        const frontSrc = this.frontVideoSourceGetter();
+        if (isDrawableReady(frontSrc) && typeof createImageBitmap === 'function') {
+          this._frontVideoInFlight = true;
+          try {
+            const bitmap = await createImageBitmap(frontSrc, {
+              resizeWidth: 320,
+              resizeHeight: 180,
+              resizeQuality: 'low',
+            });
+            this.ensureWorker().postMessage(
+              { type: 'front_video_frame', bitmap, timestampMs: Date.now() },
+              [bitmap]
+            );
+          } catch {
+            // Ignore transient frame decode races
+          } finally {
+            this._frontVideoInFlight = false;
+          }
+        }
+      }
+      if (this.frontVideoSourceGetter) {
+        this.frontVideoTimer = setTimeout(tick, 165); // ~6 FPS front visual cue scan
+      }
     };
+
+    this.frontVideoTimer = setTimeout(tick, 165);
+  }
+
+  stopFrontVideoLoop() {
+    this.frontVideoSourceGetter = null;
+    if (this.frontVideoTimer) {
+      clearTimeout(this.frontVideoTimer);
+      this.frontVideoTimer = null;
+    }
+  }
+
+  /**
+   * Starts ~3 FPS off-thread Face Recognition loop strictly on the Front-Facing Camera.
+   */
+  startFaceLoop({ getFrontDrawable } = {}) {
+    this.stopFaceLoop();
+    this.faceFrontSourceGetter = getFrontDrawable || (() => null);
     if (this.prefs.enableFaceRecognition && this.trainedFaces.length > 0) {
       this.warmup({ audio: false, vdo: false, face: true });
     }
 
     const tick = async () => {
-      if (!this.faceSources) return;
+      if (!this.faceFrontSourceGetter) return;
       if (
         !this._faceFrameInFlight &&
         !this._isPaused &&
@@ -246,30 +301,11 @@ export class LocalReflexEngine {
         this.trainedFaces.length > 0 &&
         typeof createImageBitmap === 'function'
       ) {
-        const frontSrc = this.faceSources.getFrontDrawable();
-        const vdoSrc = this.faceSources.getVdoDrawable();
-        const frontReady = isDrawableReady(frontSrc);
-        const vdoReady = isDrawableReady(vdoSrc);
-
-        let chosenSrc = null;
-        let chosenChannel = 'front';
-        if (frontReady && vdoReady) {
-          const useVdo = this._faceTurn % 2 === 1;
-          this._faceTurn++;
-          chosenSrc = useVdo ? vdoSrc : frontSrc;
-          chosenChannel = useVdo ? 'vdo' : 'front';
-        } else if (frontReady) {
-          chosenSrc = frontSrc;
-          chosenChannel = 'front';
-        } else if (vdoReady) {
-          chosenSrc = vdoSrc;
-          chosenChannel = 'vdo';
-        }
-
-        if (chosenSrc) {
+        const frontSrc = this.faceFrontSourceGetter();
+        if (isDrawableReady(frontSrc)) {
           this._faceFrameInFlight = true;
           try {
-            const bitmap = await createImageBitmap(chosenSrc, {
+            const bitmap = await createImageBitmap(frontSrc, {
               resizeWidth: 480,
               resizeHeight: 270,
               resizeQuality: 'medium',
@@ -278,7 +314,7 @@ export class LocalReflexEngine {
               {
                 type: 'face_frame',
                 bitmap,
-                source: chosenChannel,
+                source: 'front',
                 timestampMs: Date.now(),
               },
               [bitmap]
@@ -290,7 +326,7 @@ export class LocalReflexEngine {
           }
         }
       }
-      if (this.faceSources) {
+      if (this.faceFrontSourceGetter) {
         this.faceTimer = setTimeout(tick, 340); // ~3 FPS balanced face scan
       }
     };
@@ -299,20 +335,24 @@ export class LocalReflexEngine {
   }
 
   stopFaceLoop() {
-    this.faceSources = null;
+    this.faceFrontSourceGetter = null;
     if (this.faceTimer) {
       clearTimeout(this.faceTimer);
       this.faceTimer = null;
     }
   }
 
+  /**
+   * Trains a custom Audio (`audio`) or Front-Facing Camera Video (`video`) cue.
+   * Video cue training strictly uses the local Front-Facing Camera (never VDO.Ninja).
+   */
   async trainCustomCue({
     label,
     modality = 'audio',
     tier = 2,
     durationMs = 3500,
     isGuardianMicActive = false,
-    getVdoDrawable = null,
+    getFrontDrawable = null,
     onProgress = null,
   }) {
     const cleanLabel = String(label || '').trim();
@@ -323,30 +363,37 @@ export class LocalReflexEngine {
       throw new Error('A training capture is already in progress.');
     }
 
+    const normalizedModality = isVisualCueModality(modality) ? 'video' : 'audio';
     const worker = this.ensureWorker();
     this.isTraining = true;
     const trainId = `train_${Date.now()}`;
 
-    if (modality === 'audio') {
-      worker.postMessage({ type: 'configure', warmupAudio: true });
-      if (!isGuardianMicActive) {
-        await this._startTempMicCapture();
+    let liveFrontGetter = null;
+    try {
+      if (normalizedModality === 'audio') {
+        worker.postMessage({ type: 'configure', warmupAudio: true });
+        if (!isGuardianMicActive) {
+          await this._startTempMicCapture();
+        }
+      } else {
+        worker.postMessage({ type: 'configure', warmupVdo: true });
+        if (isDrawableReady(getFrontDrawable?.())) {
+          liveFrontGetter = getFrontDrawable;
+        } else {
+          const tempVid = await this._startTempFrontCamCapture();
+          liveFrontGetter = () => tempVid;
+        }
       }
-    } else {
-      const drawable = getVdoDrawable?.();
-      if (!drawable) {
-        this.isTraining = false;
-        throw new Error(
-          'Connect an active VDO.Ninja rear-camera stream before training a Rear VDO visual cue.'
-        );
-      }
-      worker.postMessage({ type: 'configure', warmupVdo: true });
-      if (!this.vdoTimer) {
-        this.startVdoLoop(getVdoDrawable);
-      }
+    } catch (err) {
+      this._stopTempMicCapture();
+      this._stopTempCamCapture();
+      this.isTraining = false;
+      throw err;
     }
 
     return new Promise((resolve, reject) => {
+      let videoSampleTimer = null;
+
       const onMsg = (ev) => {
         const d = ev.data || {};
         if (d.type === 'training_progress' && d.id === trainId) {
@@ -364,10 +411,12 @@ export class LocalReflexEngine {
       };
 
       const cleanup = () => {
+        if (videoSampleTimer) clearInterval(videoSampleTimer);
         clearTimeout(finishTimer);
         clearTimeout(safetyTimer);
         worker.removeEventListener('message', onMsg);
         this._stopTempMicCapture();
+        this._stopTempCamCapture();
         this.isTraining = false;
       };
 
@@ -376,11 +425,40 @@ export class LocalReflexEngine {
         type: 'start_training',
         id: trainId,
         label: cleanLabel,
-        modality,
+        modality: normalizedModality,
         tier,
       });
 
+      if (normalizedModality === 'video' && liveFrontGetter) {
+        let busy = false;
+        videoSampleTimer = setInterval(async () => {
+          if (busy) return;
+          const src = liveFrontGetter();
+          if (!isDrawableReady(src) || typeof createImageBitmap !== 'function') return;
+          busy = true;
+          try {
+            const bmp = await createImageBitmap(src, {
+              resizeWidth: 320,
+              resizeHeight: 180,
+              resizeQuality: 'low',
+            });
+            worker.postMessage(
+              { type: 'front_video_frame', bitmap: bmp, timestampMs: Date.now() },
+              [bmp]
+            );
+          } catch {
+            // Ignore transient frame race
+          } finally {
+            busy = false;
+          }
+        }, 140);
+      }
+
       const finishTimer = setTimeout(() => {
+        if (videoSampleTimer) {
+          clearInterval(videoSampleTimer);
+          videoSampleTimer = null;
+        }
         worker.postMessage({ type: 'finish_training', id: trainId });
       }, durationMs);
 
@@ -393,21 +471,18 @@ export class LocalReflexEngine {
 
   /**
    * Enrolls or updates a person's local Face Recognition profile (`users/{uid}/models/face_weights`)
-   * from 5 seconds of live camera/VDO video OR an uploaded local video clip (`File`).
+   * strictly from 5 seconds of live Front-Facing Camera video (never VDO.Ninja).
    */
   async trainFaceFromVideo({
     label,
-    source = 'front', // 'front' | 'vdo' | 'video_file'
-    videoFile = null,
     tier = 2,
     durationMs = 5000,
     getFrontDrawable = null,
-    getVdoDrawable = null,
     onProgress = null,
   }) {
     const cleanLabel = String(label || '').trim();
     if (!cleanLabel) {
-      throw new Error('Enter the person\'s name first (e.g., "Alex" or "Sarah").');
+      throw new Error('Enter the person\'s name first (e.g., "Alex" or "Mom").');
     }
     if (this.isTraining) {
       throw new Error('Another training capture is currently in progress.');
@@ -418,27 +493,12 @@ export class LocalReflexEngine {
     const trainId = `facetrain_${Date.now()}`;
 
     let liveSourceGetter = null;
-    let fileCleanup = null;
-
     try {
-      if (source === 'video_file') {
-        if (!videoFile) {
-          throw new Error('Choose a local video file (.mp4 / .webm / .mov) containing the person\'s face.');
-        }
-      } else if (source === 'vdo') {
-        const drawable = getVdoDrawable?.();
-        if (!isDrawableReady(drawable)) {
-          throw new Error('Connect an active VDO.Ninja rear-camera stream before training from Rear VDO.');
-        }
-        liveSourceGetter = getVdoDrawable;
+      if (isDrawableReady(getFrontDrawable?.())) {
+        liveSourceGetter = getFrontDrawable;
       } else {
-        // Front / Local camera: use existing Guardian camera if active, or open a temporary camera stream
-        if (isDrawableReady(getFrontDrawable?.())) {
-          liveSourceGetter = getFrontDrawable;
-        } else {
-          const tempVideoEl = await this._startTempCamCapture();
-          liveSourceGetter = () => tempVideoEl;
-        }
+        const tempVideoEl = await this._startTempFrontCamCapture();
+        liveSourceGetter = () => tempVideoEl;
       }
     } catch (setupErr) {
       this._stopTempCamCapture();
@@ -454,7 +514,11 @@ export class LocalReflexEngine {
       }
       const onWarm = (ev) => {
         const d = ev.data || {};
-        if (d.type === 'model_status' && d.pipeline === 'face' && (d.state === 'ready' || d.state === 'error')) {
+        if (
+          d.type === 'model_status' &&
+          d.pipeline === 'face' &&
+          (d.state === 'ready' || d.state === 'error')
+        ) {
           clearTimeout(wTimer);
           worker.removeEventListener('message', onWarm);
           resolveWarmup();
@@ -488,10 +552,6 @@ export class LocalReflexEngine {
         if (finishTimer) clearTimeout(finishTimer);
         clearTimeout(safetyTimer);
         worker.removeEventListener('message', onMsg);
-        if (fileCleanup) {
-          fileCleanup();
-          fileCleanup = null;
-        }
         this._stopTempCamCapture();
         this.isTraining = false;
       };
@@ -521,121 +581,42 @@ export class LocalReflexEngine {
         type: 'start_face_training',
         id: trainId,
         label: cleanLabel,
-        source,
+        source: 'front',
         tier,
       });
 
-      if (source === 'video_file' && videoFile) {
-        this._sampleFramesFromVideoFile(videoFile, async (videoEl) => {
-          if (finishedSent) return;
-          const bmp = await createImageBitmap(videoEl, {
+      let frameBusy = false;
+      sampleInterval = setInterval(async () => {
+        if (frameBusy || finishedSent) return;
+        const src = liveSourceGetter?.();
+        if (!isDrawableReady(src) || typeof createImageBitmap !== 'function') return;
+        frameBusy = true;
+        try {
+          const bmp = await createImageBitmap(src, {
             resizeWidth: 480,
             resizeHeight: 270,
             resizeQuality: 'medium',
           });
           worker.postMessage(
-            { type: 'face_frame', bitmap: bmp, source: 'video_file', timestampMs: Date.now() },
+            { type: 'face_frame', bitmap: bmp, source: 'front', timestampMs: Date.now() },
             [bmp]
           );
-        })
-          .then((cleanupFn) => {
-            fileCleanup = cleanupFn;
-            requestFinish();
-          })
-          .catch((err) => {
-            cleanup();
-            reject(err);
-          });
-      } else {
-        let frameBusy = false;
-        sampleInterval = setInterval(async () => {
-          if (frameBusy || finishedSent) return;
-          const src = liveSourceGetter?.();
-          if (!isDrawableReady(src) || typeof createImageBitmap !== 'function') return;
-          frameBusy = true;
-          try {
-            const bmp = await createImageBitmap(src, {
-              resizeWidth: 480,
-              resizeHeight: 270,
-              resizeQuality: 'medium',
-            });
-            worker.postMessage(
-              { type: 'face_frame', bitmap: bmp, source, timestampMs: Date.now() },
-              [bmp]
-            );
-          } catch {
-            // Ignore transient frame race
-          } finally {
-            frameBusy = false;
-          }
-        }, 165); // ~6 FPS multi-pose video sampling
+        } catch {
+          // Ignore transient frame race
+        } finally {
+          frameBusy = false;
+        }
+      }, 165);
 
-        finishTimer = setTimeout(() => {
-          requestFinish();
-        }, durationMs);
-      }
+      finishTimer = setTimeout(() => {
+        requestFinish();
+      }, durationMs);
 
       const safetyTimer = setTimeout(() => {
         cleanup();
         reject(new Error('Face video training timed out. Please try again.'));
-      }, Math.max(durationMs, 12000) + 18000);
+      }, durationMs + 18000);
     });
-  }
-
-  async _sampleFramesFromVideoFile(file, onFrameReady) {
-    const objectUrl = URL.createObjectURL(file);
-    const vid = document.createElement('video');
-    vid.muted = true;
-    vid.playsInline = true;
-    vid.preload = 'auto';
-    vid.src = objectUrl;
-
-    const cleanup = () => {
-      try {
-        vid.pause();
-        vid.removeAttribute('src');
-        vid.load();
-      } catch {}
-      URL.revokeObjectURL(objectUrl);
-    };
-
-    await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('Could not decode selected video file.')), 8000);
-      vid.onloadedmetadata = () => {
-        clearTimeout(timer);
-        resolve();
-      };
-      vid.onerror = () => {
-        clearTimeout(timer);
-        reject(new Error('Unsupported video format. Use an MP4 or WebM video clip.'));
-      };
-    });
-
-    const duration = Number.isFinite(vid.duration) && vid.duration > 0.2 ? vid.duration : 4.0;
-    const targetSamples = Math.min(28, Math.max(12, Math.floor(duration * 5)));
-    const stepSec = duration / targetSamples;
-
-    for (let i = 0; i < targetSamples; i++) {
-      const targetTime = Math.min(duration - 0.05, Math.max(0, i * stepSec));
-      await new Promise((resolveSeek) => {
-        const seekTimeout = setTimeout(resolveSeek, 600);
-        vid.onseeked = () => {
-          clearTimeout(seekTimeout);
-          resolveSeek();
-        };
-        try {
-          vid.currentTime = targetTime;
-        } catch {
-          clearTimeout(seekTimeout);
-          resolveSeek();
-        }
-      });
-      if (vid.readyState >= 2 && vid.videoWidth > 0) {
-        await onFrameReady(vid);
-      }
-    }
-
-    return cleanup;
   }
 
   removeCue(cueId) {
@@ -656,27 +637,39 @@ export class LocalReflexEngine {
     this.ensureWorker().postMessage({ type: 'clear_faces' });
   }
 
-  async _startTempCamCapture() {
+  /**
+   * Opens a temporary local Front-Facing Camera stream when training from Setup before Guardian
+   * is active (matching Aurallision's outward/front device camera selection — never VDO.Ninja).
+   */
+  async _startTempFrontCamCapture() {
     this._stopTempCamCapture();
-    const stream = await navigator.mediaDevices.getUserMedia({
-      video: {
-        facingMode: { ideal: 'user' },
-        width: { ideal: 640 },
-        height: { ideal: 360 },
-      },
-      audio: false,
-    });
+    let stream = null;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: { ideal: 'environment' },
+          width: { ideal: 640 },
+          height: { ideal: 360 },
+        },
+        audio: false,
+      });
+    } catch {
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: true,
+        audio: false,
+      });
+    }
+
     const vid = document.createElement('video');
     vid.muted = true;
     vid.playsInline = true;
     vid.autoplay = true;
     vid.style.cssText =
-      'position:fixed;top:0;left:0;width:32px;height:18px;opacity:0.001;pointer-events:none;z-index:-10;';
+      'position:fixed;top:0;left:0;width:64px;height:36px;opacity:0.001;pointer-events:none;z-index:-10;';
     document.body.appendChild(vid);
     vid.srcObject = stream;
     await vid.play().catch(() => {});
 
-    // Wait briefly until first camera frame is decoded
     const startWait = Date.now();
     while (vid.readyState < 2 && Date.now() - startWait < 3500) {
       await new Promise((r) => setTimeout(r, 80));
@@ -832,6 +825,7 @@ export class LocalReflexEngine {
 
   dispose() {
     this.stopVdoLoop();
+    this.stopFrontVideoLoop();
     this.stopFaceLoop();
     this._stopTempMicCapture();
     this._stopTempCamCapture();

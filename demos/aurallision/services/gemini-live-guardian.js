@@ -282,9 +282,9 @@ export class GeminiLiveGuardian {
       if (vdoConnectRequested) {
         this.localReflex.startVdoLoop(() => this.vdoService.getCaptureDrawable());
       }
+      this.localReflex.startFrontVideoLoop(() => this.getFrontCaptureDrawable());
       this.localReflex.startFaceLoop({
         getFrontDrawable: () => this.getFrontCaptureDrawable(),
-        getVdoDrawable: () => this.vdoService.getCaptureDrawable(),
       });
     }
     if (this.hasMic && this.micStream && !this.captureAudioCtx) {
@@ -1246,6 +1246,7 @@ export class GeminiLiveGuardian {
     }
 
     this.localReflex?.stopVdoLoop();
+    this.localReflex?.stopFrontVideoLoop();
     this.localReflex?.stopFaceLoop();
     if (!keepVdo) {
       await this.vdoService.disconnect();

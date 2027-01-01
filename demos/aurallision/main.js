@@ -9,16 +9,16 @@
 import * as THREE from 'three';
 import { FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
 import * as xb from 'xrblocks';
-import { AuthVaultService } from './services/auth-vault.js?v=12';
+import { AuthVaultService } from './services/auth-vault.js?v=13';
 import {
   createDefaultProfile,
   normalizeProfile,
   hasHardOfHearingOptions,
   parseTriggerPhrases,
-} from './services/profile-config.js?v=12';
-import { FeedbackEngine } from './services/feedback-engine.js?v=12';
-import { GeminiLiveGuardian } from './services/gemini-live-guardian.js?v=12';
-import { LocalReflexEngine } from './services/local-reflex-engine.js?v=12';
+} from './services/profile-config.js?v=13';
+import { FeedbackEngine } from './services/feedback-engine.js?v=13';
+import { GeminiLiveGuardian } from './services/gemini-live-guardian.js?v=13';
+import { LocalReflexEngine } from './services/local-reflex-engine.js?v=13';
 import {
   OPTICS_MODES,
   detectBrowserDeviceProfile,
@@ -26,7 +26,7 @@ import {
   getEffectiveOpticsMode,
   loadSavedOpticsOverride,
   saveOpticsOverride,
-} from './services/device-profile.js?v=12';
+} from './services/device-profile.js?v=13';
 import {
   VDO_VIEWPORT_POSITIONS,
   parseVdoNinjaInput,
@@ -35,12 +35,12 @@ import {
   clearSavedVdoNinjaLink,
   loadVdoViewportPrefs,
   saveVdoViewportPrefs,
-} from './services/vdo-ninja-camera.js?v=12';
+} from './services/vdo-ninja-camera.js?v=13';
 import {
   VoiceMenuNavigator,
   VOICE_COMMAND_CHEATSHEET,
-} from './services/voice-menu-navigator.js?v=12';
-import { AurallisionSpatialHud } from './xr/aurallision-hud.js?v=12';
+} from './services/voice-menu-navigator.js?v=13';
+import { AurallisionSpatialHud } from './xr/aurallision-hud.js?v=13';
 
 let edgeGlowTimer = null;
 let vdoInputDebounceTimer = null;
@@ -141,9 +141,6 @@ const els = {
   webaiTrainStatus: document.getElementById('webai-train-status'),
   trainedCuesList: document.getElementById('trained-cues-list'),
   faceNameInput: document.getElementById('face-name-input'),
-  faceSourceSelect: document.getElementById('face-source-select'),
-  faceFileRow: document.getElementById('face-file-row'),
-  faceVideoFile: document.getElementById('face-video-file'),
   trainFaceBtn: document.getElementById('train-face-btn'),
   facePreviewRow: document.getElementById('face-preview-row'),
   faceCropCanvas: document.getElementById('face-crop-canvas'),
@@ -886,7 +883,8 @@ function renderWebAiStatus(st) {
     for (const cue of classes) {
       const chip = document.createElement('span');
       chip.className = 'cue-chip';
-      const modTag = cue.modality === 'vdo' ? 'Rear VDO' : 'Audio';
+      const modTag =
+        cue.modality === 'video' || cue.modality === 'vdo' ? 'Front Video' : 'Audio';
       const labelSpan = document.createElement('span');
       labelSpan.textContent = `[${modTag} • T${cue.tier || 2}] ${cue.label}`;
       const delBtn = document.createElement('button');
@@ -1413,19 +1411,9 @@ if (els.optWebaiAudio || els.optWebaiVdo || els.optWebaiFace) {
   els.optWebaiFace?.addEventListener('change', onToggleWebAi);
 }
 
-if (els.faceSourceSelect && els.faceFileRow) {
-  const syncFaceSourceUi = () => {
-    els.faceFileRow.hidden = els.faceSourceSelect.value !== 'video_file';
-  };
-  syncFaceSourceUi();
-  els.faceSourceSelect.addEventListener('change', syncFaceSourceUi);
-}
-
 if (els.trainFaceBtn) {
   els.trainFaceBtn.addEventListener('click', async () => {
     const label = els.faceNameInput?.value?.trim() || '';
-    const source = els.faceSourceSelect?.value || 'front';
-    const videoFile = els.faceVideoFile?.files?.[0] || null;
     if (!label) {
       if (els.facePreviewRow) els.facePreviewRow.hidden = false;
       if (els.faceTrainStatus) {
@@ -1439,36 +1427,15 @@ if (els.trainFaceBtn) {
     els.trainFaceBtn.disabled = true;
     if (els.facePreviewRow) els.facePreviewRow.hidden = false;
     try {
-      if (source === 'vdo' && !guardian.vdoService.getCaptureDrawable()) {
-        const vdoLink = saveVdoNinjaLink(els.vdoNinjaInput?.value || '');
-        if (!vdoLink) {
-          throw new Error('Paste a VDO.Ninja rear-camera link above before training from Rear VDO.');
-        }
-        if (els.faceTrainStatus) {
-          els.faceTrainStatus.textContent = 'Connecting to VDO.Ninja rear stream for face capture...';
-        }
-        await guardian.setVdoNinjaLink(vdoLink);
-        const waitStart = Date.now();
-        while (!guardian.vdoService.getCaptureDrawable() && Date.now() - waitStart < 7000) {
-          await new Promise((r) => setTimeout(r, 200));
-        }
-      }
-
       if (els.faceTrainStatus) {
-        els.faceTrainStatus.textContent =
-          source === 'video_file'
-            ? `Analyzing local video frames for "${label}"...`
-            : `Capturing 5s of face video for "${label}" — gently turn head left/center/right...`;
+        els.faceTrainStatus.textContent = `Capturing 5s of Front Camera face video for "${label}" — gently turn head left/center/right...`;
       }
 
       const { person } = await localReflex.trainFaceFromVideo({
         label,
-        source,
-        videoFile,
         tier: 2,
         durationMs: 5000,
         getFrontDrawable: () => guardian.getFrontCaptureDrawable(),
-        getVdoDrawable: () => guardian.vdoService.getCaptureDrawable(),
         onProgress: ({ collected, faceDetected, previewBitmap }) => {
           if (previewBitmap && els.faceCropCanvas) {
             const ctx = els.faceCropCanvas.getContext('2d');
@@ -1488,15 +1455,15 @@ if (els.trainFaceBtn) {
           }
           if (els.faceTrainStatus) {
             els.faceTrainStatus.textContent = faceDetected
-              ? `Face locked for "${label}" — ${collected} pose embedding(s) captured...`
-              : `Looking for a clear face in video... (${collected} captured so far)`;
+              ? `Front camera locked on "${label}" — ${collected} pose embedding(s) captured...`
+              : `Looking for a clear face on front camera... (${collected} captured so far)`;
           }
         },
       });
 
       if (els.faceNameInput) els.faceNameInput.value = '';
       if (els.faceTrainStatus) {
-        els.faceTrainStatus.textContent = `Enrolled "${person.label}" (${person.sampleCount} face frames) — syncing f16 weights to Firestore...`;
+        els.faceTrainStatus.textContent = `Enrolled "${person.label}" via Front Camera (${person.sampleCount} face frames) — syncing f16 weights to Firestore...`;
       }
     } catch (err) {
       if (els.faceTrainStatus) {
@@ -1511,12 +1478,12 @@ if (els.trainFaceBtn) {
 if (els.trainCueBtn) {
   els.trainCueBtn.addEventListener('click', async () => {
     const label = els.cueLabelInput?.value?.trim() || '';
-    const modality = els.cueModalitySelect?.value === 'vdo' ? 'vdo' : 'audio';
+    const modality = els.cueModalitySelect?.value === 'video' ? 'video' : 'audio';
     const tier = Number(els.cueTierSelect?.value) === 3 ? 3 : 2;
     if (!label) {
       if (els.webaiTrainStatus) {
         els.webaiTrainStatus.textContent =
-          'Enter a name for your custom cue first (e.g., "My Doorbell" or "Driveway Car").';
+          'Enter a name for your custom cue first (e.g., "My Doorbell" or "Crosswalk").';
       }
       els.cueLabelInput?.focus();
       return;
@@ -1524,26 +1491,10 @@ if (els.trainCueBtn) {
 
     els.trainCueBtn.disabled = true;
     try {
-      // If training a Rear VDO cue from Setup before Activate, connect VDO.Ninja stream automatically
-      if (modality === 'vdo' && !guardian.vdoService.getCaptureDrawable()) {
-        const vdoLink = saveVdoNinjaLink(els.vdoNinjaInput?.value || '');
-        if (!vdoLink) {
-          throw new Error('Paste a VDO.Ninja rear-camera link above before training a Rear VDO cue.');
-        }
-        if (els.webaiTrainStatus) {
-          els.webaiTrainStatus.textContent = 'Connecting to VDO.Ninja rear stream for training...';
-        }
-        await guardian.vdoService.connect(vdoLink);
-        const waitStart = Date.now();
-        while (!guardian.vdoService.getCaptureDrawable() && Date.now() - waitStart < 7000) {
-          await new Promise((r) => setTimeout(r, 200));
-        }
-      }
-
       if (els.webaiTrainStatus) {
         els.webaiTrainStatus.textContent =
-          modality === 'vdo'
-            ? `Capturing 3.5s of Rear VDO frames for "${label}"...`
+          modality === 'video'
+            ? `Capturing 3.5s of Front-Facing Camera video for "${label}"...`
             : `Listening for 3.5s — play "${label}" near your microphone now...`;
       }
 
@@ -1553,7 +1504,7 @@ if (els.trainCueBtn) {
         tier,
         durationMs: 3500,
         isGuardianMicActive: Boolean(guardian.shouldRun && guardian.hasMic && !guardian.isPaused),
-        getVdoDrawable: () => guardian.vdoService.getCaptureDrawable(),
+        getFrontDrawable: () => guardian.getFrontCaptureDrawable(),
         onProgress: (count) => {
           if (els.webaiTrainStatus) {
             els.webaiTrainStatus.textContent = `Recording "${label}"... (${count} WebAI embeddings captured)`;
