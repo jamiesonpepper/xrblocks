@@ -5,7 +5,7 @@
  * 5-second WebRTC view retries active if the phone publisher connects after Aurallision,
  * and splits the incoming video into:
  *   1) `displayVideoEl` (`#vdo-display-feed`) for 2D PiP & 3D WebXR HUD rendering
- *   2) `captureVideoEl` (`#vdo-camera-feed`) for Gemini Live & Local WebAI analysis
+ *   2) `captureVideoEl` (`#vdo-camera-feed`) for Gemini Live rear-camera analysis
  * with automatic cross-fallback so hardware-limited XR browsers never stall.
  */
 
@@ -250,7 +250,7 @@ export class VdoNinjaCameraService {
     displayVideoElement = null,
     onStateChange,
   } = {}) {
-    // Branch 1: Dedicated offscreen <video> for capturing frames sent to Gemini Live & Local WebAI
+    // Branch 1: Dedicated offscreen <video> for capturing frames sent to Gemini Live
     this.captureVideoEl = captureVideoElement || videoElement || null;
     // Branch 2: Primary visual <video> for live 2D PiP & WebXR 3D HUD canvas rendering
     this.displayVideoEl = displayVideoElement || null;

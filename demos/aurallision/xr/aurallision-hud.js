@@ -735,7 +735,7 @@ export class AurallisionSpatialHud extends xb.Script {
       },
     });
 
-    // --- Row 2D: In-Headset Local Model Trainer (Front Camera FaceID, Sound, Front Video — Never VDO) ---
+    // --- Row 2D: In-Headset Local Model Trainer (Front Camera FaceID, Sound, Front Video) ---
     this.rowTrainGroup = new THREE.Group();
     this.rowTrainGroup.visible = false;
     this.menuGroup.add(this.rowTrainGroup);

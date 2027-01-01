@@ -12,7 +12,7 @@
  * 2. Small Front-Camera Vision Model (`efficientdet_lite0` int8, ~4.4 MB, cached via Cache API):
  *    - Extracts 544-dim spatial + object descriptor embeddings strictly from Front-Facing Camera
  *      frames (`ImageBitmap` transferred zero-copy from main thread) for custom visual cue training
- *      and sub-50ms front-camera cue recognition (never uses VDO.Ninja).
+ *      and sub-50ms front-camera cue recognition.
  *
  * 3. Custom Trainable Dense Classifier Head (`[K, 544]`, `f16` / `f32`) with WebGPU Compute Shader
  *    & CPU Fallback (following Modern Web Guidance `custom-ml-model-inference`):
@@ -172,15 +172,7 @@ const BUILTIN_AUDIO_RULES = [
   },
 ];
 
-const REAR_VEHICLE_CLASSES = new Set([
-  'car',
-  'truck',
-  'bus',
-  'motorcycle',
-  'bicycle',
-]);
-
-const REAR_CLASS_SLOT = {
+const FRONT_CLASS_SLOT = {
   person: 0,
   bicycle: 1,
   car: 2,
@@ -209,14 +201,13 @@ let samplesSinceLastInfer = 0;
 const audioRuleHits = new Map();
 const alertCooldowns = new Map();
 
-// Rear VDO object looming state
-const rearTrackState = new Map();
-let offscreenVdoCanvas = null;
-let offscreenVdoCtx = null;
+// Front-camera visual patch canvas state
+let offscreenFrontCanvas = null;
+let offscreenFrontCtx = null;
 
 // Custom trained model state + WebGPU pipeline
 let customModel = {
-  classes: [], // [{ id, label, modality: 'audio'|'vdo', tier, direction, sampleCount, threshold }]
+  classes: [], // [{ id, label, modality: 'audio'|'video', tier, direction, sampleCount, threshold }]
   weightsF32: new Float32Array(0), // [K * FEATURE_DIM]
   biasF32: new Float32Array(0), // [K]
   precision: 'f16',
@@ -869,14 +860,14 @@ function buildAudioEmbedding(categories, samples) {
   return l2NormalizeInPlace(vec);
 }
 
-function buildVdoEmbedding(detections, bitmapW, bitmapH, patchPixels) {
+function buildFrontVideoEmbedding(detections, bitmapW, bitmapH, patchPixels) {
   const vec = new Float32Array(FEATURE_DIM);
   // Encode object detections (slots 0..8 * 6 features = 54 dims)
   for (const det of detections) {
     const cat = det.categories?.[0];
     if (!cat) continue;
     const name = String(cat.categoryName || '').toLowerCase();
-    const slot = REAR_CLASS_SLOT[name] ?? 8;
+    const slot = FRONT_CLASS_SLOT[name] ?? 8;
     const bb = det.boundingBox;
     if (!bb) continue;
     const cx = (bb.originX + bb.width / 2) / Math.max(1, bitmapW);
@@ -1025,7 +1016,7 @@ async function processAudioWindow(windowCopy, options) {
   }
 }
 
-// ---------- Front-Camera Custom Video Cue Training & Inference Step (Never VDO.Ninja) ----------
+// ---------- Front-Camera Custom Video Cue Training & Inference Step ----------
 
 async function processFrontVideoBitmap(bitmap) {
   const startMs = performance.now();
@@ -1046,17 +1037,17 @@ async function processFrontVideoBitmap(bitmap) {
 
     let patchPixels = null;
     if (typeof OffscreenCanvas !== 'undefined') {
-      if (!offscreenVdoCanvas) {
-        offscreenVdoCanvas = new OffscreenCanvas(12, 12);
-        offscreenVdoCtx = offscreenVdoCanvas.getContext('2d', {
+      if (!offscreenFrontCanvas) {
+        offscreenFrontCanvas = new OffscreenCanvas(12, 12);
+        offscreenFrontCtx = offscreenFrontCanvas.getContext('2d', {
           willReadFrequently: true,
         });
       }
-      offscreenVdoCtx.drawImage(bitmap, 0, 0, 12, 12);
-      patchPixels = offscreenVdoCtx.getImageData(0, 0, 12, 12).data;
+      offscreenFrontCtx.drawImage(bitmap, 0, 0, 12, 12);
+      patchPixels = offscreenFrontCtx.getImageData(0, 0, 12, 12).data;
     }
 
-    const visualEmbedding = buildVdoEmbedding(detections, bw, bh, patchPixels);
+    const visualEmbedding = buildFrontVideoEmbedding(detections, bw, bh, patchPixels);
     if (isTrainingVisual) {
       activeTrainingSession.samples.push(visualEmbedding);
       self.postMessage({
@@ -1125,35 +1116,32 @@ function hydrateCustomModel(payload) {
       precision: 'f16',
     };
     invalidateUploadedGpuWeights();
-    return;
+    return false;
   }
 
-  let classes = Array.isArray(payload.classes) ? payload.classes : [];
-  if (!classes.length && typeof payload.classesJson === 'string') {
+  let rawClasses = Array.isArray(payload.classes) ? payload.classes : [];
+  if (!rawClasses.length && typeof payload.classesJson === 'string') {
     try {
-      classes = JSON.parse(payload.classesJson);
+      rawClasses = JSON.parse(payload.classesJson);
     } catch {
-      classes = [];
+      rawClasses = [];
     }
   }
-  const K = Math.min(16, classes.length);
-  // Migrate any legacy 'vdo' modality tag to 'video' (front camera)
-  classes = classes.slice(0, K).map((c) =>
-    c.modality === 'vdo' ? { ...c, modality: 'video', direction: 'front' } : c
-  );
+  const rawK = Math.min(16, rawClasses.length);
+  rawClasses = rawClasses.slice(0, rawK);
 
   const wBytes = base64ToBytes(payload.weightsBase64 || '');
   const bBytes = base64ToBytes(payload.biasBase64 || '');
 
-  let weightsF32;
-  let biasF32;
+  let rawW;
+  let rawB;
   if (payload.precision === 'f32') {
     const wAligned = wBytes.buffer.slice(wBytes.byteOffset, wBytes.byteOffset + wBytes.byteLength);
     const bAligned = bBytes.buffer.slice(bBytes.byteOffset, bBytes.byteOffset + bBytes.byteLength);
-    weightsF32 = new Float32Array(K * FEATURE_DIM);
-    biasF32 = new Float32Array(K);
-    weightsF32.set(new Float32Array(wAligned).subarray(0, K * FEATURE_DIM));
-    biasF32.set(new Float32Array(bAligned).subarray(0, K));
+    rawW = new Float32Array(rawK * FEATURE_DIM);
+    rawB = new Float32Array(rawK);
+    rawW.set(new Float32Array(wAligned).subarray(0, rawK * FEATURE_DIM));
+    rawB.set(new Float32Array(bAligned).subarray(0, rawK));
   } else {
     const wU16 = new Uint16Array(
       wBytes.buffer.slice(wBytes.byteOffset, wBytes.byteOffset + wBytes.byteLength)
@@ -1161,9 +1149,30 @@ function hydrateCustomModel(payload) {
     const bU16 = new Uint16Array(
       bBytes.buffer.slice(bBytes.byteOffset, bBytes.byteOffset + bBytes.byteLength)
     );
-    weightsF32 = halfBitsToFloat32(wU16, K * FEATURE_DIM);
-    biasF32 = halfBitsToFloat32(bU16, K);
+    rawW = halfBitsToFloat32(wU16, rawK * FEATURE_DIM);
+    rawB = halfBitsToFloat32(bU16, rawK);
   }
+
+  // Keep only supported 'audio' and front-camera 'video' cues (purges any legacy unsupported cue rows)
+  const keptIndices = [];
+  for (let i = 0; i < rawK; i++) {
+    const mod = rawClasses[i]?.modality;
+    if (mod === 'audio' || mod === 'video') {
+      keptIndices.push(i);
+    }
+  }
+
+  const K = keptIndices.length;
+  const classes = keptIndices.map((idx) => rawClasses[idx]);
+  const weightsF32 = new Float32Array(K * FEATURE_DIM);
+  const biasF32 = new Float32Array(K);
+  keptIndices.forEach((srcIdx, dstIdx) => {
+    weightsF32.set(
+      rawW.subarray(srcIdx * FEATURE_DIM, (srcIdx + 1) * FEATURE_DIM),
+      dstIdx * FEATURE_DIM
+    );
+    biasF32[dstIdx] = rawB[srcIdx];
+  });
 
   customModel = {
     classes,
@@ -1173,6 +1182,7 @@ function hydrateCustomModel(payload) {
   };
   customCueStreaks.clear();
   invalidateUploadedGpuWeights();
+  return K !== rawK;
 }
 
 function finalizeActiveTraining() {
@@ -1580,10 +1590,7 @@ function hydrateFaceModel(payload) {
     }
   }
   const K = Math.min(16, classes.length);
-  // Migrate any legacy 'vdo' modality tag to 'video' (front camera)
-  classes = classes.slice(0, K).map((c) =>
-    c.modality === 'vdo' ? { ...c, modality: 'video', direction: 'front' } : c
-  );
+  classes = classes.slice(0, K);
 
   const wBytes = base64ToBytes(payload.weightsBase64 || '');
   const bBytes = base64ToBytes(payload.biasBase64 || '');
@@ -1964,12 +1971,18 @@ self.addEventListener('message', (ev) => {
     }
 
     case 'hydrate_weights': {
-      hydrateCustomModel(data.modelPayload);
+      const pruned = hydrateCustomModel(data.modelPayload);
       self.postMessage({
         type: 'weights_hydrated',
         classCount: customModel.classes.length,
         classes: customModel.classes,
       });
+      if (pruned) {
+        self.postMessage({
+          type: 'weights_updated',
+          modelPayload: serializeCustomModelForFirestore(),
+        });
+      }
       break;
     }
 

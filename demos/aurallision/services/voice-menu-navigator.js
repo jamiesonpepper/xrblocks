@@ -97,44 +97,13 @@ export function matchVoiceMenuCommand(rawTranscript, context = {}) {
     return { id: 'voice_nav_off', label: 'Voice Navigation Off' };
   }
 
-  // 2. Rear Camera 8-Position Direct Jumps (e.g., "rear camera top left", "move camera bottom right")
-  if (/\b(?:rear|vdo|camera|cam|viewport)\b/i.test(lower)) {
-    for (const pos of POSITION_PATTERNS) {
-      if (pos.regex.test(lower)) {
-        return {
-          id: 'vdo_position',
-          position: pos.id,
-          label: `Rear Cam → ${pos.label}`,
-        };
-      }
-    }
-
-    if (/\b(?:hide|turn\s+off|disable|close)\b/i.test(lower) && /\b(?:rear|vdo|camera|cam|viewport)\b/i.test(lower)) {
-      return { id: 'vdo_hide', label: 'Hide Rear Cam' };
-    }
-    if (/\b(?:show|turn\s+on|enable|restore)\b/i.test(lower) && /\b(?:rear|vdo|camera|cam|viewport)\b/i.test(lower)) {
-      return { id: 'vdo_show', label: 'Show Rear Cam' };
-    }
-    if (/\b(?:smaller|shrink|decrease|tiny|size\s+down|minus)\b/i.test(lower)) {
-      return { id: 'vdo_smaller', label: 'Rear Cam Smaller' };
-    }
-    if (/\b(?:larger|bigger|enlarge|increase|size\s+up|plus)\b/i.test(lower)) {
-      return { id: 'vdo_larger', label: 'Rear Cam Larger' };
-    }
-    if (/\b(?:unzoom|exit\s+zoom)\b/i.test(lower)) {
-      return { id: 'vdo_unzoom', label: 'Unzoom Rear Cam' };
-    }
-    if (/\bzoom\b/i.test(lower)) {
-      return { id: 'vdo_zoom', label: 'Zoom Rear Cam' };
-    }
-    if (/\b(?:move|cycle|rotate|next\s+position|switch\s+position)\b/i.test(lower)) {
-      return { id: 'vdo_cycle_pos', label: 'Cycle Rear Cam Position' };
-    }
-  }
-
-  // 2.5. In-Headset Local Model Training Commands (Front Camera FaceID, Sound, Front Video)
+  // 2. In-Headset Local Model Training Commands (Strictly Front Camera FaceID, Sound, Front Video)
   if (/\b(?:cancel|stop|abort)\s+training\b/i.test(lower)) {
     return { id: 'cancel_training', label: 'Cancel Training' };
+  }
+  // Never allow training commands targeting rear camera
+  if (/\b(?:train|enroll|record|learn)\b/i.test(lower) && /\b(?:rear|vdo)\b/i.test(lower)) {
+    return null;
   }
   const trainFaceMatch = cleaned.match(
     /\b(?:train|enroll|record|learn)\s+(?:a\s+|new\s+)?face(?:\s+(?:for|named|called))?(?:\s+(.+))?$/i
@@ -168,6 +137,41 @@ export function matchVoiceMenuCommand(rawTranscript, context = {}) {
       targetLabel,
       label: targetLabel ? `Train Video: ${targetLabel}` : 'Train Video (Front Cam)',
     };
+  }
+
+  // 2.5. Rear Camera Viewport Layout Commands (Position / Size / Hide / Show)
+  if (/\b(?:rear|vdo|camera|cam|viewport)\b/i.test(lower)) {
+    for (const pos of POSITION_PATTERNS) {
+      if (pos.regex.test(lower)) {
+        return {
+          id: 'vdo_position',
+          position: pos.id,
+          label: `Rear Cam → ${pos.label}`,
+        };
+      }
+    }
+
+    if (/\b(?:hide|turn\s+off|disable|close)\b/i.test(lower) && /\b(?:rear|vdo|camera|cam|viewport)\b/i.test(lower)) {
+      return { id: 'vdo_hide', label: 'Hide Rear Cam' };
+    }
+    if (/\b(?:show|turn\s+on|enable|restore)\b/i.test(lower) && /\b(?:rear|vdo|camera|cam|viewport)\b/i.test(lower)) {
+      return { id: 'vdo_show', label: 'Show Rear Cam' };
+    }
+    if (/\b(?:smaller|shrink|decrease|tiny|size\s+down|minus)\b/i.test(lower)) {
+      return { id: 'vdo_smaller', label: 'Rear Cam Smaller' };
+    }
+    if (/\b(?:larger|bigger|enlarge|increase|size\s+up|plus)\b/i.test(lower)) {
+      return { id: 'vdo_larger', label: 'Rear Cam Larger' };
+    }
+    if (/\b(?:unzoom|exit\s+zoom)\b/i.test(lower)) {
+      return { id: 'vdo_unzoom', label: 'Unzoom Rear Cam' };
+    }
+    if (/\bzoom\b/i.test(lower)) {
+      return { id: 'vdo_zoom', label: 'Zoom Rear Cam' };
+    }
+    if (/\b(?:move|cycle|rotate|next\s+position|switch\s+position)\b/i.test(lower)) {
+      return { id: 'vdo_cycle_pos', label: 'Cycle Rear Cam Position' };
+    }
   }
 
   // 3. Open / Close 3D Menu & Tabs

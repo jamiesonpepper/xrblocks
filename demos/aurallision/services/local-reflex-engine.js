@@ -1,7 +1,7 @@
 /**
  * local-reflex-engine.js
  * Main-thread coordinator for Aurallision's off-thread Local WebAI Reflex & FaceID Worker:
- * - Uses ONLY the local Microphone and Front-Facing Camera (never VDO.Ninja)
+ * - Uses exclusively the local Microphone and Front-Facing Camera
  * - Streams 16 kHz PCM microphone chunks and Front-Facing Camera `ImageBitmap` frames
  *   zero-copy into `local-reflex-worker.js`
  * - Supports in-headset 3D XR HUD & Menu training (with live progress + cancellation) as well
@@ -95,7 +95,7 @@ export class LocalReflexEngine {
 
   ensureWorker() {
     if (this.worker) return this.worker;
-    const workerUrl = new URL('./local-reflex-worker.js?v=14', import.meta.url);
+    const workerUrl = new URL('./local-reflex-worker.js?v=15', import.meta.url);
     // Classic Worker (not type: 'module') so MediaPipe's internal `importScripts` WASM loader works natively
     this.worker = new Worker(workerUrl);
     this.worker.addEventListener('message', (ev) => this._handleWorkerMessage(ev.data || {}));
@@ -301,7 +301,6 @@ export class LocalReflexEngine {
 
   /**
    * Trains a custom Audio (`audio`) or Front-Facing Camera Video (`video`) cue.
-   * Never uses VDO.Ninja.
    */
   async trainCustomCue({
     label,
@@ -444,7 +443,7 @@ export class LocalReflexEngine {
 
   /**
    * Enrolls or updates a person's local Face Recognition profile (`users/{uid}/models/face_weights`)
-   * strictly from 5 seconds of live Front-Facing Camera video (never VDO.Ninja).
+   * strictly from 5 seconds of live Front-Facing Camera video.
    */
   async trainFaceFromVideo({
     label,

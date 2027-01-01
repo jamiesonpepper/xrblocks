@@ -267,7 +267,7 @@ export class GeminiLiveGuardian {
       return false;
     }
 
-    // Start local WebAI audio, front-video & FaceID pipelines (strictly Mic + Front Camera; never VDO)
+    // Start local WebAI audio, front-video & FaceID pipelines (Mic + Front Camera)
     if (this.localReflex) {
       this.localReflex.setPaused(false);
       this.localReflex.warmup({
@@ -1026,8 +1026,8 @@ export class GeminiLiveGuardian {
   }
 
   /**
-   * Ingests a sub-50ms local WebAI reflex alert (YAMNet audio, EfficientDet rear-VDO looming,
-   * or user-trained Firestore custom cue) into the unified alert & deduplication router.
+   * Ingests a sub-50ms local WebAI reflex alert (YAMNet audio, front-camera visual cue,
+   * or front-camera FaceID) into the unified alert & deduplication router.
    */
   ingestLocalReflexAlert({ alert, inferMs, boostGeminiFps = false } = {}) {
     if (!alert || this.isPaused || !this.shouldRun) return;

@@ -9,16 +9,16 @@
 import * as THREE from 'three';
 import { FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
 import * as xb from 'xrblocks';
-import { AuthVaultService } from './services/auth-vault.js?v=14';
+import { AuthVaultService } from './services/auth-vault.js?v=15';
 import {
   createDefaultProfile,
   normalizeProfile,
   hasHardOfHearingOptions,
   parseTriggerPhrases,
-} from './services/profile-config.js?v=14';
-import { FeedbackEngine } from './services/feedback-engine.js?v=14';
-import { GeminiLiveGuardian } from './services/gemini-live-guardian.js?v=14';
-import { LocalReflexEngine } from './services/local-reflex-engine.js?v=14';
+} from './services/profile-config.js?v=15';
+import { FeedbackEngine } from './services/feedback-engine.js?v=15';
+import { GeminiLiveGuardian } from './services/gemini-live-guardian.js?v=15';
+import { LocalReflexEngine } from './services/local-reflex-engine.js?v=15';
 import {
   OPTICS_MODES,
   detectBrowserDeviceProfile,
@@ -26,7 +26,7 @@ import {
   getEffectiveOpticsMode,
   loadSavedOpticsOverride,
   saveOpticsOverride,
-} from './services/device-profile.js?v=14';
+} from './services/device-profile.js?v=15';
 import {
   VDO_VIEWPORT_POSITIONS,
   parseVdoNinjaInput,
@@ -35,12 +35,41 @@ import {
   clearSavedVdoNinjaLink,
   loadVdoViewportPrefs,
   saveVdoViewportPrefs,
-} from './services/vdo-ninja-camera.js?v=14';
+} from './services/vdo-ninja-camera.js?v=15';
 import {
   VoiceMenuNavigator,
   VOICE_COMMAND_CHEATSHEET,
-} from './services/voice-menu-navigator.js?v=14';
-import { AurallisionSpatialHud } from './xr/aurallision-hud.js?v=14';
+} from './services/voice-menu-navigator.js?v=15';
+import { AurallisionSpatialHud } from './xr/aurallision-hud.js?v=15';
+
+// Self-heal if a browser initially loaded a pre-fix cached index.html from disk cache:
+// strip any legacy rear-cam training elements immediately and refresh the cached HTML once.
+if (typeof document !== 'undefined') {
+  let foundStaleTrainingDom = false;
+  for (const legacyId of ['opt-webai-vdo', 'face-source-select', 'face-file-row']) {
+    const legacyEl = document.getElementById(legacyId);
+    if (legacyEl) {
+      foundStaleTrainingDom = true;
+      (legacyEl.closest('label') || legacyEl).remove();
+    }
+  }
+  document
+    .querySelectorAll('#cue-modality-select option[value="vdo"], #face-source-select option[value="vdo"]')
+    .forEach((opt) => {
+      foundStaleTrainingDom = true;
+      opt.remove();
+    });
+  if (foundStaleTrainingDom && typeof window !== 'undefined') {
+    try {
+      if (sessionStorage.getItem('aurallision_html_revalidated') !== 'v15') {
+        sessionStorage.setItem('aurallision_html_revalidated', 'v15');
+        fetch(window.location.pathname, { cache: 'reload' })
+          .then(() => window.location.reload())
+          .catch(() => {});
+      }
+    } catch {}
+  }
+}
 
 let edgeGlowTimer = null;
 let vdoInputDebounceTimer = null;
@@ -1057,8 +1086,8 @@ function handleGuardianEvent(ev) {
         const showingHud = !vdoViewportPrefs.hidden;
         if (ev.state === 'streaming') {
           els.vdoStatusText.textContent = showingHud
-            ? `Connected: ${ev.detail} (live in Rear-View HUD + informing Gemini Live & WebAI).`
-            : `Connected: ${ev.detail} (viewport hidden — informing Gemini Live & WebAI).`;
+            ? `Connected: ${ev.detail} (live in Rear-View HUD + informing Gemini Live).`
+            : `Connected: ${ev.detail} (viewport hidden — informing Gemini Live).`;
         } else if (ev.state === 'connecting') {
           els.vdoStatusText.textContent = ev.detail;
         } else if (ev.state === 'error' || ev.state === 'disconnected') {
@@ -1427,7 +1456,7 @@ if (els.optWebaiAudio || els.optWebaiVideo || els.optWebaiFace) {
 
 /**
  * Unified Local WebAI Trainer (drives BOTH 2D Setup and 3D XR HUD & Menu + Voice training).
- * Uses strictly Microphone (`audio`) and Front-Facing Camera (`face` / `video`) — never VDO.Ninja.
+ * Uses strictly Microphone (`audio`) and Front-Facing Camera (`face` / `video`).
  */
 async function startLocalModelTraining({
   kind = 'face', // 'face' | 'audio' | 'video'
