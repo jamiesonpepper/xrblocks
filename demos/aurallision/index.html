@@ -10,7 +10,7 @@
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
     <meta http-equiv="Pragma" content="no-cache" />
     <meta http-equiv="Expires" content="0" />
-    <link rel="stylesheet" href="styles.css?v=10" />
+    <link rel="stylesheet" href="styles.css?v=11" />
     <script>
       window.litDisableBundleWarning = true;
     </script>
@@ -73,12 +73,50 @@
     <div
       id="vdo-pip-card"
       class="vdo-pip-card vdo-pip-hidden"
+      data-vdo-pos="top_right"
       role="region"
       aria-label="Rear VDO.Ninja Live Camera Stream"
     >
       <div class="vdo-pip-header">
-        <span id="vdo-pip-badge">◌ REAR VDO</span>
-        <span id="vdo-pip-hint" class="vdo-pip-hint">TAP TO ZOOM</span>
+        <span id="vdo-pip-badge">◌ REAR</span>
+        <div class="vdo-pip-actions">
+          <button
+            id="vdo-pip-pos-btn"
+            type="button"
+            class="vdo-mini-btn"
+            title="Move rear camera position"
+            aria-label="Cycle rear camera viewport position"
+          >
+            ⟳
+          </button>
+          <button
+            id="vdo-pip-smaller-btn"
+            type="button"
+            class="vdo-mini-btn"
+            title="Shrink rear camera"
+            aria-label="Shrink rear camera viewport"
+          >
+            −
+          </button>
+          <button
+            id="vdo-pip-larger-btn"
+            type="button"
+            class="vdo-mini-btn"
+            title="Enlarge rear camera"
+            aria-label="Enlarge rear camera viewport"
+          >
+            +
+          </button>
+          <button
+            id="vdo-pip-hide-btn"
+            type="button"
+            class="vdo-mini-btn"
+            title="Hide rear camera viewport (keeps AI analysis active)"
+            aria-label="Hide rear camera viewport"
+          >
+            ×
+          </button>
+        </div>
       </div>
       <video
         id="vdo-display-feed"
@@ -87,9 +125,20 @@
         muted
       ></video>
       <div id="vdo-pip-placeholder" class="vdo-pip-placeholder">
-        Waiting for VDO.Ninja stream...
+        Waiting for VDO.Ninja...
       </div>
     </div>
+
+    <!-- Compact pill to restore Rear VDO viewport when hidden in 2D mode -->
+    <button
+      id="vdo-restore-btn"
+      type="button"
+      class="glimmer-btn compact vdo-restore-btn"
+      hidden
+      aria-label="Show rear camera viewport"
+    >
+      Show Rear Cam
+    </button>
 
     <!-- Peripheral Directional Edge Glows -->
     <div id="glow-left" class="edge-glow left" aria-hidden="true"></div>
@@ -183,7 +232,7 @@
             </button>
           </div>
 
-          <div class="field-row" style="margin-top: 10px">
+          <div class="field-row" style="margin-top: 8px">
             <label for="vdo-ninja-input" class="sr-only">
               Optional VDO.Ninja Rear Camera Link or Stream ID
             </label>
@@ -203,8 +252,41 @@
               Clear
             </button>
           </div>
+
+          <div class="field-row compact-vdo-controls" style="margin-top: 8px; align-items: center">
+            <label style="flex: 1 1 150px">
+              <span class="hint-text">Rear Viewport Position</span>
+              <select id="opt-vdo-pos" style="width: 100%; margin-top: 3px">
+                <option value="top_right" selected>Top Right</option>
+                <option value="top_center">Top Center</option>
+                <option value="top_left">Top Left</option>
+                <option value="left_center">Left Center</option>
+                <option value="right_center">Right Center</option>
+                <option value="bottom_left">Bottom Left</option>
+                <option value="bottom_center">Bottom Center</option>
+                <option value="bottom_right">Bottom Right</option>
+              </select>
+            </label>
+            <label style="flex: 1 1 140px">
+              <span class="hint-text">Size (<span id="vdo-scale-val">72%</span>)</span>
+              <input
+                id="opt-vdo-scale"
+                type="range"
+                min="0.45"
+                max="1.50"
+                step="0.05"
+                value="0.72"
+                style="width: 100%; margin-top: 8px"
+              />
+            </label>
+            <label class="toggle-item compact-pill" style="margin-top: 14px">
+              <input id="opt-vdo-hidden" type="checkbox" />
+              Hide Viewport (AI Only)
+            </label>
+          </div>
+
           <p id="vdo-status-text" class="hint-text">
-            Local camera stays hidden offscreen. If a VDO.Ninja link is provided and any Deaf / Hard of Hearing options are enabled, a live Rear-View VDO monitor appears in your HUD.
+            Local camera stays hidden offscreen. Rear VDO viewport shows only when HoH options are active and not hidden.
           </p>
         </section>
 
@@ -242,40 +324,39 @@
           </div>
         </section>
 
-        <!-- 2. Per-User Firestore Gemini API Key Vault -->
+        <!-- 2. Per-User Firestore Gemini API Key Vault (Collapsible once saved) -->
         <section
           id="vault-section"
           class="section-block"
           aria-labelledby="vault-heading"
           hidden
         >
-          <h2 id="vault-heading">2. Gemini API Key Vault (Firestore)</h2>
-          <p id="saved-key-status" class="hint-text">
-            No API key saved yet. Enter your Google AI Studio Gemini API key below.
-          </p>
-          <div class="field-row" style="margin-top: 10px">
-            <label for="gemini-key-input" class="sr-only">Gemini API Key</label>
-            <input
-              id="gemini-key-input"
-              type="password"
-              placeholder="Paste Gemini API key (AIza...)"
-              autocomplete="off"
-            />
-            <button id="save-key-btn" type="button" class="glimmer-btn">
-              Save Key
-            </button>
-            <button
-              id="delete-key-btn"
-              type="button"
-              class="glimmer-btn"
-              hidden
-            >
-              Delete Key
-            </button>
-          </div>
-          <p class="hint-text">
-            Audio and camera frames stream directly from your device to Gemini Live using your own API key. Raw media is never stored in Firestore.
-          </p>
+          <details id="vault-details" class="compact-details" open>
+            <summary id="vault-heading">2. Gemini API Key Vault (Firestore)</summary>
+            <p id="saved-key-status" class="hint-text">
+              No API key saved yet. Enter your Google AI Studio Gemini API key below.
+            </p>
+            <div class="field-row" style="margin-top: 8px">
+              <label for="gemini-key-input" class="sr-only">Gemini API Key</label>
+              <input
+                id="gemini-key-input"
+                type="password"
+                placeholder="Paste Gemini API key (AIza...)"
+                autocomplete="off"
+              />
+              <button id="save-key-btn" type="button" class="glimmer-btn compact">
+                Save Key
+              </button>
+              <button
+                id="delete-key-btn"
+                type="button"
+                class="glimmer-btn compact"
+                hidden
+              >
+                Delete Key
+              </button>
+            </div>
+          </details>
         </section>
 
         <!-- 3. Accessibility Profile & Multi-Modal Customization -->
@@ -390,63 +471,65 @@
           </div>
         </section>
 
-        <!-- 4. Local WebAI Reflexes & Custom Firestore Weight Trainer -->
+        <!-- 4. Local WebAI Reflexes & Custom Firestore Weight Trainer (Compact Collapsible Drawer) -->
         <section
           id="webai-section"
           class="section-block"
           aria-labelledby="webai-heading"
           hidden
         >
-          <div class="section-title-row">
-            <h2 id="webai-heading">4. Local WebAI Reflexes &amp; Firestore Trainer</h2>
-            <span id="webai-status-badge" class="device-badge" role="status">
-              WebAI Standby
-            </span>
-          </div>
+          <details class="compact-details">
+            <summary class="details-summary-flex">
+              <span id="webai-heading">4. Local WebAI Reflexes &amp; Custom Trainer</span>
+              <span id="webai-status-badge" class="device-badge" role="status">
+                WebAI Standby
+              </span>
+            </summary>
 
-          <div class="toggle-grid">
-            <label class="toggle-item">
-              <input id="opt-webai-audio" type="checkbox" checked />
-              Local Audio (YAMNet 3.9MB)
-            </label>
-            <label class="toggle-item">
-              <input id="opt-webai-vdo" type="checkbox" checked />
-              Local Rear-VDO (EfficientDet 4.4MB)
-            </label>
-          </div>
+            <div class="toggle-grid" style="margin-top: 8px">
+              <label class="toggle-item">
+                <input id="opt-webai-audio" type="checkbox" checked />
+                Local Audio (YAMNet 3.9MB)
+              </label>
+              <label class="toggle-item">
+                <input id="opt-webai-vdo" type="checkbox" checked />
+                Local Rear-VDO (EfficientDet 4.4MB)
+              </label>
+            </div>
 
-          <div class="field-row" style="margin-top: 10px">
-            <label for="cue-label-input" class="sr-only">Custom cue name</label>
-            <input
-              id="cue-label-input"
-              type="text"
-              placeholder="Train custom cue (e.g., My Doorbell, Rear Driveway)"
-              maxlength="48"
-            />
-            <label for="cue-modality-select" class="sr-only">Cue sensor source</label>
-            <select id="cue-modality-select" style="flex: 0 1 165px">
-              <option value="audio" selected>Audio (3.5s Mic)</option>
-              <option value="vdo">Rear VDO (3.5s)</option>
-            </select>
-            <label for="cue-tier-select" class="sr-only">Cue urgency tier</label>
-            <select id="cue-tier-select" style="flex: 0 1 150px">
-              <option value="2" selected>Tier 2 (Heads-Up)</option>
-              <option value="3">Tier 3 (Critical)</option>
-            </select>
-            <button id="train-cue-btn" type="button" class="glimmer-btn">
-              Record &amp; Train
-            </button>
-          </div>
+            <div class="field-row" style="margin-top: 8px">
+              <label for="cue-label-input" class="sr-only">Custom cue name</label>
+              <input
+                id="cue-label-input"
+                type="text"
+                placeholder="Train custom cue (e.g., My Doorbell, Rear Driveway)"
+                maxlength="48"
+              />
+              <label for="cue-modality-select" class="sr-only">Cue sensor source</label>
+              <select id="cue-modality-select" style="flex: 0 1 155px">
+                <option value="audio" selected>Audio (3.5s Mic)</option>
+                <option value="vdo">Rear VDO (3.5s)</option>
+              </select>
+              <label for="cue-tier-select" class="sr-only">Cue urgency tier</label>
+              <select id="cue-tier-select" style="flex: 0 1 140px">
+                <option value="2" selected>Tier 2 (Heads-Up)</option>
+                <option value="3">Tier 3 (Critical)</option>
+              </select>
+              <button id="train-cue-btn" type="button" class="glimmer-btn compact">
+                Record &amp; Train
+              </button>
+            </div>
 
-          <p id="webai-train-status" class="hint-text" role="status" aria-live="polite">
-            Small models cache locally on-device for sub-50ms alerts; custom trained f16 weights (~1.1 KB/cue) sync privately to your Firestore vault.
-          </p>
+            <p id="webai-train-status" class="hint-text" role="status" aria-live="polite">
+              Small models cache locally on-device for sub-50ms alerts; custom trained f16 weights (~1.1 KB/cue) sync privately to your Firestore vault.
+            </p>
 
-          <div
-            id="trained-cues-list"
-            class="cue-chip-list"
-            aria-label="Trained custom WebAI cues stored in Firestore"
-          ></div>
+            <div
+              id="trained-cues-list"
+              class="cue-chip-list"
+              aria-label="Trained custom WebAI cues stored in Firestore"
+            ></div>
+          </details>
         </section>
 
         <div id="setup-feedback" class="feedback-msg" role="status" aria-live="polite"></div>
@@ -465,6 +548,6 @@
       </div>
     </div>
 
-    <script type="module" src="main.js?v=10"></script>
+    <script type="module" src="main.js?v=11"></script>
   </body>
 </html>

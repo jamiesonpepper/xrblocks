@@ -26,6 +26,29 @@ const DIRECTION_ARROW = {
   none: '',
 };
 
+const VDO_POSITION_LABELS = {
+  top_left: 'Top Left',
+  top_center: 'Top Center',
+  top_right: 'Top Right',
+  left_center: 'Left Center',
+  right_center: 'Right Center',
+  bottom_left: 'Bottom Left',
+  bottom_center: 'Bottom Center',
+  bottom_right: 'Bottom Right',
+};
+
+// 8 customizable 3D spatial anchors (all tucked safely inside XREAL Aura's ~61°x41° FOV)
+const VDO_3D_ANCHORS = {
+  top_left: { x: -0.35, y: 0.21, z: -1.36, rx: 0.04, ry: 0.13 },
+  top_center: { x: 0.0, y: 0.225, z: -1.36, rx: 0.05, ry: 0.0 },
+  top_right: { x: 0.35, y: 0.21, z: -1.36, rx: 0.04, ry: -0.13 },
+  left_center: { x: -0.38, y: 0.0, z: -1.36, rx: 0.0, ry: 0.15 },
+  right_center: { x: 0.38, y: 0.0, z: -1.36, rx: 0.0, ry: -0.15 },
+  bottom_left: { x: -0.35, y: -0.22, z: -1.36, rx: -0.05, ry: 0.13 },
+  bottom_center: { x: 0.0, y: -0.205, z: -1.36, rx: -0.05, ry: 0.0 },
+  bottom_right: { x: 0.35, y: -0.22, z: -1.36, rx: -0.05, ry: -0.13 },
+};
+
 // Jetpack Glimmer visual tokens for alpha-blend passthrough (Meta Quest 3 / Galaxy XR) & 2D
 const GLIMMER_PASSTHROUGH = {
   surface: 'rgba(14, 16, 20, 0.62)',
@@ -218,6 +241,7 @@ export class AurallisionSpatialHud extends xb.Script {
     onSpeakAloud,
     onFocusTextInput,
     onEnterXR,
+    onChangeVdoViewport,
   } = {}) {
     super();
     this.vdoVideoEl = vdoVideoElement;
@@ -230,6 +254,7 @@ export class AurallisionSpatialHud extends xb.Script {
     this.onSpeakAloud = onSpeakAloud || (() => {});
     this.onFocusTextInput = onFocusTextInput || (() => {});
     this.onEnterXR = onEnterXR || (() => {});
+    this.onChangeVdoViewport = onChangeVdoViewport || (() => {});
     this.opticsMode = 'desktop_2d';
 
     this.hudRoot = new THREE.Group();
@@ -246,6 +271,7 @@ export class AurallisionSpatialHud extends xb.Script {
 
     // Expandable 3D menu & drawer states (all collapsed by default!)
     this.menuExpanded = false;
+    this.activeMenuTab = 'ask'; // 'ask' | 'prompts' | 'rear'
     this.showHistoryPanel = false;
     this.showPhrasesPanel = false;
     this.draftText = '';
@@ -261,13 +287,18 @@ export class AurallisionSpatialHud extends xb.Script {
     this.hoveredButton = null;
     this._lastXrTriggerAt = 0;
 
-    // VDO.Ninja 3D Rear-View Monitor state (visible when HoH options + VDO link are active)
+    // VDO.Ninja 3D Rear-View Monitor state & customizable viewport prefs
     this.vdoMonitorEnabled = false;
     this.vdoStreaming = false;
     this.vdoStatusText = 'CONNECTING VDO.NINJA...';
     this.vdoZoomed = false;
     this.vdoHovered = false;
     this.vdoVideoTexture = null;
+    this.vdoViewportPrefs = {
+      hidden: false,
+      position: 'top_right',
+      scale: 0.72,
+    };
 
     // Head-lock smoothing & raycasting helpers
     this._targetPos = new THREE.Vector3();
@@ -292,10 +323,8 @@ export class AurallisionSpatialHud extends xb.Script {
   }
 
   /**
-   * Offset bottom-center status pill + single compact `Menu ▴` button.
-   * Positioned at y = -0.31m, z = -1.4m (~12.5° below center) so it sits comfortably
-   * inside optical display glasses' ~40° vertical FOV (e.g. XREAL Aura) while keeping
-   * eye-level central vision completely clear.
+   * Single ultra-compact bottom-center status + menu toggle pill (70% smaller footprint).
+   * Positioned at y = -0.31m, z = -1.4m (~12.5° below center) inside XREAL Aura's ~40° FOV.
    */
   _buildBottomAnchorBar() {
     this.anchorGroup = new THREE.Group();
@@ -303,50 +332,34 @@ export class AurallisionSpatialHud extends xb.Script {
     this.anchorGroup.rotation.x = -0.09;
     this.hudRoot.add(this.anchorGroup);
 
-    // Offset bottom-center status indicator (clicking it also toggles the menu!)
+    // Unified compact status + menu chevron pill (tapping toggles the compact 3D menu)
     this.statusButton = this._registerButton({
       id: 'status_pill',
-      label: '○ STANDBY',
-      width: 0.56,
-      height: 0.064,
-      x: -0.095,
+      label: '○ STANDBY  ▴',
+      width: 0.35,
+      height: 0.042,
+      x: 0,
       y: 0,
       z: 0,
-      canvasW: 920,
-      canvasH: 120,
-      fontSize: 32,
+      canvasW: 720,
+      canvasH: 96,
+      fontSize: 28,
       parent: this.anchorGroup,
       onClick: () => this.toggleMenu(),
     });
 
-    // Compact `Menu ▴` / `Close ▾` expandable toggle button right beside status pill
-    this.menuToggleButton = this._registerButton({
-      id: 'menu_toggle',
-      label: 'Menu ▴',
-      width: 0.175,
-      height: 0.064,
-      x: 0.29,
-      y: 0,
-      z: 0,
-      canvasW: 360,
-      canvasH: 120,
-      fontSize: 36,
-      parent: this.anchorGroup,
-      onClick: () => this.toggleMenu(),
-    });
-
-    // Optional `Enter XR` quick-reentry pill centered just below status bar when outside XR
+    // Optional compact `Enter XR` pill right beside status pill (hidden while inside WebXR)
     this.enterXrButton = this._registerButton({
       id: 'enter_xr',
-      label: 'Enter XR Mode',
-      width: 0.28,
-      height: 0.056,
-      x: 0.06,
-      y: 0.072,
-      z: 0.004,
-      canvasW: 480,
-      canvasH: 120,
-      fontSize: 34,
+      label: 'Enter XR',
+      width: 0.16,
+      height: 0.042,
+      x: 0.27,
+      y: 0,
+      z: 0.002,
+      canvasW: 340,
+      canvasH: 96,
+      fontSize: 28,
       parent: this.anchorGroup,
       onClick: () => this.onEnterXR(),
     });
@@ -354,26 +367,26 @@ export class AurallisionSpatialHud extends xb.Script {
   }
 
   /**
-   * Expandable 3D Jetpack Glimmer Menu panel holding ALL controls + 3D Ask / Speak Aloud bar.
-   * Hidden by default until the user expands `Menu ▴`.
+   * Ultra-compact 2-row tabbed 3D Jetpack Glimmer Menu (`0.58m x 0.118m` — 72% less screen area).
+   * Row 1: Pause, Quiet, Prompts, Rear Cam, Setup
+   * Row 2: In-place context bar (Ask/Speak bar, Quick Prompts, or Rear Cam Position/Size/Hide controls)
    */
   _buildExpandableMenu() {
     this.menuGroup = new THREE.Group();
-    this.menuGroup.position.set(0, -0.13, -1.38);
+    this.menuGroup.position.set(0, -0.21, -1.38);
     this.menuGroup.rotation.x = -0.05;
     this.menuGroup.visible = false;
     this.hudRoot.add(this.menuGroup);
 
-    // Semi-opaque Glimmer backdrop card with crisp white outline
     this.menuBgCanvas = document.createElement('canvas');
-    this.menuBgCanvas.width = 1024;
-    this.menuBgCanvas.height = 380;
+    this.menuBgCanvas.width = 880;
+    this.menuBgCanvas.height = 200;
     this.menuBgTexture = new THREE.CanvasTexture(this.menuBgCanvas);
     this.menuBgTexture.colorSpace = THREE.SRGBColorSpace;
     this._renderMenuBackdrop();
 
     const bgMesh = new THREE.Mesh(
-      new THREE.PlaneGeometry(0.95, 0.255),
+      new THREE.PlaneGeometry(0.58, 0.122),
       new THREE.MeshBasicMaterial({
         map: this.menuBgTexture,
         transparent: true,
@@ -385,15 +398,25 @@ export class AurallisionSpatialHud extends xb.Script {
     bgMesh.renderOrder = 1001;
     this.menuGroup.add(bgMesh);
 
-    const btnW = 0.21;
-    const gap = 0.016;
-    const startX = -((4 - 1) * (btnW + gap)) / 2;
+    const topBtnW = 0.104;
+    const topGap = 0.008;
+    const topStartX = -((5 - 1) * (topBtnW + topGap)) / 2;
 
-    // Row 1: Core Guardian Controls
     const primaryRow = [
       { id: 'pause', label: 'Pause', onClick: () => this.onTogglePause() },
-      { id: 'quiet', label: 'Quiet Shield', onClick: () => this.onToggleQuiet() },
-      { id: 'alerts', label: 'Alerts', onClick: () => this.toggleHistoryPanel() },
+      { id: 'quiet', label: 'Quiet', onClick: () => this.onToggleQuiet() },
+      {
+        id: 'tab_prompts',
+        label: 'Prompts',
+        onClick: () =>
+          this.setMenuTab(this.activeMenuTab === 'prompts' ? 'ask' : 'prompts'),
+      },
+      {
+        id: 'tab_rear',
+        label: 'Rear Cam',
+        onClick: () =>
+          this.setMenuTab(this.activeMenuTab === 'rear' ? 'ask' : 'rear'),
+      },
       {
         id: 'setup',
         label: 'Setup',
@@ -407,75 +430,37 @@ export class AurallisionSpatialHud extends xb.Script {
       this._registerButton({
         id: cfg.id,
         label: cfg.label,
-        width: btnW,
-        height: 0.056,
-        x: startX + idx * (btnW + gap),
-        y: 0.072,
+        width: topBtnW,
+        height: 0.038,
+        x: topStartX + idx * (topBtnW + topGap),
+        y: 0.026,
         z: 0.004,
+        canvasW: 260,
+        canvasH: 96,
+        fontSize: 28,
         parent: this.menuGroup,
         onClick: cfg.onClick,
       });
     });
 
-    // Row 2: Live Reassurance Triggers
-    const quickRow = [
-      {
-        id: 'quick_safety',
-        label: 'Safety Check',
-        prompt:
-          'Give me a quick, calm safety check of what is immediately around me right now.',
-      },
-      {
-        id: 'quick_noise',
-        label: 'That Noise?',
-        prompt:
-          'What was that sound I just heard? Is it anything dangerous or normal?',
-      },
-      {
-        id: 'quick_stove',
-        label: 'Stove / Items',
-        prompt:
-          'Check the stove, appliances, or items in front of me and reassure me calmly.',
-      },
-      {
-        id: 'quick_orient',
-        label: 'Orient Me',
-        prompt:
-          'I feel overwhelmed. Calmly summarize only the 2 or 3 most important facts around me.',
-      },
-    ];
-    quickRow.forEach((cfg, idx) => {
-      this._registerButton({
-        id: cfg.id,
-        label: cfg.label,
-        width: btnW,
-        height: 0.052,
-        x: startX + idx * (btnW + gap),
-        y: 0.004,
-        z: 0.004,
-        parent: this.menuGroup,
-        onClick: () => {
-          this.onQuickPrompt(cfg.prompt);
-          this.setMenuExpanded(false);
-        },
-      });
-    });
+    // --- Row 2A: Compact Ask / Speak / Alerts Bar (default) ---
+    this.rowAskGroup = new THREE.Group();
+    this.menuGroup.add(this.rowAskGroup);
 
-    // Row 3: 3D Ask / Speak Aloud Bar (moved completely out of 2D bottom-right DOM into XR!)
     this.textInputButton = this._registerButton({
       id: 'ask_input',
       label: '',
-      placeholder: 'Type to Ask or Speak Aloud...',
-      width: 0.48,
-      height: 0.054,
-      x: -0.205,
-      y: -0.068,
+      placeholder: 'Ask or Speak...',
+      width: 0.255,
+      height: 0.038,
+      x: -0.145,
+      y: -0.026,
       z: 0.004,
-      canvasW: 920,
-      canvasH: 120,
-      fontSize: 34,
+      canvasW: 640,
+      canvasH: 96,
+      fontSize: 28,
       align: 'left',
-      parent: this.menuGroup,
+      parent: this.rowAskGroup,
       onClick: () => {
         this.setInputFocused(true);
         this.onFocusTextInput();
@@ -485,15 +470,15 @@ export class AurallisionSpatialHud extends xb.Script {
     this._registerButton({
       id: 'ask_send',
       label: 'Ask',
-      width: 0.125,
-      height: 0.054,
-      x: 0.112,
-      y: -0.068,
+      width: 0.082,
+      height: 0.038,
+      x: 0.032,
+      y: -0.026,
       z: 0.004,
-      canvasW: 280,
-      canvasH: 120,
-      fontSize: 36,
-      parent: this.menuGroup,
+      canvasW: 210,
+      canvasH: 96,
+      fontSize: 29,
+      parent: this.rowAskGroup,
       onClick: () => {
         if (this.draftText.trim()) {
           this.onAskText(this.draftText.trim());
@@ -509,15 +494,15 @@ export class AurallisionSpatialHud extends xb.Script {
     this._registerButton({
       id: 'speak_aloud',
       label: 'Speak',
-      width: 0.135,
-      height: 0.054,
-      x: 0.252,
-      y: -0.068,
+      width: 0.092,
+      height: 0.038,
+      x: 0.127,
+      y: -0.026,
       z: 0.004,
-      canvasW: 300,
-      canvasH: 120,
-      fontSize: 36,
-      parent: this.menuGroup,
+      canvasW: 230,
+      canvasH: 96,
+      fontSize: 29,
+      parent: this.rowAskGroup,
       onClick: () => {
         if (this.draftText.trim()) {
           this.onSpeakAloud(this.draftText.trim());
@@ -529,28 +514,193 @@ export class AurallisionSpatialHud extends xb.Script {
     });
 
     this._registerButton({
+      id: 'alerts',
+      label: 'Alerts',
+      width: 0.092,
+      height: 0.038,
+      x: 0.227,
+      y: -0.026,
+      z: 0.004,
+      canvasW: 230,
+      canvasH: 96,
+      fontSize: 28,
+      parent: this.rowAskGroup,
+      onClick: () => this.toggleHistoryPanel(),
+    });
+
+    // --- Row 2B: Quick Reassurance & Phrases Chips (toggled via `Prompts`) ---
+    this.rowPromptsGroup = new THREE.Group();
+    this.rowPromptsGroup.visible = false;
+    this.menuGroup.add(this.rowPromptsGroup);
+
+    const quickRow = [
+      {
+        id: 'quick_safety',
+        label: 'Safety',
+        prompt:
+          'Give me a quick, calm safety check of what is immediately around me right now.',
+      },
+      {
+        id: 'quick_noise',
+        label: 'Noise?',
+        prompt:
+          'What was that sound I just heard? Is it anything dangerous or normal?',
+      },
+      {
+        id: 'quick_stove',
+        label: 'Stove',
+        prompt:
+          'Check the stove, appliances, or items in front of me and reassure me calmly.',
+      },
+      {
+        id: 'quick_orient',
+        label: 'Orient',
+        prompt:
+          'I feel overwhelmed. Calmly summarize only the 2 or 3 most important facts around me.',
+      },
+    ];
+    quickRow.forEach((cfg, idx) => {
+      this._registerButton({
+        id: cfg.id,
+        label: cfg.label,
+        width: topBtnW,
+        height: 0.038,
+        x: topStartX + idx * (topBtnW + topGap),
+        y: -0.026,
+        z: 0.004,
+        canvasW: 260,
+        canvasH: 96,
+        fontSize: 28,
+        parent: this.rowPromptsGroup,
+        onClick: () => {
+          this.onQuickPrompt(cfg.prompt);
+          this.setMenuExpanded(false);
+        },
+      });
+    });
+
+    this._registerButton({
       id: 'phrases_toggle',
       label: 'Phrases',
-      width: 0.145,
-      height: 0.054,
-      x: 0.402,
-      y: -0.068,
+      width: topBtnW,
+      height: 0.038,
+      x: topStartX + 4 * (topBtnW + topGap),
+      y: -0.026,
+      z: 0.004,
+      canvasW: 260,
+      canvasH: 96,
+      fontSize: 28,
+      parent: this.rowPromptsGroup,
+      onClick: () => this.togglePhrasesPanel(),
+    });
+
+    // --- Row 2C: Live Rear Camera Viewport Controls (Show/Hide, 8 Positions, Size -/+) ---
+    this.rowRearGroup = new THREE.Group();
+    this.rowRearGroup.visible = false;
+    this.menuGroup.add(this.rowRearGroup);
+
+    this._registerButton({
+      id: 'vdo_vis_toggle',
+      label: 'Rear: ON',
+      width: 0.132,
+      height: 0.038,
+      x: -0.206,
+      y: -0.026,
       z: 0.004,
       canvasW: 320,
-      canvasH: 120,
-      fontSize: 34,
-      parent: this.menuGroup,
-      onClick: () => this.togglePhrasesPanel(),
+      canvasH: 96,
+      fontSize: 27,
+      parent: this.rowRearGroup,
+      onClick: () => {
+        this.onChangeVdoViewport({
+          ...this.vdoViewportPrefs,
+          hidden: !this.vdoViewportPrefs.hidden,
+        });
+      },
+    });
+
+    this._registerButton({
+      id: 'vdo_pos_cycle',
+      label: 'Top Right ⟳',
+      width: 0.195,
+      height: 0.038,
+      x: -0.034,
+      y: -0.026,
+      z: 0.004,
+      canvasW: 460,
+      canvasH: 96,
+      fontSize: 26,
+      parent: this.rowRearGroup,
+      onClick: () => {
+        const order = Object.keys(VDO_3D_ANCHORS);
+        const curIdx = order.indexOf(this.vdoViewportPrefs.position);
+        const nextPos = order[(curIdx + 1) % order.length];
+        this.onChangeVdoViewport({
+          ...this.vdoViewportPrefs,
+          hidden: false,
+          position: nextPos,
+        });
+      },
+    });
+
+    this._registerButton({
+      id: 'vdo_size_down',
+      label: 'Size −',
+      width: 0.096,
+      height: 0.038,
+      x: 0.120,
+      y: -0.026,
+      z: 0.004,
+      canvasW: 240,
+      canvasH: 96,
+      fontSize: 28,
+      parent: this.rowRearGroup,
+      onClick: () => {
+        const nextScale = Math.max(
+          0.45,
+          Math.round((this.vdoViewportPrefs.scale - 0.12) * 100) / 100
+        );
+        this.onChangeVdoViewport({
+          ...this.vdoViewportPrefs,
+          hidden: false,
+          scale: nextScale,
+        });
+      },
+    });
+
+    this._registerButton({
+      id: 'vdo_size_up',
+      label: 'Size +',
+      width: 0.096,
+      height: 0.038,
+      x: 0.224,
+      y: -0.026,
+      z: 0.004,
+      canvasW: 240,
+      canvasH: 96,
+      fontSize: 28,
+      parent: this.rowRearGroup,
+      onClick: () => {
+        const nextScale = Math.min(
+          1.5,
+          Math.round((this.vdoViewportPrefs.scale + 0.12) * 100) / 100
+        );
+        this.onChangeVdoViewport({
+          ...this.vdoViewportPrefs,
+          hidden: false,
+          scale: nextScale,
+        });
+      },
     });
   }
 
   /**
-   * 3D Quick-Speak Phrases Panel (for instant Deaf/HoH spoken replies without typing).
+   * Compact 3D Quick-Speak Phrases Drawer (`0.25m x 0.22m`).
    */
   _buildPhrasesPanel() {
     this.phrasesGroup = new THREE.Group();
-    this.phrasesGroup.position.set(-0.52, -0.04, -1.35);
-    this.phrasesGroup.rotation.y = 0.22;
+    this.phrasesGroup.position.set(-0.43, -0.14, -1.35);
+    this.phrasesGroup.rotation.y = 0.18;
     this.phrasesGroup.visible = false;
     this.hudRoot.add(this.phrasesGroup);
 
@@ -562,7 +712,7 @@ export class AurallisionSpatialHud extends xb.Script {
     this._renderPhrasesBackdrop();
 
     const bgMesh = new THREE.Mesh(
-      new THREE.PlaneGeometry(0.34, 0.34),
+      new THREE.PlaneGeometry(0.25, 0.23),
       new THREE.MeshBasicMaterial({
         map: this.phrasesBgTexture,
         transparent: true,
@@ -585,14 +735,14 @@ export class AurallisionSpatialHud extends xb.Script {
       this._registerButton({
         id: p.id,
         label: p.label,
-        width: 0.28,
-        height: 0.052,
+        width: 0.21,
+        height: 0.036,
         x: 0,
-        y: 0.088 - idx * 0.066,
+        y: 0.058 - idx * 0.044,
         z: 0.005,
-        canvasW: 520,
-        canvasH: 120,
-        fontSize: 34,
+        canvasW: 480,
+        canvasH: 96,
+        fontSize: 30,
         parent: this.phrasesGroup,
         onClick: () => {
           this.onSpeakAloud(p.spoken);
@@ -603,7 +753,7 @@ export class AurallisionSpatialHud extends xb.Script {
   }
 
   /**
-   * Toggleable 3D Recent Alerts panel offset to the lower-right (keeps center vision clear).
+   * Compact toggleable 3D Recent Alerts panel (`0.36m x 0.23m`).
    */
   _buildHistoryPanel() {
     this.historyCanvas = document.createElement('canvas');
@@ -613,7 +763,7 @@ export class AurallisionSpatialHud extends xb.Script {
     this.historyTexture = new THREE.CanvasTexture(this.historyCanvas);
     this.historyTexture.colorSpace = THREE.SRGBColorSpace;
 
-    const geo = new THREE.PlaneGeometry(0.46, 0.31);
+    const geo = new THREE.PlaneGeometry(0.36, 0.23);
     const mat = new THREE.MeshBasicMaterial({
       map: this.historyTexture,
       transparent: true,
@@ -621,8 +771,8 @@ export class AurallisionSpatialHud extends xb.Script {
       depthWrite: false,
     });
     this.historyMesh = new THREE.Mesh(geo, mat);
-    this.historyMesh.position.set(0.52, -0.04, -1.35);
-    this.historyMesh.rotation.y = -0.22;
+    this.historyMesh.position.set(0.47, -0.14, -1.35);
+    this.historyMesh.rotation.y = -0.18;
     this.historyMesh.renderOrder = 1001;
     this.historyMesh.visible = false;
     this.hudRoot.add(this.historyMesh);
@@ -649,7 +799,7 @@ export class AurallisionSpatialHud extends xb.Script {
     this.vdoFrameTexture = new THREE.CanvasTexture(this.vdoFrameCanvas);
     this.vdoFrameTexture.colorSpace = THREE.SRGBColorSpace;
 
-    const frameGeo = new THREE.PlaneGeometry(0.42, 0.262);
+    const frameGeo = new THREE.PlaneGeometry(0.34, 0.204);
     const frameMat = new THREE.MeshBasicMaterial({
       map: this.vdoFrameTexture,
       transparent: true,
@@ -695,7 +845,7 @@ export class AurallisionSpatialHud extends xb.Script {
       };
     }
 
-    const videoGeo = new THREE.PlaneGeometry(0.388, 0.204);
+    const videoGeo = new THREE.PlaneGeometry(0.322, 0.172);
     const videoMat = new THREE.MeshBasicMaterial({
       map: this.vdoVideoTexture || null,
       color: 0xffffff,
@@ -704,7 +854,7 @@ export class AurallisionSpatialHud extends xb.Script {
       depthWrite: false,
     });
     this.vdoVideoMesh = new THREE.Mesh(videoGeo, videoMat);
-    this.vdoVideoMesh.position.set(0, -0.016, 0.003);
+    this.vdoVideoMesh.position.set(0, -0.010, 0.003);
     this.vdoVideoMesh.renderOrder = 1002;
     this.vdoVideoMesh.visible = false;
     this.vdoVideoMesh.userData.glimmerButton = vdoInteractiveTarget;
@@ -773,17 +923,70 @@ export class AurallisionSpatialHud extends xb.Script {
 
   _syncVdoPanelPlacement() {
     if (!this.vdoPanelGroup) return;
+    const baseScale = Math.min(1.5, Math.max(0.45, Number(this.vdoViewportPrefs?.scale || 0.72)));
+
     if (this.vdoZoomed) {
-      this.vdoPanelGroup.position.set(0, 0.08, -1.32);
+      this.vdoPanelGroup.position.set(0, 0.07, -1.32);
       this.vdoPanelGroup.rotation.set(0, 0, 0);
-      this.vdoPanelGroup.scale.setScalar(1.62);
-    } else {
-      // Shift down slightly while an upper Alert Banner is visible so nothing overlaps
-      const yPos = this.alertGroup?.visible ? 0.015 : 0.165;
-      this.vdoPanelGroup.position.set(0.30, yPos, -1.36);
-      this.vdoPanelGroup.rotation.set(0.04, -0.13, 0);
-      this.vdoPanelGroup.scale.setScalar(1.0);
+      this.vdoPanelGroup.scale.setScalar(Math.min(1.75, baseScale * 1.55));
+      return;
     }
+
+    const posKey = VDO_3D_ANCHORS[this.vdoViewportPrefs?.position]
+      ? this.vdoViewportPrefs.position
+      : 'top_right';
+    const anchor = VDO_3D_ANCHORS[posKey];
+    const halfH = 0.102 * baseScale;
+
+    let yPos = anchor.y;
+    // Prevent overlap with transient upper Alert Banner, bottom status pill, or expanded 3D menu across all scales
+    if (this.alertGroup?.visible && posKey.startsWith('top_')) {
+      yPos = Math.min(yPos, 0.178 - halfH);
+    } else if (posKey === 'bottom_center') {
+      if (this.menuExpanded) {
+        yPos = Math.max(yPos, -0.138 + halfH);
+      } else if (this.capMesh?.visible) {
+        yPos = Math.max(yPos, -0.185 + halfH);
+      } else {
+        yPos = Math.max(yPos, -0.282 + halfH);
+      }
+    }
+
+    this.vdoPanelGroup.position.set(anchor.x, yPos, anchor.z);
+    this.vdoPanelGroup.rotation.set(anchor.rx, anchor.ry, 0);
+    this.vdoPanelGroup.scale.setScalar(baseScale);
+  }
+
+  setVdoViewportPrefs(prefs = {}) {
+    const pos = VDO_3D_ANCHORS[prefs.position] ? prefs.position : 'top_right';
+    const numScale = Number(prefs.scale);
+    const scale = Number.isFinite(numScale)
+      ? Math.min(1.5, Math.max(0.45, numScale))
+      : 0.72;
+    const hidden = Boolean(prefs.hidden);
+
+    this.vdoViewportPrefs = { hidden, position: pos, scale };
+
+    const visBtn = this.buttonMap.get('vdo_vis_toggle');
+    if (visBtn) {
+      visBtn.setActive(!hidden);
+      visBtn.setLabel(hidden ? 'Rear: OFF' : 'Rear: ON');
+    }
+    const posBtn = this.buttonMap.get('vdo_pos_cycle');
+    if (posBtn) {
+      posBtn.setLabel(`${VDO_POSITION_LABELS[pos] || 'Top Right'} ⟳`);
+    }
+
+    if (this.vdoPanelGroup) {
+      const showNow = Boolean(this.vdoMonitorEnabled && !hidden);
+      this.vdoPanelGroup.visible = showNow;
+      if (this.vdoVideoMesh) {
+        this.vdoVideoMesh.visible = Boolean(
+          showNow && this.vdoStreaming && this.vdoVideoTexture
+        );
+      }
+    }
+    this._syncVdoPanelPlacement();
   }
 
   setVdoMonitorState({
@@ -807,15 +1010,18 @@ export class AurallisionSpatialHud extends xb.Script {
     this.vdoStreaming = nextStreaming;
     if (nextText) this.vdoStatusText = nextText;
 
-    if (!nextEnabled) {
+    const showNow = Boolean(nextEnabled && !this.vdoViewportPrefs.hidden);
+    if (!showNow) {
       this.vdoZoomed = false;
     }
 
     if (this.vdoPanelGroup) {
-      this.vdoPanelGroup.visible = nextEnabled;
+      this.vdoPanelGroup.visible = showNow;
     }
     if (this.vdoVideoMesh) {
-      this.vdoVideoMesh.visible = Boolean(nextEnabled && nextStreaming && this.vdoVideoTexture);
+      this.vdoVideoMesh.visible = Boolean(
+        showNow && nextStreaming && this.vdoVideoTexture
+      );
     }
 
     this._syncVdoPanelPlacement();
@@ -830,8 +1036,8 @@ export class AurallisionSpatialHud extends xb.Script {
    */
   _buildAlertBanner() {
     this.alertGroup = new THREE.Group();
-    this.alertGroup.position.set(0, 0.27, -1.36);
-    this.alertGroup.rotation.x = 0.06;
+    this.alertGroup.position.set(0, 0.255, -1.36);
+    this.alertGroup.rotation.x = 0.05;
     this.alertGroup.visible = false;
     this.hudRoot.add(this.alertGroup);
 
@@ -842,7 +1048,7 @@ export class AurallisionSpatialHud extends xb.Script {
     this.alertTexture = new THREE.CanvasTexture(this.alertCanvas);
     this.alertTexture.colorSpace = THREE.SRGBColorSpace;
 
-    const geo = new THREE.PlaneGeometry(0.88, 0.165);
+    const geo = new THREE.PlaneGeometry(0.68, 0.125);
     const mat = new THREE.MeshBasicMaterial({
       map: this.alertTexture,
       transparent: true,
@@ -856,11 +1062,14 @@ export class AurallisionSpatialHud extends xb.Script {
     this.dismissButton = this._registerButton({
       id: 'dismiss',
       label: 'Dismiss',
-      width: 0.17,
-      height: 0.056,
-      x: 0.33,
+      width: 0.135,
+      height: 0.044,
+      x: 0.25,
       y: 0.0,
       z: 0.012,
+      canvasW: 280,
+      canvasH: 100,
+      fontSize: 30,
       parent: this.alertGroup,
       onClick: () => {
         this.dismissAlert();
@@ -870,8 +1079,7 @@ export class AurallisionSpatialHud extends xb.Script {
   }
 
   /**
-   * Lower-peripheral Live Caption Ribbon (sits comfortably above the bottom status pill
-   * and shifts slightly up when the 3D menu is expanded so nothing ever overlaps!).
+   * Compact lower-peripheral Live Caption Ribbon (`0.64m x 0.078m`).
    */
   _buildCaptionRibbon() {
     this.capCanvas = document.createElement('canvas');
@@ -881,7 +1089,7 @@ export class AurallisionSpatialHud extends xb.Script {
     this.capTexture = new THREE.CanvasTexture(this.capCanvas);
     this.capTexture.colorSpace = THREE.SRGBColorSpace;
 
-    const geo = new THREE.PlaneGeometry(0.86, 0.112);
+    const geo = new THREE.PlaneGeometry(0.64, 0.078);
     const mat = new THREE.MeshBasicMaterial({
       map: this.capTexture,
       transparent: true,
@@ -889,7 +1097,7 @@ export class AurallisionSpatialHud extends xb.Script {
       depthWrite: false,
     });
     this.capMesh = new THREE.Mesh(geo, mat);
-    this.capMesh.position.set(0, -0.205, -1.4);
+    this.capMesh.position.set(0, -0.235, -1.4);
     this.capMesh.rotation.x = -0.07;
     this.capMesh.renderOrder = 1000;
     this.capMesh.visible = false;
@@ -965,18 +1173,18 @@ export class AurallisionSpatialHud extends xb.Script {
     });
   }
 
+  _isButtonVisible(b) {
+    if (!b?.mesh || b.mesh.visible === false) return false;
+    let p = b.mesh.parent;
+    while (p) {
+      if (p.visible === false) return false;
+      p = p.parent;
+    }
+    return true;
+  }
+
   _getVisibleButtonMeshes() {
-    return this.buttons
-      .filter((b) => {
-        if (!b.mesh.visible) return false;
-        let p = b.mesh.parent;
-        while (p) {
-          if (!p.visible) return false;
-          p = p.parent;
-        }
-        return true;
-      })
-      .map((b) => b.mesh);
+    return this.buttons.filter((b) => this._isButtonVisible(b)).map((b) => b.mesh);
   }
 
   _raycastFromPointer(ev, domEl) {
@@ -1017,8 +1225,9 @@ export class AurallisionSpatialHud extends xb.Script {
     if (now - this._lastXrTriggerAt < 140) return;
 
     const controller = event?.source?.controller || event?.target;
+    const directHit = event?.hitObject?.userData?.glimmerButton;
     const hitBtn =
-      event?.hitObject?.userData?.glimmerButton ||
+      (this._isButtonVisible(directHit) ? directHit : null) ||
       this._raycastFromController(controller);
 
     if (hitBtn) {
@@ -1035,11 +1244,28 @@ export class AurallisionSpatialHud extends xb.Script {
 
   // ---------- Expandable Menu & State Controls ----------
 
+  setMenuTab(tab = 'ask') {
+    this.activeMenuTab = tab;
+    if (this.rowAskGroup) this.rowAskGroup.visible = tab === 'ask';
+    if (this.rowPromptsGroup) this.rowPromptsGroup.visible = tab === 'prompts';
+    if (this.rowRearGroup) this.rowRearGroup.visible = tab === 'rear';
+
+    const promptsBtn = this.buttonMap.get('tab_prompts');
+    if (promptsBtn) promptsBtn.setActive(tab === 'prompts');
+    const rearBtn = this.buttonMap.get('tab_rear');
+    if (rearBtn) rearBtn.setActive(tab === 'rear');
+
+    if (tab !== 'prompts') {
+      this.togglePhrasesPanel(false);
+    }
+    if (tab !== 'ask') {
+      this.setInputFocused(false);
+    }
+  }
+
   setMenuExpanded(expanded) {
     this.menuExpanded = Boolean(expanded);
     this.menuGroup.visible = this.menuExpanded;
-    this.menuToggleButton.setActive(this.menuExpanded);
-    this.menuToggleButton.setLabel(this.menuExpanded ? 'Close ▾' : 'Menu ▴');
 
     if (!this.menuExpanded) {
       this.setInputFocused(false);
@@ -1048,10 +1274,13 @@ export class AurallisionSpatialHud extends xb.Script {
       this.historyMesh.visible = false;
       const alertsBtn = this.buttonMap.get('alerts');
       if (alertsBtn) alertsBtn.setActive(false);
+      this.setMenuTab('ask');
     }
 
-    // Shift live captions cleanly above the menu when expanded, or right above the status bar when collapsed
-    this.capMesh.position.y = this.menuExpanded ? 0.07 : -0.205;
+    this._updateStatusPillLabel();
+    this._syncVdoPanelPlacement();
+    // Shift live captions cleanly above the compact menu when expanded, or right above the status pill when collapsed
+    this.capMesh.position.y = this.menuExpanded ? -0.10 : -0.235;
   }
 
   toggleMenu() {
@@ -1061,6 +1290,7 @@ export class AurallisionSpatialHud extends xb.Script {
   toggleHistoryPanel(forceState = null) {
     this.showHistoryPanel =
       forceState !== null ? Boolean(forceState) : !this.showHistoryPanel;
+    if (this.showHistoryPanel) this.togglePhrasesPanel(false);
     this.historyMesh.visible = this.showHistoryPanel;
     const alertsBtn = this.buttonMap.get('alerts');
     if (alertsBtn) alertsBtn.setActive(this.showHistoryPanel);
@@ -1070,6 +1300,7 @@ export class AurallisionSpatialHud extends xb.Script {
   togglePhrasesPanel(forceState = null) {
     this.showPhrasesPanel =
       forceState !== null ? Boolean(forceState) : !this.showPhrasesPanel;
+    if (this.showPhrasesPanel) this.toggleHistoryPanel(false);
     this.phrasesGroup.visible = this.showPhrasesPanel;
     const btn = this.buttonMap.get('phrases_toggle');
     if (btn) btn.setActive(this.showPhrasesPanel);
@@ -1164,7 +1395,7 @@ export class AurallisionSpatialHud extends xb.Script {
     if (quietBtn) {
       const on = Boolean(profile?.quietShield);
       quietBtn.setActive(on);
-      quietBtn.setLabel(on ? 'Quiet: ON' : 'Quiet Shield');
+      quietBtn.setLabel(on ? 'Quiet:ON' : 'Quiet');
     }
     this._updateStatusPillLabel();
     this._renderAlertBanner();
@@ -1207,20 +1438,27 @@ export class AurallisionSpatialHud extends xb.Script {
   _updateStatusPillLabel() {
     const stateLabel =
       this.statusState === 'active'
-        ? '● GUARDIAN ACTIVE'
+        ? '● ACTIVE'
         : this.statusState === 'paused'
-          ? '◐ PRIVACY PAUSED'
+          ? '◐ PAUSED'
           : this.statusState === 'offline'
             ? '⚠ OFFLINE'
             : this.statusState === 'connecting'
               ? '◌ CONNECTING'
               : '○ STANDBY';
 
-    const label = this.sensorSummary
-      ? `${stateLabel}  |  ${this.sensorSummary}`
-      : stateLabel;
+    const compactSensors = String(this.sensorSummary || '')
+      .replace(/\s*\+\s*/g, '+')
+      .replace(/\s+\d+fps/i, '')
+      .replace('Rear VDO', 'VDO')
+      .trim();
+
+    const chevron = this.menuExpanded ? '▾' : '▴';
+    const label = compactSensors
+      ? `${stateLabel} • ${compactSensors}  ${chevron}`
+      : `${stateLabel}  ${chevron}`;
     this.statusButton.setLabel(label);
-    this.statusButton.setActive(this.statusState === 'offline');
+    this.statusButton.setActive(this.statusState === 'offline' || this.menuExpanded);
   }
 
   showAlert(alert) {
@@ -1254,6 +1492,7 @@ export class AurallisionSpatialHud extends xb.Script {
     if (this.capMesh.visible) {
       this._renderCaptionRibbon();
     }
+    this._syncVdoPanelPlacement();
   }
 
   _clearEdgeGlows() {
@@ -1449,7 +1688,9 @@ export class AurallisionSpatialHud extends xb.Script {
         hit = this._raycastFromController(ctrl);
         if (hit) break;
       }
-      if (hit) this._setHoveredButton(hit);
+      if (hit || xb.core?.renderer?.xr?.isPresenting) {
+        this._setHoveredButton(hit);
+      }
     }
 
     // Keep live WebRTC VDO.Ninja VideoTexture uploading smoothly every frame

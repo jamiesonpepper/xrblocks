@@ -10,6 +10,63 @@
 import { VDONinjaSDK } from '@vdoninja/sdk';
 
 const STORAGE_KEY_VDO_URL = 'aurallision_vdo_ninja_url';
+const STORAGE_KEY_VDO_VIEWPORT = 'aurallision_vdo_viewport_prefs';
+
+export const VDO_VIEWPORT_POSITIONS = [
+  { id: 'top_left', label: 'Top Left' },
+  { id: 'top_center', label: 'Top Center' },
+  { id: 'top_right', label: 'Top Right' },
+  { id: 'left_center', label: 'Left Center' },
+  { id: 'right_center', label: 'Right Center' },
+  { id: 'bottom_left', label: 'Bottom Left' },
+  { id: 'bottom_center', label: 'Bottom Center' },
+  { id: 'bottom_right', label: 'Bottom Right' },
+];
+
+const VALID_POSITION_IDS = new Set(VDO_VIEWPORT_POSITIONS.map((p) => p.id));
+
+/**
+ * Loads user preferences for the Rear VDO camera viewport:
+ * - `hidden`: boolean (completely hides visual viewport while keeping offscreen AI capture active)
+ * - `position`: one of the 8 anchor positions (defaults to `'top_right'`)
+ * - `scale`: number in `[0.45, 1.50]` (defaults to `0.72` — compact non-impairing peripheral size)
+ */
+export function normalizeVdoViewportPrefs(raw = {}) {
+  const position = VALID_POSITION_IDS.has(raw?.position)
+    ? raw.position
+    : 'top_right';
+  const numScale = Number(raw?.scale);
+  const scale = Number.isFinite(numScale)
+    ? Math.min(1.5, Math.max(0.45, Math.round(numScale * 100) / 100))
+    : 0.72;
+  return {
+    hidden: Boolean(raw?.hidden ?? false),
+    position,
+    scale,
+  };
+}
+
+export function loadVdoViewportPrefs() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_VDO_VIEWPORT);
+    if (raw) {
+      return normalizeVdoViewportPrefs(JSON.parse(raw));
+    }
+  } catch {
+    // Ignore storage restrictions
+  }
+  return normalizeVdoViewportPrefs();
+}
+
+export function saveVdoViewportPrefs(prefs) {
+  const clean = normalizeVdoViewportPrefs(prefs);
+  try {
+    localStorage.setItem(STORAGE_KEY_VDO_VIEWPORT, JSON.stringify(clean));
+  } catch {
+    // Ignore storage restrictions
+  }
+  return clean;
+}
 
 export function getInitialVdoNinjaLink() {
   if (typeof window !== 'undefined') {

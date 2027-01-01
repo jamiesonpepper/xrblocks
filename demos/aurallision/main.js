@@ -9,16 +9,16 @@
 import * as THREE from 'three';
 import { FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
 import * as xb from 'xrblocks';
-import { AuthVaultService } from './services/auth-vault.js?v=10';
+import { AuthVaultService } from './services/auth-vault.js?v=11';
 import {
   createDefaultProfile,
   normalizeProfile,
   hasHardOfHearingOptions,
   parseTriggerPhrases,
-} from './services/profile-config.js?v=10';
-import { FeedbackEngine } from './services/feedback-engine.js?v=10';
-import { GeminiLiveGuardian } from './services/gemini-live-guardian.js?v=10';
-import { LocalReflexEngine } from './services/local-reflex-engine.js?v=10';
+} from './services/profile-config.js?v=11';
+import { FeedbackEngine } from './services/feedback-engine.js?v=11';
+import { GeminiLiveGuardian } from './services/gemini-live-guardian.js?v=11';
+import { LocalReflexEngine } from './services/local-reflex-engine.js?v=11';
 import {
   OPTICS_MODES,
   detectBrowserDeviceProfile,
@@ -26,19 +26,23 @@ import {
   getEffectiveOpticsMode,
   loadSavedOpticsOverride,
   saveOpticsOverride,
-} from './services/device-profile.js?v=10';
+} from './services/device-profile.js?v=11';
 import {
+  VDO_VIEWPORT_POSITIONS,
   getInitialVdoNinjaLink,
   saveVdoNinjaLink,
   clearSavedVdoNinjaLink,
-} from './services/vdo-ninja-camera.js?v=10';
-import { AurallisionSpatialHud } from './xr/aurallision-hud.js?v=10';
+  loadVdoViewportPrefs,
+  saveVdoViewportPrefs,
+} from './services/vdo-ninja-camera.js?v=11';
+import { AurallisionSpatialHud } from './xr/aurallision-hud.js?v=11';
 
 let edgeGlowTimer = null;
 let xrInitialized = false;
 let xrInitPromise = null;
 let currentProfile = createDefaultProfile(['deaf_hoh']);
 let vdoRuntimeState = { state: 'idle', detail: '', isStreaming: false };
+let vdoViewportPrefs = loadVdoViewportPrefs();
 let deviceProfile = {
   detectedOptics: OPTICS_MODES.DESKTOP_2D,
   deviceName: 'Detecting...',
@@ -61,7 +65,11 @@ const els = {
   vdoDisplayVideo: document.getElementById('vdo-display-feed'),
   vdoPipCard: document.getElementById('vdo-pip-card'),
   vdoPipBadge: document.getElementById('vdo-pip-badge'),
-  vdoPipHint: document.getElementById('vdo-pip-hint'),
+  vdoPipPosBtn: document.getElementById('vdo-pip-pos-btn'),
+  vdoPipSmallerBtn: document.getElementById('vdo-pip-smaller-btn'),
+  vdoPipLargerBtn: document.getElementById('vdo-pip-larger-btn'),
+  vdoPipHideBtn: document.getElementById('vdo-pip-hide-btn'),
+  vdoRestoreBtn: document.getElementById('vdo-restore-btn'),
   vdoPipPlaceholder: document.getElementById('vdo-pip-placeholder'),
   setupOverlay: document.getElementById('setup-overlay'),
   detectedDeviceBadge: document.getElementById('detected-device-badge'),
@@ -70,7 +78,12 @@ const els = {
   xrModeBtn: document.getElementById('xr-mode-btn'),
   vdoNinjaInput: document.getElementById('vdo-ninja-input'),
   clearVdoBtn: document.getElementById('clear-vdo-btn'),
+  optVdoPos: document.getElementById('opt-vdo-pos'),
+  optVdoScale: document.getElementById('opt-vdo-scale'),
+  vdoScaleVal: document.getElementById('vdo-scale-val'),
+  optVdoHidden: document.getElementById('opt-vdo-hidden'),
   vdoStatusText: document.getElementById('vdo-status-text'),
+  vaultDetails: document.getElementById('vault-details'),
   xrKeyboardBridge: document.getElementById('xr-keyboard-bridge'),
   unauthPanel: document.getElementById('unauth-panel'),
   authPanel: document.getElementById('auth-panel'),
@@ -358,7 +371,23 @@ const spatialHud = new AurallisionSpatialHud({
   onEnterXR: () => {
     requestImmersiveXRWithGesture();
   },
+  onChangeVdoViewport: (nextPrefs) => {
+    applyVdoViewportPrefs(nextPrefs);
+  },
 });
+
+function applyVdoViewportPrefs(nextPrefs) {
+  vdoViewportPrefs = saveVdoViewportPrefs(nextPrefs);
+  if (els.optVdoPos) els.optVdoPos.value = vdoViewportPrefs.position;
+  if (els.optVdoScale) els.optVdoScale.value = String(vdoViewportPrefs.scale);
+  if (els.vdoScaleVal) {
+    els.vdoScaleVal.textContent = `${Math.round(vdoViewportPrefs.scale * 100)}%`;
+  }
+  if (els.optVdoHidden) els.optVdoHidden.checked = vdoViewportPrefs.hidden;
+
+  spatialHud.setVdoViewportPrefs(vdoViewportPrefs);
+  syncVdoVisualMonitorState();
+}
 
 // ---------- Device Optics, VDO HoH Monitor & Unified XR Blocks Initialization ----------
 
@@ -379,28 +408,31 @@ function syncVdoVisualMonitorState() {
   const guardianActive = Boolean(
     guardian && guardian.shouldRun && guardian.status !== 'idle'
   );
-  const shouldDisplayVdo = Boolean(activeLink && hohActive && (guardianActive || !setupOpen));
+  const eligibleToDisplay = Boolean(activeLink && hohActive && (guardianActive || !setupOpen));
+  const shouldDisplayVdo = Boolean(eligibleToDisplay && !vdoViewportPrefs.hidden);
 
-  let statusText = 'Waiting for VDO.Ninja stream...';
+  let statusText = 'Waiting for VDO.Ninja...';
   if (vdoRuntimeState.state === 'connecting') {
-    statusText = 'Connecting VDO.Ninja...';
+    statusText = 'Connecting VDO...';
   } else if (vdoRuntimeState.state === 'error') {
-    statusText = 'VDO.Ninja link error';
+    statusText = 'VDO link error';
   } else if (vdoRuntimeState.state === 'disconnected') {
-    statusText = 'VDO.Ninja disconnected';
+    statusText = 'VDO disconnected';
   }
 
   const isStreaming = Boolean(vdoRuntimeState.isStreaming);
 
-  // 1. 2D / Non-immersive PiP Monitor (shows split #vdo-display-feed directly when outside WebXR)
+  // 1. 2D / Non-immersive PiP Monitor (customizable 8 positions, scalable, hideable)
   if (els.vdoPipCard) {
     const show2dPip = Boolean(shouldDisplayVdo && !isPresenting && !setupOpen);
+    els.vdoPipCard.dataset.vdoPos = vdoViewportPrefs.position;
+    els.vdoPipCard.style.setProperty('--vdo-scale', String(vdoViewportPrefs.scale));
     els.vdoPipCard.classList.toggle('vdo-pip-hidden', !show2dPip);
     if (!show2dPip) {
       els.vdoPipCard.classList.remove('zoomed');
     }
     if (els.vdoPipBadge) {
-      els.vdoPipBadge.textContent = isStreaming ? '● REAR VDO LIVE' : '◌ REAR VDO';
+      els.vdoPipBadge.textContent = isStreaming ? '● REAR' : '◌ REAR';
     }
     if (els.vdoPipPlaceholder) {
       els.vdoPipPlaceholder.hidden = isStreaming;
@@ -408,9 +440,16 @@ function syncVdoVisualMonitorState() {
     }
   }
 
-  // 2. 3D Spatial HUD Monitor (shows split #vdo-display-feed via VideoTexture inside WebXR)
+  if (els.vdoRestoreBtn) {
+    els.vdoRestoreBtn.hidden = Boolean(
+      !eligibleToDisplay || !vdoViewportPrefs.hidden || isPresenting || setupOpen
+    );
+  }
+
+  // 2. 3D Spatial HUD Monitor (8 positions, scalable, hideable inside WebXR)
+  spatialHud.setVdoViewportPrefs(vdoViewportPrefs);
   spatialHud.setVdoMonitorState({
-    enabled: shouldDisplayVdo,
+    enabled: eligibleToDisplay,
     streaming: isStreaming,
     statusText,
     xrPresenting: isPresenting,
@@ -964,11 +1003,13 @@ authVault.onChange(async (state) => {
       els.savedKeyStatus.textContent = `Saved in your isolated Firestore vault: ${authVault.getMaskedApiKey()}`;
       els.deleteKeyBtn.hidden = false;
       els.launchBtn.disabled = false;
+      if (els.vaultDetails) els.vaultDetails.open = false;
     } else {
       els.savedKeyStatus.textContent =
         'No API key saved yet. Paste your Gemini API key below to store it securely under your UID.';
       els.deleteKeyBtn.hidden = true;
       els.launchBtn.disabled = true;
+      if (els.vaultDetails) els.vaultDetails.open = true;
     }
 
     hydrateProfileForm(state.profile);
@@ -1128,10 +1169,67 @@ if (els.xrModeBtn) {
 
 if (els.vdoPipCard) {
   els.vdoPipCard.addEventListener('click', () => {
-    const zoomed = els.vdoPipCard.classList.toggle('zoomed');
-    if (els.vdoPipHint) {
-      els.vdoPipHint.textContent = zoomed ? 'TAP TO SHRINK' : 'TAP TO ZOOM';
-    }
+    els.vdoPipCard.classList.toggle('zoomed');
+  });
+}
+
+if (els.vdoPipPosBtn) {
+  els.vdoPipPosBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const ids = VDO_VIEWPORT_POSITIONS.map((p) => p.id);
+    const idx = ids.indexOf(vdoViewportPrefs.position);
+    const nextPos = ids[(idx + 1) % ids.length];
+    applyVdoViewportPrefs({ ...vdoViewportPrefs, hidden: false, position: nextPos });
+  });
+}
+
+if (els.vdoPipSmallerBtn) {
+  els.vdoPipSmallerBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    els.vdoPipCard?.classList.remove('zoomed');
+    const nextScale = Math.max(0.45, Math.round((vdoViewportPrefs.scale - 0.12) * 100) / 100);
+    applyVdoViewportPrefs({ ...vdoViewportPrefs, hidden: false, scale: nextScale });
+  });
+}
+
+if (els.vdoPipLargerBtn) {
+  els.vdoPipLargerBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    els.vdoPipCard?.classList.remove('zoomed');
+    const nextScale = Math.min(1.5, Math.round((vdoViewportPrefs.scale + 0.12) * 100) / 100);
+    applyVdoViewportPrefs({ ...vdoViewportPrefs, hidden: false, scale: nextScale });
+  });
+}
+
+if (els.vdoPipHideBtn) {
+  els.vdoPipHideBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    applyVdoViewportPrefs({ ...vdoViewportPrefs, hidden: true });
+  });
+}
+
+if (els.vdoRestoreBtn) {
+  els.vdoRestoreBtn.addEventListener('click', () => {
+    applyVdoViewportPrefs({ ...vdoViewportPrefs, hidden: false });
+  });
+}
+
+// Hydrate & bind Setup controls for Rear Viewport Position, Scale, and Hide
+applyVdoViewportPrefs(vdoViewportPrefs);
+
+if (els.optVdoPos) {
+  els.optVdoPos.addEventListener('change', () => {
+    applyVdoViewportPrefs({ ...vdoViewportPrefs, position: els.optVdoPos.value });
+  });
+}
+if (els.optVdoScale) {
+  els.optVdoScale.addEventListener('input', () => {
+    applyVdoViewportPrefs({ ...vdoViewportPrefs, scale: Number(els.optVdoScale.value) });
+  });
+}
+if (els.optVdoHidden) {
+  els.optVdoHidden.addEventListener('change', () => {
+    applyVdoViewportPrefs({ ...vdoViewportPrefs, hidden: els.optVdoHidden.checked });
   });
 }
 
