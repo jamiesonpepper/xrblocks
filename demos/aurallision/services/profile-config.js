@@ -321,6 +321,24 @@ export function buildGuardianSystemInstruction(profile, runtimeContext = {}) {
     );
   }
 
+  const enrolledFaces = Array.isArray(runtimeContext.enrolledFaceNames)
+    ? runtimeContext.enrolledFaceNames.map((n) => String(n || '').trim()).filter(Boolean)
+    : [];
+  const enrolledCues = Array.isArray(runtimeContext.enrolledCueNames)
+    ? runtimeContext.enrolledCueNames.map((n) => String(n || '').trim()).filter(Boolean)
+    : [];
+
+  const localModelDirectives = [
+    '- ON-DEVICE LOCAL FACEID & CUSTOM WEBAI MODELS (USER-ENROLLED): The user has expressly enrolled personal on-device Face Recognition (FaceID) and custom sound/video cue models stored in their private vault, and expects you to identify enrolled people by name when they are present.',
+    enrolledFaces.length
+      ? `  Currently enrolled FaceID people: ${enrolledFaces.join(', ')} (more may be enrolled mid-session via the XR HUD + Train card).`
+      : '  (No FaceID profiles were enrolled at session start, though the user can enroll faces mid-session via the XR HUD + Train card.)',
+    ...(enrolledCues.length
+      ? [`  Currently enrolled custom local cues: ${enrolledCues.join(', ')}.`]
+      : []),
+    '  MANDATORY QUERY RULE: Whenever the user asks who is in front of them, who is here/present, who they are looking at or talking to, whether a named person is visible, who was just seen, or which faces/local models are trained, ALWAYS call `query_local_trained_models` BEFORE answering and treat its `currentlyPresentFaces`, `recentlySeenFaces`, and `enrolledFaces` results (along with any `LOCAL FACEID VERIFIED IN VIEW` banner on FRONT CAMERA frames) as authoritative ground truth.',
+  ];
+
   const personaDirectives = [];
   if (p.presets.includes('deaf_hoh')) {
     personaDirectives.push(
@@ -349,6 +367,8 @@ export function buildGuardianSystemInstruction(profile, runtimeContext = {}) {
     triggers,
     quietRule,
     ...(cameraDirectives.length ? ['', ...cameraDirectives] : []),
+    '',
+    ...localModelDirectives,
     '',
     'URGENCY TIERS (ALWAYS call the emit_guardian_alert tool for Tier 2 and Tier 3 events):',
     '- Tier 1 (ambient): Requested descriptions, live reassurance, everyday Q&A.',
@@ -399,6 +419,21 @@ export const GUARDIAN_TOOLS = [
             },
           },
           required: ['tier', 'category', 'direction', 'headline'],
+        },
+      },
+      {
+        name: 'query_local_trained_models',
+        description:
+          'Query Aurallision\'s on-device Front-Camera Face Recognition (FaceID) and custom local WebAI models to check who is currently standing in front of the user right now, whether a specific named person is present, who was recently seen, or which faces and custom cues are enrolled. ALWAYS invoke this tool whenever the user asks who is in front of them, who is here/present, who they are looking at, whether a specific person is visible, or what local faces/models are trained.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            personNameFilter: {
+              type: 'STRING',
+              description:
+                'Optional specific person name the user asked about (e.g. "Alex" or "Mom"), or empty string to check everyone currently in view and list all enrolled models.',
+            },
+          },
         },
       },
     ],

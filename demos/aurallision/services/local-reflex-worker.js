@@ -1460,57 +1460,82 @@ function build3DFaceGeometryVector(landmarks, cropCtx) {
   return l2NormalizeInPlace(geom);
 }
 
-async function computeFaceIdentityEmbedding(bitmap) {
+const FACE_LOGIT_SCALE = 15.0;
+const FACE_LOGIT_BIAS = -9.6;
+const FACE_DEFAULT_THRESHOLD = 0.66;
+
+async function computeFaceEmbeddingsInFrame(bitmap, maxFaces = 3) {
   const { detector, landmarker, embedder } = await ensureFacePipeline();
   const detRes = detector.detect(bitmap);
   const detections = detRes?.detections || [];
-  if (!detections.length) return null;
+  if (!detections.length) {
+    return { totalDetections: 0, faces: [] };
+  }
 
-  // Pick largest high-confidence face in view
-  let bestDet = null;
-  let bestArea = 0;
+  // Collect all confident front-camera face detections, sorted largest-first
+  const validCandidates = [];
   for (const det of detections) {
     const score = Number(det.categories?.[0]?.score ?? 0.7);
     const bb = det.boundingBox;
-    if (!bb || score < 0.52) continue;
-    const area = bb.width * bb.height;
-    if (area > bestArea) {
-      bestArea = area;
-      bestDet = det;
+    if (!bb || score < 0.50) continue;
+    validCandidates.push({
+      det,
+      score,
+      area: bb.width * bb.height,
+    });
+  }
+  if (!validCandidates.length) {
+    return { totalDetections: 0, faces: [] };
+  }
+
+  validCandidates.sort((a, b) => b.area - a.area);
+  const limit = Math.max(1, Math.min(4, maxFaces));
+  const faces = [];
+
+  for (let idx = 0; idx < Math.min(limit, validCandidates.length); idx++) {
+    const candidate = validCandidates[idx];
+    const crop = extractAlignedFaceCrop(bitmap, candidate.det);
+    if (!crop) continue;
+
+    const [embRes, lmRes] = [
+      embedder.embed(crop.canvas),
+      landmarker.detect(crop.canvas),
+    ];
+    const rawAppear = embRes?.embeddings?.[0]?.floatEmbedding;
+    if (!rawAppear || rawAppear.length < 256) continue;
+
+    const appear = new Float32Array(1024);
+    for (let i = 0; i < Math.min(1024, rawAppear.length); i++) {
+      appear[i] = rawAppear[i];
     }
+    l2NormalizeInPlace(appear);
+
+    const faceLandmarks = lmRes?.faceLandmarks?.[0] || null;
+    const geom = build3DFaceGeometryVector(faceLandmarks, offscreenFaceCtx);
+
+    const fused = new Float32Array(FACE_FEATURE_DIM);
+    for (let i = 0; i < 1024; i++) fused[i] = appear[i] * 0.78;
+    for (let i = 0; i < 256; i++) fused[1024 + i] = geom[i] * 0.62;
+    l2NormalizeInPlace(fused);
+
+    faces.push({
+      embedding: fused,
+      cx: crop.cx,
+      cropCanvas: crop.canvas,
+      has3dMesh: Boolean(faceLandmarks),
+      detectionScore: candidate.score,
+    });
   }
-  if (!bestDet) return null;
-
-  const crop = extractAlignedFaceCrop(bitmap, bestDet);
-  if (!crop) return null;
-
-  const [embRes, lmRes] = [
-    embedder.embed(crop.canvas),
-    landmarker.detect(crop.canvas),
-  ];
-  const rawAppear = embRes?.embeddings?.[0]?.floatEmbedding;
-  if (!rawAppear || rawAppear.length < 256) return null;
-
-  const appear = new Float32Array(1024);
-  for (let i = 0; i < Math.min(1024, rawAppear.length); i++) {
-    appear[i] = rawAppear[i];
-  }
-  l2NormalizeInPlace(appear);
-
-  const faceLandmarks = lmRes?.faceLandmarks?.[0] || null;
-  const geom = build3DFaceGeometryVector(faceLandmarks, offscreenFaceCtx);
-
-  const fused = new Float32Array(FACE_FEATURE_DIM);
-  for (let i = 0; i < 1024; i++) fused[i] = appear[i] * 0.78;
-  for (let i = 0; i < 256; i++) fused[1024 + i] = geom[i] * 0.62;
-  l2NormalizeInPlace(fused);
 
   return {
-    embedding: fused,
-    cx: crop.cx,
-    cropCanvas: crop.canvas,
-    has3dMesh: Boolean(faceLandmarks),
+    totalDetections: validCandidates.length,
+    faces,
   };
+}
+
+async function computeFaceIdentityEmbedding(bitmap) {
+  const res = await computeFaceEmbeddingsInFrame(bitmap, 1);
+  return res.faces[0] || null;
 }
 
 function rebuildDiscriminativeFaceWeights(prototypesList) {
@@ -1518,9 +1543,9 @@ function rebuildDiscriminativeFaceWeights(prototypesList) {
   const nextW = new Float32Array(K * FACE_FEATURE_DIM);
   const nextB = new Float32Array(K);
 
-  // Calibrated logit = 14.5 * (w_k · x) - 10.6 -> cosine >= 0.78 gives sigmoid >= 0.67
-  const scale = 14.5;
-  const bias = -10.6;
+  // Calibrated logit = 15.0 * (w_k · x) - 9.6 -> cosine >= 0.685 gives sigmoid >= 0.66
+  const scale = FACE_LOGIT_SCALE;
+  const bias = FACE_LOGIT_BIAS;
 
   for (let k = 0; k < K; k++) {
     const proto = prototypesList[k];
@@ -1557,7 +1582,7 @@ function serializeFaceModelForFirestore() {
   const bBits = float32ToHalfBits(faceModel.biasF32);
   const cleanMeta = faceModel.classes.map(({ prototypeF32, ...rest }) => rest);
   return {
-    version: 1,
+    version: 2,
     featureDim: FACE_FEATURE_DIM,
     precision: 'f16',
     classCount: K,
@@ -1615,12 +1640,24 @@ function hydrateFaceModel(payload) {
     biasF32 = halfBitsToFloat32(bU16, K);
   }
 
-  // Recover L2-normalized unit direction vector for each class row
+  // Recover L2-normalized unit direction vector for each class row & upgrade v1 calibration in-memory
+  const schemaVersion = Number(payload.version || 1);
   const hydratedClasses = classes.map((cls, k) => {
+    const offset = k * FACE_FEATURE_DIM;
     const proto = new Float32Array(FACE_FEATURE_DIM);
-    proto.set(weightsF32.subarray(k * FACE_FEATURE_DIM, (k + 1) * FACE_FEATURE_DIM));
+    proto.set(weightsF32.subarray(offset, offset + FACE_FEATURE_DIM));
     l2NormalizeInPlace(proto);
-    return { ...cls, prototypeF32: proto };
+    if (schemaVersion < 2) {
+      for (let d = 0; d < FACE_FEATURE_DIM; d++) {
+        weightsF32[offset + d] = proto[d] * FACE_LOGIT_SCALE;
+      }
+      biasF32[k] = FACE_LOGIT_BIAS;
+    }
+    const calibratedThreshold =
+      schemaVersion < 2
+        ? Math.min(Number(cls.threshold || FACE_DEFAULT_THRESHOLD), FACE_DEFAULT_THRESHOLD)
+        : Number(cls.threshold || FACE_DEFAULT_THRESHOLD);
+    return { ...cls, threshold: calibratedThreshold, prototypeF32: proto };
   });
 
   faceModel = {
@@ -1633,36 +1670,55 @@ function hydrateFaceModel(payload) {
   invalidateUploadedGpuWeights('face');
 }
 
-async function processFaceBitmap(bitmap, _source = 'front', timestampMs = Date.now()) {
-  const source = 'front';
+function describeFaceDirection(cx) {
+  const direction = cx < 0.34 ? 'left' : cx > 0.66 ? 'right' : 'front';
+  const positionDescription =
+    direction === 'left'
+      ? "ahead-left (10 o'clock)"
+      : direction === 'right'
+        ? "ahead-right (2 o'clock)"
+        : "ahead (12 o'clock)";
+  return { direction, positionDescription };
+}
+
+async function processFaceBitmap(
+  bitmap,
+  _source = 'front',
+  timestampMs = Date.now(),
+  requestId = null
+) {
   const startMs = performance.now();
   try {
     const isTraining = Boolean(activeFaceTrainingSession);
-    if (!isTraining && (!runtimeOpts.enableFaceRecognition || !faceModel.classes.length)) {
+    const isDirectQuery = Boolean(requestId);
+    if (
+      !isTraining &&
+      !isDirectQuery &&
+      (!runtimeOpts.enableFaceRecognition || !faceModel.classes.length)
+    ) {
       return;
     }
 
-    const faceRes = await computeFaceIdentityEmbedding(bitmap);
+    const frameRes = await computeFaceEmbeddingsInFrame(bitmap, isTraining ? 1 : 3);
     const inferMs = Math.max(1, Math.round(performance.now() - startMs));
 
-    if (!faceRes) {
-      if (isTraining) {
+    if (isTraining && !isDirectQuery) {
+      const primaryFace = frameRes.faces[0] || null;
+      if (!primaryFace) {
         self.postMessage({
           type: 'face_training_progress',
           id: activeFaceTrainingSession.id,
           collected: activeFaceTrainingSession.samples.length,
           faceDetected: false,
         });
+        return;
       }
-      return;
-    }
 
-    if (isTraining) {
-      activeFaceTrainingSession.samples.push(faceRes.embedding);
+      activeFaceTrainingSession.samples.push(primaryFace.embedding);
       let previewBitmap = null;
-      if (faceRes.cropCanvas && typeof createImageBitmap === 'function') {
+      if (primaryFace.cropCanvas && typeof createImageBitmap === 'function') {
         try {
-          previewBitmap = await createImageBitmap(faceRes.cropCanvas, {
+          previewBitmap = await createImageBitmap(primaryFace.cropCanvas, {
             resizeWidth: 72,
             resizeHeight: 72,
           });
@@ -1674,7 +1730,7 @@ async function processFaceBitmap(bitmap, _source = 'front', timestampMs = Date.n
           id: activeFaceTrainingSession.id,
           collected: activeFaceTrainingSession.samples.length,
           faceDetected: true,
-          has3dMesh: faceRes.has3dMesh,
+          has3dMesh: primaryFace.has3dMesh,
           previewBitmap,
         },
         previewBitmap ? [previewBitmap] : []
@@ -1682,63 +1738,85 @@ async function processFaceBitmap(bitmap, _source = 'front', timestampMs = Date.n
       return;
     }
 
-    // Live Face Recognition inference via WebGPU f16 / CPU head
-    const scores = await runFaceHead(faceRes.embedding);
-    let bestIdx = -1;
-    let bestProb = 0;
-    let secondProb = 0;
-    for (let k = 0; k < scores.length; k++) {
-      const p = scores[k];
-      if (p > bestProb) {
-        secondProb = bestProb;
-        bestProb = p;
-        bestIdx = k;
-      } else if (p > secondProb) {
-        secondProb = p;
+    // Evaluate all detected front-camera faces for live presence tracking & Guardian queries
+    const presentFaces = [];
+    const matchedByClassId = new Map();
+    let unrecognizedFaceCount = 0;
+
+    if (frameRes.faces.length > 0 && faceModel.classes.length > 0) {
+      for (const faceItem of frameRes.faces) {
+        const scores = await runFaceHead(faceItem.embedding);
+        let bestIdx = -1;
+        let bestProb = 0;
+        let secondProb = 0;
+        for (let k = 0; k < scores.length; k++) {
+          const p = scores[k];
+          if (p > bestProb) {
+            secondProb = bestProb;
+            bestProb = p;
+            bestIdx = k;
+          } else if (p > secondProb) {
+            secondProb = p;
+          }
+        }
+
+        if (bestIdx >= 0) {
+          const cls = faceModel.classes[bestIdx];
+          const thresh = Number(cls.threshold || FACE_DEFAULT_THRESHOLD);
+          const marginOk = faceModel.classes.length === 1 || bestProb - secondProb >= 0.07;
+
+          if (bestProb >= thresh && marginOk && !matchedByClassId.has(cls.id)) {
+            const { direction, positionDescription } = describeFaceDirection(faceItem.cx);
+            const entry = {
+              id: cls.id,
+              label: cls.label,
+              confidence: Number(bestProb.toFixed(3)),
+              source: 'front',
+              direction,
+              positionDescription,
+              cx: Number(faceItem.cx.toFixed(3)),
+              tier: cls.tier || 2,
+              timestampMs,
+            };
+            matchedByClassId.set(cls.id, entry);
+            presentFaces.push(entry);
+          } else {
+            unrecognizedFaceCount++;
+          }
+        } else {
+          unrecognizedFaceCount++;
+        }
       }
+    } else {
+      unrecognizedFaceCount = frameRes.totalDetections;
     }
-    if (bestIdx < 0) return;
 
-    const matched = faceModel.classes[bestIdx];
-    const thresh = Number(matched.threshold || 0.72);
-    const marginOk = faceModel.classes.length === 1 || bestProb - secondProb >= 0.08;
-
+    // Update multi-frame match streaks & emit proactive HUD entry alerts (with 16s cooldown)
     for (let k = 0; k < faceModel.classes.length; k++) {
       const cls = faceModel.classes[k];
-      if (k === bestIdx && bestProb >= thresh && marginOk) {
+      const matchEntry = matchedByClassId.get(cls.id);
+      if (matchEntry) {
         const streak = (faceMatchStreaks.get(cls.id) || 0) + 1;
         faceMatchStreaks.set(cls.id, streak);
         if (streak >= 2 && canFireAlert(`face:${cls.id}:front`, 16000)) {
-          const direction =
-            faceRes.cx < 0.34
-              ? 'left'
-              : faceRes.cx > 0.66
-                ? 'right'
-                : 'front';
-          const posDesc =
-            direction === 'left'
-              ? 'ahead-left (10 o\'clock)'
-              : direction === 'right'
-                ? 'ahead-right (2 o\'clock)'
-                : 'ahead (12 o\'clock)';
-
           self.postMessage({
             type: 'face_recognized',
             person: {
               id: cls.id,
               label: cls.label,
-              confidence: bestProb,
+              confidence: matchEntry.confidence,
               source: 'front',
-              direction,
+              direction: matchEntry.direction,
+              positionDescription: matchEntry.positionDescription,
               timestampMs,
             },
             inferMs,
             alert: {
               tier: cls.tier || 2,
               category: 'trigger_name',
-              direction,
+              direction: matchEntry.direction,
               headline: `${cls.label.toUpperCase()} IN VIEW`,
-              detail: `Recognized ${posDesc} (${Math.round(bestProb * 100)}% local FaceID, ${inferMs}ms).`,
+              detail: `Recognized ${matchEntry.positionDescription} (${Math.round(matchEntry.confidence * 100)}% local FaceID, ${inferMs}ms).`,
             },
           });
         }
@@ -1746,6 +1824,17 @@ async function processFaceBitmap(bitmap, _source = 'front', timestampMs = Date.n
         faceMatchStreaks.set(cls.id, 0);
       }
     }
+
+    // Always emit continuous face_presence state so Guardian can query live presence at any moment
+    self.postMessage({
+      type: 'face_presence',
+      requestId: requestId || null,
+      presentFaces,
+      unrecognizedFaceCount,
+      totalFacesDetected: frameRes.totalDetections,
+      inferMs,
+      timestampMs,
+    });
   } finally {
     try {
       bitmap.close?.();
@@ -1806,7 +1895,7 @@ function finalizeActiveFaceTraining() {
     source: session.source || 'front',
     tier: session.tier || 2,
     sampleCount: kept,
-    threshold: 0.72,
+    threshold: FACE_DEFAULT_THRESHOLD,
     prototypeF32: centroid,
   };
 
@@ -1956,7 +2045,39 @@ self.addEventListener('message', (ev) => {
       if (!bitmap) return;
       const ts = data.timestampMs || Date.now();
       workerQueue = workerQueue.then(() =>
-        processFaceBitmap(bitmap, 'front', ts).catch(() => {})
+        processFaceBitmap(bitmap, 'front', ts, null).catch(() => {})
+      );
+      break;
+    }
+
+    case 'query_face_frame': {
+      const bitmap = data.bitmap;
+      const reqId = data.requestId || `fq_${Date.now()}`;
+      const ts = data.timestampMs || Date.now();
+      if (!bitmap) {
+        self.postMessage({
+          type: 'face_presence',
+          requestId: reqId,
+          presentFaces: [],
+          unrecognizedFaceCount: 0,
+          totalFacesDetected: 0,
+          inferMs: 0,
+          timestampMs: ts,
+        });
+        return;
+      }
+      workerQueue = workerQueue.then(() =>
+        processFaceBitmap(bitmap, 'front', ts, reqId).catch(() => {
+          self.postMessage({
+            type: 'face_presence',
+            requestId: reqId,
+            presentFaces: [],
+            unrecognizedFaceCount: 0,
+            totalFacesDetected: 0,
+            inferMs: 0,
+            timestampMs: ts,
+          });
+        })
       );
       break;
     }

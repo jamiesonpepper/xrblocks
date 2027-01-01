@@ -28,14 +28,14 @@ demos/aurallision/
 │   ├── auth-vault.js                # Firebase Google Sign-In + Firestore per-UID key vault & profile sync
 │   ├── device-profile.js            # Browser & WebXR optics detection (Quest 3 / Galaxy XR passthrough vs XREAL Aura additive glasses)
 │   ├── vdo-ninja-camera.js          # Headless WebRTC VDO.Ninja rear-camera stream receiver (@vdoninja/sdk)
-│   ├── profile-config.js            # Accessibility presets, blended profiles, Gemini Live prompts & alert tools
-│   ├── gemini-live-guardian.js      # Sub-second Gemini Live WebSocket, 16 kHz PCM AudioWorklet, offscreen front+rear vision, auto-reconnect
-│   ├── local-reflex-engine.js       # Main-thread WebAI trainer & coordinator (Mic audio + Front-Camera video/FaceID synced to Firestore)
-│   ├── local-reflex-worker.js       # Off-thread WebGPU/MediaPipe WebAI worker (YAMNet audio + Front-Camera EfficientDet & FaceID + f16 custom heads)
-│   ├── voice-menu-navigator.js      # Hands-free Voice-Only Menu Navigation & voice trainer commands
+│   ├── profile-config.js            # Accessibility presets, blended profiles, Gemini Live prompts & alert/FaceID query tools
+│   ├── gemini-live-guardian.js      # Sub-second Gemini Live WebSocket, 16 kHz PCM AudioWorklet, offscreen front+rear vision, live FaceID grounding
+│   ├── local-reflex-engine.js       # Main-thread WebAI trainer & FaceID presence coordinator (Mic audio + Front-Camera video/FaceID synced to Firestore)
+│   ├── local-reflex-worker.js       # Off-thread WebGPU/MediaPipe WebAI worker (YAMNet audio + Front-Camera EfficientDet & multi-face FaceID + f16 heads)
+│   ├── voice-menu-navigator.js      # Hands-free Voice-Only Menu Navigation, XR voice trainer commands & spoken name dictation
 │   └── feedback-engine.js           # Spatial stereo audio playback, urgency earcons, WebXR & mobile haptics, local TTS
 ├── xr/
-│   └── aurallision-hud.js           # Unified XR Blocks (`xb.Script`) Jetpack Glimmer 3D HUD, bottom-center status indicator & 3D interactive buttons
+│   └── aurallision-hud.js           # Unified XR Blocks (`xb.Script`) Jetpack Glimmer 3D HUD, `+ Train` Spatial Trainer Card & 3D interactive buttons
 ├── index.html                       # Unified entry page, importmap & Jetpack Glimmer onboarding modal
 ├── styles.css                       # Jetpack Glimmer styling (white outlines, semi-opaque dark surfaces, all-white fonts, reduced-motion)
 ├── main.js                          # Application controller wiring XR Blocks, Auth Vault, Guardian, and HUD
@@ -118,6 +118,7 @@ npx -y firebase-tools@latest deploy --only hosting,firestore,auth
 
 ## Controls & Shortcuts
 
+- **Open / Close 3D XR Local WebAI Trainer:** `T` key, tap the always-visible **`+ Train`** pill on the bottom 3D XR HUD bar, tap **Train** inside the 3D menu, or say `"Open trainer"` (supports hands-free **`🎙 Speak Name`**, **`+ Face (5s)`**, **`+ Sound (3.5s)`**, **`+ Front Vid`**, and **`Who's Here?`**)
 - **Expand / Collapse 3D Menu:** `M` key, or tap the offset bottom-center **Status Pill** / **`Menu ▴`** button in the XR scene
 - **Pause / Resume Guardian:** `P` key, **Pause** button inside 3D menu, or say `"Aurallision pause"`
 - **Toggle Quiet Shield:** `Q` key, **Quiet Shield** button inside 3D menu, or say `"Quiet mode"`

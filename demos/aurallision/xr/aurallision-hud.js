@@ -264,6 +264,9 @@ export class AurallisionSpatialHud extends xb.Script {
     onChangeVdoViewport,
     onTrainLocalModel,
     onCancelTraining,
+    onDictateTrainName,
+    onQueryWhoIsHere,
+    onRemoveLastModel,
   } = {}) {
     super();
     this.vdoVideoEl = vdoVideoElement;
@@ -280,6 +283,9 @@ export class AurallisionSpatialHud extends xb.Script {
     this.onChangeVdoViewport = onChangeVdoViewport || (() => {});
     this.onTrainLocalModel = onTrainLocalModel || (() => {});
     this.onCancelTraining = onCancelTraining || (() => {});
+    this.onDictateTrainName = onDictateTrainName || (() => {});
+    this.onQueryWhoIsHere = onQueryWhoIsHere || (() => {});
+    this.onRemoveLastModel = onRemoveLastModel || (() => {});
     this.opticsMode = 'desktop_2d';
 
     this.hudRoot = new THREE.Group();
@@ -298,6 +304,9 @@ export class AurallisionSpatialHud extends xb.Script {
     // Expandable 3D menu & drawer states (all collapsed by default!)
     this.menuExpanded = false;
     this.activeMenuTab = 'ask'; // 'ask' | 'prompts' | 'rear' | 'train'
+    this.showTrainerPanel = false;
+    this.dictatingTrainName = false;
+    this.enrolledModelsSummary = { faces: [], cues: [] };
     this.showHistoryPanel = false;
     this.showPhrasesPanel = false;
     this.draftText = '';
@@ -344,6 +353,7 @@ export class AurallisionSpatialHud extends xb.Script {
 
     this._buildBottomAnchorBar();
     this._buildExpandableMenu();
+    this._buildTrainerPanel();
     this._buildPhrasesPanel();
     this._buildHistoryPanel();
     this._buildVdoMonitorPanel();
@@ -355,8 +365,10 @@ export class AurallisionSpatialHud extends xb.Script {
   }
 
   /**
-   * Single ultra-compact bottom-center status + menu toggle pill (70% smaller footprint).
-   * Positioned at y = -0.31m, z = -1.4m (~12.5° below center) inside XREAL Aura's ~40° FOV.
+   * Always-visible bottom-center XR HUD bar (`y = -0.31m, z = -1.4m` inside XREAL Aura's ~40° FOV):
+   * - Status + `Menu ▴` toggle pill
+   * - Always-visible `+ Train` pill to open the 3D Spatial Local WebAI Trainer directly in XR
+   * - Optional `Enter XR` pill (2D only when WebXR is available)
    */
   _buildBottomAnchorBar() {
     this.anchorGroup = new THREE.Group();
@@ -367,31 +379,47 @@ export class AurallisionSpatialHud extends xb.Script {
     // Unified compact status + menu chevron pill (tapping toggles the compact 3D menu)
     this.statusButton = this._registerButton({
       id: 'status_pill',
-      label: '○ STANDBY  ▴',
-      width: 0.35,
+      label: '○ STANDBY • Menu ▴',
+      width: 0.336,
       height: 0.042,
-      x: 0,
+      x: -0.07,
       y: 0,
       z: 0,
       canvasW: 720,
       canvasH: 96,
-      fontSize: 28,
+      fontSize: 27,
       parent: this.anchorGroup,
       onClick: () => this.toggleMenu(),
     });
 
-    // Optional compact `Enter XR` pill right beside status pill (hidden while inside WebXR)
+    // Always-visible 3D XR HUD `+ Train` pill (toggles dedicated 3D Spatial Local WebAI Trainer card)
+    this.hudTrainButton = this._registerButton({
+      id: 'hud_train_pill',
+      label: '+ Train',
+      width: 0.122,
+      height: 0.042,
+      x: 0.168,
+      y: 0,
+      z: 0.002,
+      canvasW: 280,
+      canvasH: 96,
+      fontSize: 28,
+      parent: this.anchorGroup,
+      onClick: () => this.toggleTrainerPanel(),
+    });
+
+    // Optional compact `Enter XR` pill right beside `+ Train` (hidden while inside WebXR)
     this.enterXrButton = this._registerButton({
       id: 'enter_xr',
       label: 'Enter XR',
-      width: 0.16,
+      width: 0.136,
       height: 0.042,
-      x: 0.27,
+      x: 0.306,
       y: 0,
       z: 0.002,
-      canvasW: 340,
+      canvasW: 320,
       canvasH: 96,
-      fontSize: 28,
+      fontSize: 27,
       parent: this.anchorGroup,
       onClick: () => this.onEnterXR(),
     });
@@ -452,8 +480,11 @@ export class AurallisionSpatialHud extends xb.Script {
       {
         id: 'tab_train',
         label: 'Train',
-        onClick: () =>
-          this.setMenuTab(this.activeMenuTab === 'train' ? 'ask' : 'train'),
+        onClick: () => {
+          const opening = this.activeMenuTab !== 'train' || !this.showTrainerPanel;
+          this.setMenuTab(opening ? 'train' : 'ask');
+          this.setTrainerPanelOpen(opening);
+        },
       },
       {
         id: 'setup',
@@ -818,6 +849,184 @@ export class AurallisionSpatialHud extends xb.Script {
           label: this.trainDraftLabel.trim(),
         });
       },
+    });
+  }
+
+  /**
+   * Dedicated 3D Spatial XR Local WebAI Trainer Card (`0.58m x 0.245m`).
+   * Toggled directly from the always-visible `+ Train` pill on the XR HUD bottom bar,
+   * from `Train` in the 3D menu, or by voice ("Open trainer").
+   * Uses strictly Front-Facing Camera (FaceID 5s & Front Video 3.5s) and Microphone (Sound 3.5s).
+   */
+  _buildTrainerPanel() {
+    this.trainerGroup = new THREE.Group();
+    this.trainerGroup.position.set(0, -0.015, -1.35);
+    this.trainerGroup.rotation.x = -0.02;
+    this.trainerGroup.visible = false;
+    this.hudRoot.add(this.trainerGroup);
+
+    this.trainerBgCanvas = document.createElement('canvas');
+    this.trainerBgCanvas.width = 928;
+    this.trainerBgCanvas.height = 392;
+    this.trainerBgTexture = new THREE.CanvasTexture(this.trainerBgCanvas);
+    this.trainerBgTexture.colorSpace = THREE.SRGBColorSpace;
+    this._renderTrainerBackdrop();
+
+    const bgMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.58, 0.245),
+      new THREE.MeshBasicMaterial({
+        map: this.trainerBgTexture,
+        transparent: true,
+        depthTest: false,
+        depthWrite: false,
+      })
+    );
+    bgMesh.position.set(0, 0, -0.005);
+    bgMesh.renderOrder = 1001;
+    this.trainerGroup.add(bgMesh);
+
+    // Header Close button
+    this._registerButton({
+      id: 'trainer_close',
+      label: 'Close ×',
+      width: 0.112,
+      height: 0.034,
+      x: 0.214,
+      y: 0.092,
+      z: 0.005,
+      canvasW: 260,
+      canvasH: 88,
+      fontSize: 26,
+      parent: this.trainerGroup,
+      onClick: () => this.setTrainerPanelOpen(false),
+    });
+
+    // Row 1: Name / Cue Input + Hands-Free Voice Name Dictation (for headsets without keyboards)
+    this.trainerCardNameButton = this._registerButton({
+      id: 'trainer_card_name',
+      label: '',
+      placeholder: 'Person or Cue Name...',
+      width: 0.345,
+      height: 0.04,
+      x: -0.092,
+      y: 0.04,
+      z: 0.005,
+      canvasW: 720,
+      canvasH: 96,
+      fontSize: 28,
+      align: 'left',
+      parent: this.trainerGroup,
+      onClick: () => {
+        this.setInputFocused(true, 'train');
+        this.onFocusTextInput('train', this.trainDraftLabel);
+      },
+    });
+
+    this.trainerDictateButton = this._registerButton({
+      id: 'trainer_dictate_name',
+      label: '🎙 Speak Name',
+      width: 0.175,
+      height: 0.04,
+      x: 0.18,
+      y: 0.04,
+      z: 0.005,
+      canvasW: 380,
+      canvasH: 96,
+      fontSize: 26,
+      parent: this.trainerGroup,
+      onClick: () => this.onDictateTrainName(),
+    });
+
+    // Row 2: 1-Tap Local Training Actions (Strictly Front-Facing Camera & Microphone)
+    this._registerButton({
+      id: 'trainer_card_face',
+      label: '+ Face (5s)',
+      width: 0.174,
+      height: 0.042,
+      x: -0.182,
+      y: -0.012,
+      z: 0.005,
+      canvasW: 380,
+      canvasH: 96,
+      fontSize: 27,
+      parent: this.trainerGroup,
+      onClick: () => {
+        this.onTrainLocalModel({
+          kind: 'face',
+          label: this.trainDraftLabel.trim(),
+        });
+      },
+    });
+
+    this._registerButton({
+      id: 'trainer_card_audio',
+      label: '+ Sound (3.5s)',
+      width: 0.174,
+      height: 0.042,
+      x: 0,
+      y: -0.012,
+      z: 0.005,
+      canvasW: 380,
+      canvasH: 96,
+      fontSize: 26,
+      parent: this.trainerGroup,
+      onClick: () => {
+        this.onTrainLocalModel({
+          kind: 'audio',
+          label: this.trainDraftLabel.trim(),
+        });
+      },
+    });
+
+    this._registerButton({
+      id: 'trainer_card_video',
+      label: '+ Front Vid',
+      width: 0.174,
+      height: 0.042,
+      x: 0.182,
+      y: -0.012,
+      z: 0.005,
+      canvasW: 380,
+      canvasH: 96,
+      fontSize: 27,
+      parent: this.trainerGroup,
+      onClick: () => {
+        this.onTrainLocalModel({
+          kind: 'video',
+          label: this.trainDraftLabel.trim(),
+        });
+      },
+    });
+
+    // Row 3: Live FaceID Query ("Who's Here?") & Quick Remove Last Model
+    this._registerButton({
+      id: 'trainer_whos_here',
+      label: "Who's Here?",
+      width: 0.255,
+      height: 0.036,
+      x: -0.136,
+      y: -0.088,
+      z: 0.005,
+      canvasW: 520,
+      canvasH: 92,
+      fontSize: 27,
+      parent: this.trainerGroup,
+      onClick: () => this.onQueryWhoIsHere(),
+    });
+
+    this._registerButton({
+      id: 'trainer_remove_last',
+      label: 'Remove Last',
+      width: 0.255,
+      height: 0.036,
+      x: 0.136,
+      y: -0.088,
+      z: 0.005,
+      canvasW: 520,
+      canvasH: 92,
+      fontSize: 27,
+      parent: this.trainerGroup,
+      onClick: () => this.onRemoveLastModel(),
     });
   }
 
@@ -1425,11 +1634,56 @@ export class AurallisionSpatialHud extends xb.Script {
     }
     if (
       (tab !== 'ask' && this.focusedInputTarget === 'ask') ||
-      (tab !== 'train' && this.focusedInputTarget === 'train')
+      (tab !== 'train' && !this.showTrainerPanel && this.focusedInputTarget === 'train')
     ) {
       this.setInputFocused(false);
     }
     this._syncVoiceFocusAfterLayoutChange();
+  }
+
+  setTrainerPanelOpen(open) {
+    this.showTrainerPanel = Boolean(open);
+    if (this.trainerGroup) {
+      this.trainerGroup.visible = this.showTrainerPanel;
+    }
+    if (this.hudTrainButton) {
+      this.hudTrainButton.setActive(this.showTrainerPanel);
+      this.hudTrainButton.setLabel(this.showTrainerPanel ? '✓ Train' : '+ Train');
+    }
+    if (!this.showTrainerPanel) {
+      this.setDictatingTrainName(false);
+      if (!this.menuExpanded || this.activeMenuTab !== 'train') {
+        if (this.focusedInputTarget === 'train') {
+          this.setInputFocused(false);
+        }
+      }
+    }
+    this._renderTrainerBackdrop();
+    this._syncVoiceFocusAfterLayoutChange();
+  }
+
+  toggleTrainerPanel(forceState = null) {
+    const next =
+      forceState !== null ? Boolean(forceState) : !this.showTrainerPanel;
+    this.setTrainerPanelOpen(next);
+  }
+
+  setDictatingTrainName(active) {
+    this.dictatingTrainName = Boolean(active);
+    if (this.trainerDictateButton) {
+      this.trainerDictateButton.setActive(this.dictatingTrainName);
+      this.trainerDictateButton.setLabel(
+        this.dictatingTrainName ? '🎙 Say Name...' : '🎙 Speak Name'
+      );
+    }
+  }
+
+  setEnrolledModelsSummary({ faces = [], cues = [] } = {}) {
+    this.enrolledModelsSummary = {
+      faces: Array.isArray(faces) ? faces : [],
+      cues: Array.isArray(cues) ? cues : [],
+    };
+    this._renderTrainerBackdrop();
   }
 
   setMenuExpanded(expanded) {
@@ -1487,10 +1741,14 @@ export class AurallisionSpatialHud extends xb.Script {
 
   setTrainDraftLabel(text) {
     this.trainDraftLabel = String(text || '');
-    if (!this.trainNameButton) return;
     const focusedTrain = this.inputFocused && this.focusedInputTarget === 'train';
     const display = focusedTrain ? `${this.trainDraftLabel}|` : this.trainDraftLabel;
-    this.trainNameButton.setLabel(display);
+    if (this.trainNameButton) {
+      this.trainNameButton.setLabel(display);
+    }
+    if (this.trainerCardNameButton) {
+      this.trainerCardNameButton.setLabel(display);
+    }
   }
 
   setInputFocused(focused, target = 'ask') {
@@ -1501,12 +1759,15 @@ export class AurallisionSpatialHud extends xb.Script {
     this.textInputButton.setActive(focusedAsk);
     this.textInputButton.setLabel(focusedAsk ? `${this.draftText}|` : this.draftText);
 
+    const focusedTrain = this.inputFocused && this.focusedInputTarget === 'train';
+    const trainDisplay = focusedTrain ? `${this.trainDraftLabel}|` : this.trainDraftLabel;
     if (this.trainNameButton) {
-      const focusedTrain = this.inputFocused && this.focusedInputTarget === 'train';
       this.trainNameButton.setActive(focusedTrain);
-      this.trainNameButton.setLabel(
-        focusedTrain ? `${this.trainDraftLabel}|` : this.trainDraftLabel
-      );
+      this.trainNameButton.setLabel(trainDisplay);
+    }
+    if (this.trainerCardNameButton) {
+      this.trainerCardNameButton.setActive(focusedTrain);
+      this.trainerCardNameButton.setLabel(trainDisplay);
     }
   }
 
@@ -1529,6 +1790,57 @@ export class AurallisionSpatialHud extends xb.Script {
     ctx.strokeStyle = GLIMMER.borderDefault;
     ctx.stroke();
     this.menuBgTexture.needsUpdate = true;
+  }
+
+  _renderTrainerBackdrop() {
+    if (!this.trainerBgCanvas || !this.trainerBgTexture) return;
+    const ctx = this.trainerBgCanvas.getContext('2d');
+    const w = this.trainerBgCanvas.width;
+    const h = this.trainerBgCanvas.height;
+    ctx.clearRect(0, 0, w, h);
+
+    const pad = 12;
+    drawRoundRect(ctx, pad, pad, w - pad * 2, h - pad * 2, 32);
+    ctx.fillStyle = GLIMMER.surfacePanel;
+    ctx.fill();
+
+    drawRoundRect(ctx, pad + 7, pad + 7, w - (pad + 7) * 2, h - (pad + 7) * 2, 26);
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = GLIMMER.borderInner;
+    ctx.stroke();
+
+    drawRoundRect(ctx, pad, pad, w - pad * 2, h - pad * 2, 32);
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = GLIMMER.borderDefault;
+    ctx.stroke();
+
+    // Header title
+    ctx.fillStyle = GLIMMER.text;
+    ctx.font = '800 24px system-ui, -apple-system, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('LOCAL WEBAI TRAINER  •  FRONT CAM & MIC', pad + 26, 48);
+
+    // Enrolled models readout strip above bottom actions
+    const faces = (this.enrolledModelsSummary?.faces || []).map((f) => f.label);
+    const cues = (this.enrolledModelsSummary?.cues || []).map((c) => c.label);
+    let summaryLine = 'Enrolled: None yet — type or tap "Speak Name", then tap + Face / + Sound / + Front Vid';
+    if (faces.length || cues.length) {
+      const segs = [];
+      if (faces.length) segs.push(`Faces (${faces.length}): ${faces.join(', ')}`);
+      if (cues.length) segs.push(`Cues (${cues.length}): ${cues.join(', ')}`);
+      summaryLine = segs.join('  •  ');
+    }
+    if (summaryLine.length > 76) {
+      summaryLine = `${summaryLine.slice(0, 75)}…`;
+    }
+
+    ctx.fillStyle = GLIMMER.textSoft;
+    ctx.font = '600 20px system-ui, -apple-system, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(summaryLine, w / 2, 280);
+
+    this.trainerBgTexture.needsUpdate = true;
   }
 
   _renderPhrasesBackdrop() {
@@ -1563,6 +1875,7 @@ export class AurallisionSpatialHud extends xb.Script {
     this.opticsMode = next;
     GLIMMER = nextTheme;
     this._renderMenuBackdrop();
+    this._renderTrainerBackdrop();
     this._renderPhrasesBackdrop();
     for (const btn of this.buttons) {
       btn.render();
@@ -1663,6 +1976,18 @@ export class AurallisionSpatialHud extends xb.Script {
     // Ordered logical traversal when navigating the 3D HUD using "Next" / "Previous" / "Select"
     const orderedIds = [];
     if (this.alertGroup?.visible) orderedIds.push('dismiss');
+    if (this.showTrainerPanel) {
+      orderedIds.push(
+        'trainer_card_name',
+        'trainer_dictate_name',
+        'trainer_card_face',
+        'trainer_card_audio',
+        'trainer_card_video',
+        'trainer_whos_here',
+        'trainer_remove_last',
+        'trainer_close'
+      );
+    }
     if (this.showPhrasesPanel) {
       orderedIds.push('phr_excuse', 'phr_repeat', 'phr_deaf', 'phr_moment');
     }
@@ -1694,7 +2019,7 @@ export class AurallisionSpatialHud extends xb.Script {
         );
       }
     } else {
-      orderedIds.push('status_pill');
+      orderedIds.push('status_pill', 'hud_train_pill');
       if (this.enterXrButton?.mesh?.visible) orderedIds.push('enter_xr');
     }
     if (this.vdoPanelGroup?.visible) {
@@ -1719,7 +2044,12 @@ export class AurallisionSpatialHud extends xb.Script {
   }
 
   moveVoiceFocus(delta = 1) {
-    if (!this.menuExpanded && !this.showPhrasesPanel && !this.alertGroup?.visible) {
+    if (
+      !this.menuExpanded &&
+      !this.showTrainerPanel &&
+      !this.showPhrasesPanel &&
+      !this.alertGroup?.visible
+    ) {
       this.setMenuExpanded(true);
     }
     const navBtns = this._getVoiceNavigableButtons();
@@ -1798,8 +2128,8 @@ export class AurallisionSpatialHud extends xb.Script {
     const voiceIcon = this.voiceNavEnabled ? '🎙 ' : '';
     const chevron = this.menuExpanded ? '▾' : '▴';
     const label = compactSensors
-      ? `${voiceIcon}${stateLabel} • ${compactSensors}  ${chevron}`
-      : `${voiceIcon}${stateLabel}  ${chevron}`;
+      ? `${voiceIcon}${stateLabel} • ${compactSensors} • Menu ${chevron}`
+      : `${voiceIcon}${stateLabel} • Menu ${chevron}`;
     this.statusButton.setLabel(label);
     this.statusButton.setActive(this.statusState === 'offline' || this.menuExpanded);
   }

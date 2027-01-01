@@ -131,6 +131,9 @@ export class GeminiLiveGuardian {
     this._compiledTriggerMatchers = [];
     this.recentAlerts = new Map();
     this.lastFrameSentAt = 0;
+    this._lastPresenceContextSig = '';
+    this._lastPresenceContextAt = 0;
+    this._muteModelTurnUntil = 0;
 
     // Reconnection backoff
     this.reconnectAttempts = 0;
@@ -475,6 +478,15 @@ export class GeminiLiveGuardian {
       httpOptions: { apiVersion: 'v1beta' },
     });
 
+    if (this.localReflex) {
+      this.runtimeContext.enrolledFaceNames = (this.localReflex.trainedFaces || []).map(
+        (f) => f.label
+      );
+      this.runtimeContext.enrolledCueNames = (this.localReflex.trainedClasses || []).map(
+        (c) => `${c.label} (${c.modality === 'video' ? 'front video' : 'audio'})`
+      );
+    }
+
     const wantAudioOut = Boolean(this.profile.outputs.spokenAudio);
     const config = {
       responseModalities: [Modality.AUDIO],
@@ -792,6 +804,20 @@ export class GeminiLiveGuardian {
       if (rearSource) {
         this._drawFrameBadge('FRONT CAMERA (AHEAD — 12 O\'CLOCK)', 8, 8);
       }
+      const presence = this.localReflex?.getPresenceSummary?.();
+      if (presence?.currentlyPresentFaces?.length > 0) {
+        const faceTag = presence.currentlyPresentFaces
+          .map(
+            (p) =>
+              `${p.name} (${p.positionDescription || p.direction}, ${p.confidencePercent}%)`
+          )
+          .join(' | ');
+        this._drawFrameBadge(
+          `LOCAL FACEID VERIFIED IN VIEW: ${faceTag}`.slice(0, 86),
+          8,
+          h - 28
+        );
+      }
     }
 
     // Lightweight motion detection per stream to dynamically boost FPS when scene changes quickly
@@ -858,35 +884,18 @@ export class GeminiLiveGuardian {
       this._emit('interrupted');
     }
 
-    // 2. Handle structured alert tool calls (`emit_guardian_alert`)
+    // 2. Handle structured tool calls (`emit_guardian_alert` & `query_local_trained_models`)
     if (message?.toolCall?.functionCalls?.length) {
-      const responses = [];
-      for (const call of message.toolCall.functionCalls) {
-        if (call.name === 'emit_guardian_alert') {
-          this._processStructuredAlert(call.args || {});
-          responses.push({
-            id: call.id,
-            name: call.name,
-            response: { ok: true, delivered: true },
-          });
-        }
-      }
-      if (responses.length && this.session) {
-        try {
-          this.session.sendToolResponse({ functionResponses: responses });
-        } catch (err) {
-          console.warn('[Guardian] Failed sending tool response:', err);
-        }
-      }
+      this._handleToolCalls(message.toolCall.functionCalls).catch((err) => {
+        console.warn('[Guardian] Tool call handler error:', err);
+      });
     }
 
-    // 3. Handle incoming audio PCM chunks ONCE per message.
-    // Note: In `@google/genai`, `message.data` is a computed getter that concatenates
-    // `serverContent.modelTurn.parts[*].inlineData.data` — reading BOTH `message.data`
-    // and `modelTurn.parts` plays every single audio packet twice!
+    // 3. Handle incoming audio PCM chunks ONCE per message (unless suppressed for local voice menu / dictation).
+    const muteActive = Date.now() < this._muteModelTurnUntil;
     const parts = message?.serverContent?.modelTurn?.parts;
     let playedFromParts = false;
-    if (Array.isArray(parts) && parts.length > 0) {
+    if (!muteActive && Array.isArray(parts) && parts.length > 0) {
       for (const part of parts) {
         if (
           part?.inlineData?.data &&
@@ -897,6 +906,7 @@ export class GeminiLiveGuardian {
         }
       }
     } else if (
+      !muteActive &&
       !playedFromParts &&
       Object.prototype.hasOwnProperty.call(message || {}, 'data') &&
       typeof message.data === 'string' &&
@@ -924,7 +934,7 @@ export class GeminiLiveGuardian {
     }
 
     const outputTx = message?.serverContent?.outputTranscription?.text;
-    if (outputTx) {
+    if (outputTx && Date.now() >= this._muteModelTurnUntil) {
       this.currentOutputText += outputTx;
       this._emit('caption', {
         source: 'guardian',
@@ -934,6 +944,7 @@ export class GeminiLiveGuardian {
     }
 
     if (message?.serverContent?.turnComplete) {
+      this._muteModelTurnUntil = 0;
       const finalInput = this.currentInputText.trim();
       if (finalInput) {
         this._emit('voice_transcript', {
@@ -1025,6 +1036,173 @@ export class GeminiLiveGuardian {
     this._emit('alert', { alert });
   }
 
+  async _handleToolCalls(functionCalls) {
+    const responses = [];
+    for (const call of functionCalls) {
+      if (call.name === 'emit_guardian_alert') {
+        this._processStructuredAlert(call.args || {});
+        responses.push({
+          id: call.id,
+          name: call.name,
+          response: { ok: true, delivered: true },
+        });
+      } else if (call.name === 'query_local_trained_models') {
+        const rawFilter = String(call.args?.personNameFilter || '').trim();
+        const filterLower = rawFilter.toLowerCase();
+        const summary = this.localReflex
+          ? await this.localReflex.queryFacePresenceNow(() =>
+              this.getFrontCaptureDrawable()
+            )
+          : {
+              faceRecognitionEnabled: false,
+              enrolledFaceCount: 0,
+              enrolledFaces: [],
+              enrolledCustomCueCount: 0,
+              enrolledCues: [],
+              currentlyPresentFaces: [],
+              recentlySeenFaces: [],
+              totalFacesDetectedInView: 0,
+              unrecognizedFacesInView: 0,
+            };
+
+        let filterMatch = null;
+        if (filterLower) {
+          const matchesName = (candidate) => {
+            const c = String(candidate || '').toLowerCase();
+            return Boolean(c && (c.includes(filterLower) || filterLower.includes(c)));
+          };
+          const enrolledMatch = (summary.enrolledFaces || []).find((f) =>
+            matchesName(f.name)
+          );
+          const presentMatch = (summary.currentlyPresentFaces || []).find((f) =>
+            matchesName(f.name)
+          );
+          const recentMatch = (summary.recentlySeenFaces || []).find((f) =>
+            matchesName(f.name)
+          );
+          filterMatch = {
+            queriedName: rawFilter,
+            isEnrolled: Boolean(enrolledMatch),
+            isCurrentlyPresentInFrontView: Boolean(presentMatch),
+            presentDetails: presentMatch || null,
+            recentlySeenDetails: recentMatch || null,
+          };
+        }
+
+        responses.push({
+          id: call.id,
+          name: call.name,
+          response: {
+            ok: true,
+            ...summary,
+            ...(filterMatch ? { filterMatch } : {}),
+          },
+        });
+      } else {
+        responses.push({
+          id: call.id,
+          name: call.name,
+          response: { ok: false, error: `Unsupported tool: ${call.name}` },
+        });
+      }
+    }
+
+    if (responses.length && this.session) {
+      try {
+        this.session.sendToolResponse({ functionResponses: responses });
+      } catch (err) {
+        console.warn('[Guardian] Failed sending tool response:', err);
+      }
+    }
+  }
+
+  /**
+   * Pushes updated local FaceID / custom cue enrollment roster into the active Gemini Live
+   * session silently (`turnComplete: false`) so faces trained mid-session in the XR HUD are
+   * immediately queryable without restarting Guardian.
+   */
+  notifyLocalModelsUpdated() {
+    if (!this.localReflex) return false;
+    const faces = (this.localReflex.trainedFaces || []).map((f) => f.label);
+    const cues = (this.localReflex.trainedClasses || []).map(
+      (c) => `${c.label} (${c.modality === 'video' ? 'front video' : 'audio'})`
+    );
+    this.runtimeContext.enrolledFaceNames = faces;
+    this.runtimeContext.enrolledCueNames = cues;
+    if (!this.session || this.isPaused) return false;
+
+    const note = `[SYSTEM CONTEXT — DO NOT SPEAK UNLESS ASKED] Updated on-device local WebAI models. Enrolled FaceID people: ${
+      faces.length ? faces.join(', ') : 'none'
+    }. Enrolled custom cues: ${
+      cues.length ? cues.join(', ') : 'none'
+    }. Call query_local_trained_models whenever the user asks who is present or what models are trained.`;
+    try {
+      this.session.sendClientContent({
+        turns: [{ role: 'user', parts: [{ text: note }] }],
+        turnComplete: false,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Pushes silent real-time FaceID presence transitions into the live Gemini session
+   * (`turnComplete: false`) whenever an enrolled person steps into or leaves front-camera view.
+   */
+  notifyFacePresenceChanged(summary) {
+    if (!this.session || this.isPaused || !summary) return false;
+    const now = Date.now();
+    const present = Array.isArray(summary.currentlyPresentFaces)
+      ? summary.currentlyPresentFaces
+      : [];
+    const sig = present
+      .map((p) => `${p.name}:${p.direction}`)
+      .sort()
+      .join(',');
+
+    if (
+      sig === this._lastPresenceContextSig &&
+      now - this._lastPresenceContextAt < 10000
+    ) {
+      return false;
+    }
+    if (!present.length && now - this._lastPresenceContextAt < 2500) {
+      return false;
+    }
+
+    this._lastPresenceContextSig = sig;
+    this._lastPresenceContextAt = now;
+
+    const statusLine = present.length
+      ? `Currently visible in Front-Facing Camera via local FaceID: ${present
+          .map(
+            (p) =>
+              `${p.name} (${p.positionDescription || p.direction}, ${p.confidencePercent}% match)`
+          )
+          .join('; ')}.`
+      : 'No enrolled FaceID person is currently visible in the Front-Facing Camera.';
+    try {
+      this.session.sendClientContent({
+        turns: [
+          {
+            role: 'user',
+            parts: [
+              {
+                text: `[LOCAL FACEID PRESENCE UPDATE — SILENT CONTEXT ONLY, DO NOT SPEAK UNLESS ASKED] ${statusLine}`,
+              },
+            ],
+          },
+        ],
+        turnComplete: false,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * Ingests a sub-50ms local WebAI reflex alert (YAMNet audio, front-camera visual cue,
    * or front-camera FaceID) into the unified alert & deduplication router.
@@ -1052,10 +1230,21 @@ export class GeminiLiveGuardian {
   }
 
   /**
+   * Suppresses Gemini Live's spoken reply for the current utterance when that utterance was
+   * consumed locally as a hands-free menu command or 3D XR Trainer name dictation.
+   */
+  suppressCurrentTurnOutput(maxHoldMs = 2800) {
+    this._muteModelTurnUntil = Date.now() + maxHoldMs;
+    this.currentOutputText = '';
+    this.feedback.flushAudio();
+  }
+
+  /**
    * Sends a direct text query or reassurance prompt into the live Gemini session.
    */
   sendTextPrompt(text) {
     if (!this.session || !text) return false;
+    this._muteModelTurnUntil = 0;
     this.feedback.flushAudio();
     try {
       this.session.sendClientContent({

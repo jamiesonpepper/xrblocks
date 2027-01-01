@@ -9,16 +9,16 @@
 import * as THREE from 'three';
 import { FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
 import * as xb from 'xrblocks';
-import { AuthVaultService } from './services/auth-vault.js?v=15';
+import { AuthVaultService } from './services/auth-vault.js?v=16';
 import {
   createDefaultProfile,
   normalizeProfile,
   hasHardOfHearingOptions,
   parseTriggerPhrases,
-} from './services/profile-config.js?v=15';
-import { FeedbackEngine } from './services/feedback-engine.js?v=15';
-import { GeminiLiveGuardian } from './services/gemini-live-guardian.js?v=15';
-import { LocalReflexEngine } from './services/local-reflex-engine.js?v=15';
+} from './services/profile-config.js?v=16';
+import { FeedbackEngine } from './services/feedback-engine.js?v=16';
+import { GeminiLiveGuardian } from './services/gemini-live-guardian.js?v=16';
+import { LocalReflexEngine } from './services/local-reflex-engine.js?v=16';
 import {
   OPTICS_MODES,
   detectBrowserDeviceProfile,
@@ -26,7 +26,7 @@ import {
   getEffectiveOpticsMode,
   loadSavedOpticsOverride,
   saveOpticsOverride,
-} from './services/device-profile.js?v=15';
+} from './services/device-profile.js?v=16';
 import {
   VDO_VIEWPORT_POSITIONS,
   parseVdoNinjaInput,
@@ -35,12 +35,12 @@ import {
   clearSavedVdoNinjaLink,
   loadVdoViewportPrefs,
   saveVdoViewportPrefs,
-} from './services/vdo-ninja-camera.js?v=15';
+} from './services/vdo-ninja-camera.js?v=16';
 import {
   VoiceMenuNavigator,
   VOICE_COMMAND_CHEATSHEET,
-} from './services/voice-menu-navigator.js?v=15';
-import { AurallisionSpatialHud } from './xr/aurallision-hud.js?v=15';
+} from './services/voice-menu-navigator.js?v=16';
+import { AurallisionSpatialHud } from './xr/aurallision-hud.js?v=16';
 
 // Self-heal if a browser initially loaded a pre-fix cached index.html from disk cache:
 // strip any legacy rear-cam training elements immediately and refresh the cached HTML once.
@@ -61,8 +61,8 @@ if (typeof document !== 'undefined') {
     });
   if (foundStaleTrainingDom && typeof window !== 'undefined') {
     try {
-      if (sessionStorage.getItem('aurallision_html_revalidated') !== 'v15') {
-        sessionStorage.setItem('aurallision_html_revalidated', 'v15');
+      if (sessionStorage.getItem('aurallision_html_revalidated') !== 'v16') {
+        sessionStorage.setItem('aurallision_html_revalidated', 'v16');
         fetch(window.location.pathname, { cache: 'reload' })
           .then(() => window.location.reload())
           .catch(() => {});
@@ -215,7 +215,9 @@ class XRRawCameraSampler extends xb.Script {
 
   update(_time, frame) {
     if (!frame || this._busy) return;
-    const isTrainingLocal = Boolean(localReflex?.isTraining);
+    const isTrainingLocal = Boolean(
+      localReflex?.isTraining || localReflex?.hasPendingFaceQuery
+    );
     if (!isTrainingLocal) {
       if (!guardian?.shouldRun || guardian.isPaused || guardian.hasCam) return;
       if (!currentProfile?.sensors?.camera) return;
@@ -344,10 +346,14 @@ const localReflex = new LocalReflexEngine({
   onReflexAlert: (payload) => {
     guardian.ingestLocalReflexAlert(payload);
   },
+  onFacePresenceChanged: (summary) => {
+    guardian.notifyFacePresenceChanged(summary);
+  },
   onStatusChange: (st) => {
     renderWebAiStatus(st);
   },
   onWeightsChanged: (modelPayload) => {
+    guardian.notifyLocalModelsUpdated();
     if (!authVault.currentUser) return;
     authVault
       .saveReflexWeights(modelPayload)
@@ -374,6 +380,7 @@ const localReflex = new LocalReflexEngine({
       });
   },
   onFaceWeightsChanged: (modelPayload) => {
+    guardian.notifyLocalModelsUpdated();
     if (!authVault.currentUser) return;
     authVault
       .saveFaceWeights(modelPayload)
@@ -468,6 +475,15 @@ const spatialHud = new AurallisionSpatialHud({
   onCancelTraining: () => {
     localReflex.cancelActiveTraining();
     spatialHud.setTrainingHudState(null);
+  },
+  onDictateTrainName: () => {
+    toggleXrTrainNameDictation();
+  },
+  onQueryWhoIsHere: () => {
+    queryWhoIsHere();
+  },
+  onRemoveLastModel: () => {
+    removeLastLocalModelFromHud();
   },
 });
 
@@ -921,6 +937,11 @@ function renderWebAiStatus(st) {
     els.webaiStatusBadge.textContent = parts.length ? parts.join(' • ') : 'WebAI Ready on Activate';
   }
 
+  spatialHud.setEnrolledModelsSummary({
+    faces: st?.trainedFaces || [],
+    cues: st?.trainedClasses || [],
+  });
+
   if (els.trainedCuesList && st) {
     els.trainedCuesList.textContent = '';
     const classes = Array.isArray(st.trainedClasses) ? st.trainedClasses : [];
@@ -1115,8 +1136,8 @@ function handleGuardianEvent(ev) {
         isFinal: Boolean(ev.isFinal),
       });
       if (matchedCmd) {
-        // Prevent Gemini Live from reading out an unrelated conversational reply to a menu command
-        feedback.flushAudio();
+        // Prevent Gemini Live from speaking an unrelated conversational reply to a local menu command or name dictation
+        guardian.suppressCurrentTurnOutput();
       }
       break;
     }
@@ -1144,6 +1165,7 @@ authVault.onChange(async (state) => {
     await guardian.stop();
     spatialHud.setActiveVisible(false);
     spatialHud.setMenuExpanded(false);
+    spatialHud.setTrainerPanelOpen(false);
     clearEdgeGlows();
     els.setupOverlay.hidden = false;
     els.unauthPanel.hidden = false;
@@ -1452,6 +1474,111 @@ if (els.optWebaiAudio || els.optWebaiVideo || els.optWebaiFace) {
   els.optWebaiAudio?.addEventListener('change', onToggleWebAi);
   els.optWebaiVideo?.addEventListener('change', onToggleWebAi);
   els.optWebaiFace?.addEventListener('change', onToggleWebAi);
+}
+
+/**
+ * Hands-free voice dictation for Person / Cue Name inside the 3D Spatial XR Trainer Card.
+ */
+function toggleXrTrainNameDictation() {
+  if (spatialHud.dictatingTrainName) {
+    voiceNav.cancelNameDictation(false);
+    spatialHud.setDictatingTrainName(false);
+    showVoiceToast('Name Dictation Cancelled');
+    return;
+  }
+  voiceNav.nudgeFromUserGesture();
+  spatialHud.setDictatingTrainName(true);
+  feedback.playEarcon('active');
+  showVoiceToast('Speak Name Now...');
+  voiceNav.startNameDictation((capturedName) => {
+    spatialHud.setDictatingTrainName(false);
+    if (capturedName) {
+      spatialHud.setTrainDraftLabel(capturedName);
+      if (els.faceNameInput) els.faceNameInput.value = capturedName;
+      if (els.cueLabelInput) els.cueLabelInput.value = capturedName;
+      feedback.playEarcon('active');
+      showVoiceToast(`Name: "${capturedName}"`);
+    } else {
+      showVoiceToast('No Name Heard');
+    }
+  });
+}
+
+/**
+ * Runs an immediate Front-Camera FaceID scan and reports who is currently in front of the user
+ * (both locally on the 3D HUD in <60ms and via Gemini Live when connected).
+ */
+async function queryWhoIsHere() {
+  feedback.playEarcon('active');
+  const summary = await localReflex.queryFacePresenceNow(() =>
+    guardian.getFrontCaptureDrawable()
+  );
+  const present = summary.currentlyPresentFaces || [];
+  const enrolled = summary.enrolledFaces || [];
+
+  let headline = 'NO RECOGNIZED FACES IN VIEW';
+  let detail = '';
+  if (present.length > 0) {
+    const names = present.map((p) => p.name).join(', ');
+    headline = `IN VIEW: ${names.toUpperCase()}`;
+    detail = present
+      .map((p) => `${p.name} ${p.positionDescription} (${p.confidencePercent}% FaceID)`)
+      .join(' • ');
+  } else if (summary.unrecognizedFacesInView > 0) {
+    headline = `${summary.unrecognizedFacesInView} UNENROLLED PERSON IN VIEW`;
+    detail = enrolled.length
+      ? `Enrolled FaceID: ${enrolled.map((f) => f.name).join(', ')}`
+      : 'Tap "+ Face (5s)" on the XR Trainer to enroll their face.';
+  } else if (!summary.cameraAvailable) {
+    headline = 'FRONT CAMERA STANDBY';
+    detail = enrolled.length
+      ? `Enrolled FaceID: ${enrolled.map((f) => f.name).join(', ')}. Activate Guardian to scan.`
+      : 'No FaceID models enrolled yet.';
+  } else {
+    detail = enrolled.length
+      ? `Enrolled FaceID: ${enrolled.map((f) => f.name).join(', ')}`
+      : 'No FaceID models enrolled yet — tap "+ Face (5s)" to enroll.';
+  }
+
+  spatialHud.showAlert({
+    id: `face_query_${Date.now()}`,
+    tier: present.length > 0 ? 2 : 1,
+    category: 'reassurance',
+    direction: present[0]?.direction || 'front',
+    headline,
+    detail,
+    latencyMs: summary.inferMs || 28,
+    timestamp: Date.now(),
+  });
+
+  if (guardian.session && !guardian.isPaused) {
+    guardian.sendTextPrompt(
+      `Tell me briefly who is in front of me right now. (Authoritative on-device FaceID scan just found: ${
+        present.length
+          ? present
+              .map((p) => `${p.name} ${p.positionDescription} (${p.confidencePercent}%)`)
+              .join(', ')
+          : summary.unrecognizedFacesInView > 0
+            ? `${summary.unrecognizedFacesInView} unenrolled person(s) in view`
+            : 'no faces currently in front view'
+      }; enrolled FaceID profiles: ${
+        enrolled.length ? enrolled.map((f) => f.name).join(', ') : 'none'
+      }.)`
+    );
+  } else if (currentProfile.outputs?.spokenAudio) {
+    feedback.speakLocal(`${headline}. ${detail}`, { force: true, interrupt: true });
+  }
+  return summary;
+}
+
+function removeLastLocalModelFromHud() {
+  const removed = localReflex.removeLastTrainedModel();
+  if (!removed) {
+    showVoiceToast('No Trained Models to Remove');
+    return;
+  }
+  feedback.playEarcon('active');
+  showVoiceToast(`Removed ${removed.label}`);
 }
 
 /**
@@ -1911,9 +2038,16 @@ window.addEventListener('keydown', (e) => {
     feedback.flushAudio();
     clearEdgeGlows();
     spatialHud.dismissAlert();
-    if (e.key === 'Escape' && spatialHud.menuExpanded) {
-      spatialHud.setMenuExpanded(false);
+    if (e.key === 'Escape') {
+      if (spatialHud.showTrainerPanel) {
+        spatialHud.setTrainerPanelOpen(false);
+      }
+      if (spatialHud.menuExpanded) {
+        spatialHud.setMenuExpanded(false);
+      }
     }
+  } else if (e.key.toLowerCase() === 't' && els.setupOverlay.hidden) {
+    spatialHud.toggleTrainerPanel();
   } else if (e.key.toLowerCase() === 'm' && els.setupOverlay.hidden) {
     spatialHud.toggleMenu();
   } else if (e.key.toLowerCase() === 'p' && els.setupOverlay.hidden) {
@@ -1972,9 +2106,17 @@ function executeVoiceMenuCommand(cmd) {
       showVoiceToast('Rear Cam Controls');
       break;
     case 'tab_train':
-      spatialHud.setMenuExpanded(true);
-      spatialHud.setMenuTab('train');
-      showVoiceToast('Local Trainer Tab');
+    case 'open_trainer':
+      spatialHud.setTrainerPanelOpen(true);
+      showVoiceToast('Opened XR Local Trainer');
+      break;
+    case 'close_trainer':
+      spatialHud.setTrainerPanelOpen(false);
+      showVoiceToast('Closed XR Local Trainer');
+      break;
+    case 'dictate_train_name':
+      spatialHud.setTrainerPanelOpen(true);
+      toggleXrTrainNameDictation();
       break;
     case 'train_face':
       if (cmd.targetLabel) spatialHud.setTrainDraftLabel(cmd.targetLabel);
@@ -2198,7 +2340,9 @@ function executeVoiceMenuCommand(cmd) {
 
 const voiceNav = new VoiceMenuNavigator({
   getContext: () => ({
+    hudActive: Boolean(spatialHud.hudRoot?.visible),
     menuExpanded: Boolean(spatialHud.menuExpanded),
+    trainerOpen: Boolean(spatialHud.showTrainerPanel),
     phrasesOpen: Boolean(spatialHud.showPhrasesPanel),
     alertVisible: Boolean(spatialHud.currentAlert),
     setupOpen: Boolean(els.setupOverlay && !els.setupOverlay.hidden),

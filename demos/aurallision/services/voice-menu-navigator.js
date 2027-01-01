@@ -51,7 +51,7 @@ const POSITION_PATTERNS = [
 ];
 
 export const VOICE_COMMAND_CHEATSHEET =
-  'Say: "Open menu", "Next", "Previous", "Select", "Train menu", "Train face Alex", "Train sound Doorbell", "Train video Crosswalk", "Rear camera top left", "Hide rear camera", "Prompts", "Safety check", "Quiet shield", or "Pause guardian".';
+  'Say: "Open trainer", "Train face Alex", "Train sound Doorbell", "Train video Crosswalk", "Open menu", "Next", "Previous", "Select", "Rear camera top left", "Hide rear camera", "Safety check", "Quiet shield", or "Pause guardian".';
 
 /**
  * Pure parser that maps a spoken transcript segment to a structured menu command
@@ -100,6 +100,12 @@ export function matchVoiceMenuCommand(rawTranscript, context = {}) {
   // 2. In-Headset Local Model Training Commands (Strictly Front Camera FaceID, Sound, Front Video)
   if (/\b(?:cancel|stop|abort)\s+training\b/i.test(lower)) {
     return { id: 'cancel_training', label: 'Cancel Training' };
+  }
+  if (/\b(?:close|hide)\s+(?:the\s+)?(?:local\s+)?train(?:er|ing)\b/i.test(lower)) {
+    return { id: 'close_trainer', label: 'Close XR Trainer' };
+  }
+  if (/\b(?:speak|dictate)\s+(?:the\s+)?name\b/i.test(lower)) {
+    return { id: 'dictate_train_name', label: 'Speak Name' };
   }
   // Never allow training commands targeting rear camera
   if (/\b(?:train|enroll|record|learn)\b/i.test(lower) && /\b(?:rear|vdo)\b/i.test(lower)) {
@@ -191,8 +197,14 @@ export function matchVoiceMenuCommand(rawTranscript, context = {}) {
   if (/\b(?:rear\s+cam(?:era)?\s+(?:tab|menu|controls?)|camera\s+(?:tab|menu|controls?)|open\s+rear\s+cam(?:era)?)\b/i.test(lower) || (context.menuExpanded && (lower === 'rear cam' || lower === 'rear camera'))) {
     return { id: 'tab_rear', label: 'Rear Cam Tab' };
   }
-  if (/\b(?:train(?:er|ing)?\s+(?:tab|menu|model)|open\s+train(?:er)?|train\s+local\s+model)\b/i.test(lower) || (context.menuExpanded && (lower === 'train' || lower === 'trainer'))) {
-    return { id: 'tab_train', label: 'Train Tab' };
+  if (
+    /\b(?:train(?:er|ing)?\s+(?:tab|menu|model|card|hud)|open\s+(?:local\s+)?train(?:er|ing)?|show\s+(?:local\s+)?train(?:er|ing)?|train\s+local\s+model)\b/i.test(
+      lower
+    ) ||
+    ((context.menuExpanded || context.hudActive) &&
+      (lower === 'train' || lower === 'trainer'))
+  ) {
+    return { id: 'open_trainer', label: 'Open XR Trainer' };
   }
   if (/\b(?:ask\s+tab|ask\s+menu|ask\s+bar)\b/i.test(lower)) {
     return { id: 'tab_ask', label: 'Ask Tab' };
@@ -276,6 +288,7 @@ export function matchVoiceMenuCommand(rawTranscript, context = {}) {
   // 7. Voice D-Pad / Cursor Traversal ("Next", "Previous", "Select")
   const navSurfaceOpen = Boolean(
     context.menuExpanded ||
+      context.trainerOpen ||
       context.phrasesOpen ||
       context.alertVisible ||
       context.setupOpen
@@ -293,7 +306,9 @@ export function matchVoiceMenuCommand(rawTranscript, context = {}) {
       return { id: 'cursor_select', label: 'Select Focused Option' };
     }
     if (navSurfaceOpen && (lower === 'close' || lower === 'cancel')) {
-      return { id: 'close_menu', label: 'Close Menu' };
+      return context.trainerOpen && !context.menuExpanded
+        ? { id: 'close_trainer', label: 'Close XR Trainer' }
+        : { id: 'close_menu', label: 'Close Menu' };
     }
   }
 
@@ -314,6 +329,10 @@ export class VoiceMenuNavigator {
     this._restartTimer = null;
     this._lastCommandAt = new Map();
     this._consumedTurnOffset = 0;
+    this._dictationCallback = null;
+    this._dictationTimeout = null;
+    this._dictationDebounce = null;
+    this._dictationDraft = '';
 
     const SpeechRec =
       typeof window !== 'undefined'
@@ -353,11 +372,69 @@ export class VoiceMenuNavigator {
   }
 
   /**
+   * Captures the user's next spoken utterance as a person/cue name for keyboardless XR headsets.
+   */
+  startNameDictation(onCaptured, timeoutMs = 8000) {
+    this.cancelNameDictation(false);
+    this._dictationCallback = typeof onCaptured === 'function' ? onCaptured : null;
+    if (!this._dictationCallback) return false;
+
+    if (!this.cloudTranscriptActive && this.speechApiSupported && !this.recognition) {
+      this._startLocalRecognition();
+    }
+
+    this._dictationTimeout = setTimeout(() => {
+      const pending = this._dictationDraft.trim();
+      if (pending) {
+        this._completeNameDictation(pending);
+      } else {
+        this.cancelNameDictation(true);
+      }
+    }, timeoutMs);
+    return true;
+  }
+
+  cancelNameDictation(notifyEmpty = false) {
+    if (this._dictationTimeout) {
+      clearTimeout(this._dictationTimeout);
+      this._dictationTimeout = null;
+    }
+    if (this._dictationDebounce) {
+      clearTimeout(this._dictationDebounce);
+      this._dictationDebounce = null;
+    }
+    const cb = this._dictationCallback;
+    this._dictationCallback = null;
+    this._dictationDraft = '';
+    if (notifyEmpty && cb) {
+      cb('');
+    }
+  }
+
+  _completeNameDictation(rawText) {
+    const cb = this._dictationCallback;
+    this.cancelNameDictation(false);
+    if (!cb) return null;
+    const cleaned = String(rawText || '')
+      .replace(/^(?:the\s+name\s+is|name\s+is|call\s+them|call\s+it|named)\s+/i, '')
+      .replace(/[^\p{L}\p{N}\s'-]/gu, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 48);
+    if (!cleaned || /^(?:cancel|stop|never\s*mind)$/i.test(cleaned)) {
+      cb('');
+      return null;
+    }
+    cb(cleaned);
+    return cleaned;
+  }
+
+  /**
    * Processes a live partial or final transcript (from Gemini Live or local Web Speech API).
    * Returns the matched command object if executed, or `null`.
    */
   processTranscript(fullText, { isFinal = false } = {}) {
-    if (!this.prefs.enabled) return null;
+    if (!this.prefs.enabled && !this._dictationCallback) return null;
     const text = String(fullText || '');
     if (!text.trim()) {
       if (isFinal) this._consumedTurnOffset = 0;
@@ -375,6 +452,25 @@ export class VoiceMenuNavigator {
       this._consumedTurnOffset = 0;
     }
     if (!unconsumed) return null;
+
+    // One-shot name dictation mode for the 3D XR Trainer Card ("🎙 Speak Name")
+    if (this._dictationCallback) {
+      this._dictationDraft = unconsumed;
+      if (isFinal) {
+        const captured = this._completeNameDictation(unconsumed);
+        return captured
+          ? { id: 'dictated_name', label: `Name: ${captured}`, dictatedText: captured }
+          : { id: 'dictation_cancelled', label: 'Dictation Cancelled' };
+      }
+      if (this._dictationDebounce) clearTimeout(this._dictationDebounce);
+      this._dictationDebounce = setTimeout(() => {
+        if (this._dictationCallback && this._dictationDraft.trim().length >= 2) {
+          this._consumedTurnOffset = text.length;
+          this._completeNameDictation(this._dictationDraft);
+        }
+      }, 850);
+      return { id: 'dictating_partial', label: 'Listening for Name...' };
+    }
 
     const ctx = this.getContext() || {};
     const cmd = matchVoiceMenuCommand(unconsumed, ctx);
@@ -513,6 +609,7 @@ export class VoiceMenuNavigator {
   }
 
   dispose() {
+    this.cancelNameDictation(false);
     this._stopLocalRecognition();
   }
 }
