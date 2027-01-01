@@ -51,7 +51,7 @@ const POSITION_PATTERNS = [
 ];
 
 export const VOICE_COMMAND_CHEATSHEET =
-  'Say: "Open menu", "Next", "Previous", "Select", "Close menu", "Prompts", "Rear cam", "Rear camera top left", "Hide rear camera", "Show rear camera", "Camera smaller / larger", "Show alerts", "Open phrases", "Safety check", "Quiet shield", "Pause guardian", or "Open setup".';
+  'Say: "Open menu", "Next", "Previous", "Select", "Train menu", "Train face Alex", "Train sound Doorbell", "Train video Crosswalk", "Rear camera top left", "Hide rear camera", "Prompts", "Safety check", "Quiet shield", or "Pause guardian".';
 
 /**
  * Pure parser that maps a spoken transcript segment to a structured menu command
@@ -132,6 +132,44 @@ export function matchVoiceMenuCommand(rawTranscript, context = {}) {
     }
   }
 
+  // 2.5. In-Headset Local Model Training Commands (Front Camera FaceID, Sound, Front Video)
+  if (/\b(?:cancel|stop|abort)\s+training\b/i.test(lower)) {
+    return { id: 'cancel_training', label: 'Cancel Training' };
+  }
+  const trainFaceMatch = cleaned.match(
+    /\b(?:train|enroll|record|learn)\s+(?:a\s+|new\s+)?face(?:\s+(?:for|named|called))?(?:\s+(.+))?$/i
+  );
+  if (trainFaceMatch) {
+    const targetLabel = (trainFaceMatch[1] || '').trim().slice(0, 48);
+    return {
+      id: 'train_face',
+      targetLabel,
+      label: targetLabel ? `Train Face: ${targetLabel}` : 'Train Face (Front Cam)',
+    };
+  }
+  const trainAudioMatch = cleaned.match(
+    /\b(?:train|record|learn)\s+(?:a\s+|new\s+)?(?:sound|audio)(?:\s+cue)?(?:\s+(?:for|named|called))?(?:\s+(.+))?$/i
+  );
+  if (trainAudioMatch) {
+    const targetLabel = (trainAudioMatch[1] || '').trim().slice(0, 48);
+    return {
+      id: 'train_audio',
+      targetLabel,
+      label: targetLabel ? `Train Sound: ${targetLabel}` : 'Train Sound (Mic)',
+    };
+  }
+  const trainVideoMatch = cleaned.match(
+    /\b(?:train|record|learn)\s+(?:a\s+|new\s+)?(?:front\s+)?video(?:\s+cue)?(?:\s+(?:for|named|called))?(?:\s+(.+))?$/i
+  );
+  if (trainVideoMatch) {
+    const targetLabel = (trainVideoMatch[1] || '').trim().slice(0, 48);
+    return {
+      id: 'train_video',
+      targetLabel,
+      label: targetLabel ? `Train Video: ${targetLabel}` : 'Train Video (Front Cam)',
+    };
+  }
+
   // 3. Open / Close 3D Menu & Tabs
   if (/\b(?:open|show|expand)\s+(?:the\s+)?menu\b/i.test(lower) || lower === 'menu') {
     return { id: 'open_menu', label: 'Open Menu' };
@@ -148,6 +186,9 @@ export function matchVoiceMenuCommand(rawTranscript, context = {}) {
   }
   if (/\b(?:rear\s+cam(?:era)?\s+(?:tab|menu|controls?)|camera\s+(?:tab|menu|controls?)|open\s+rear\s+cam(?:era)?)\b/i.test(lower) || (context.menuExpanded && (lower === 'rear cam' || lower === 'rear camera'))) {
     return { id: 'tab_rear', label: 'Rear Cam Tab' };
+  }
+  if (/\b(?:train(?:er|ing)?\s+(?:tab|menu|model)|open\s+train(?:er)?|train\s+local\s+model)\b/i.test(lower) || (context.menuExpanded && (lower === 'train' || lower === 'trainer'))) {
+    return { id: 'tab_train', label: 'Train Tab' };
   }
   if (/\b(?:ask\s+tab|ask\s+menu|ask\s+bar)\b/i.test(lower)) {
     return { id: 'tab_ask', label: 'Ask Tab' };

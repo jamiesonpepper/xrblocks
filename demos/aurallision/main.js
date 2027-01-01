@@ -9,16 +9,16 @@
 import * as THREE from 'three';
 import { FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
 import * as xb from 'xrblocks';
-import { AuthVaultService } from './services/auth-vault.js?v=13';
+import { AuthVaultService } from './services/auth-vault.js?v=14';
 import {
   createDefaultProfile,
   normalizeProfile,
   hasHardOfHearingOptions,
   parseTriggerPhrases,
-} from './services/profile-config.js?v=13';
-import { FeedbackEngine } from './services/feedback-engine.js?v=13';
-import { GeminiLiveGuardian } from './services/gemini-live-guardian.js?v=13';
-import { LocalReflexEngine } from './services/local-reflex-engine.js?v=13';
+} from './services/profile-config.js?v=14';
+import { FeedbackEngine } from './services/feedback-engine.js?v=14';
+import { GeminiLiveGuardian } from './services/gemini-live-guardian.js?v=14';
+import { LocalReflexEngine } from './services/local-reflex-engine.js?v=14';
 import {
   OPTICS_MODES,
   detectBrowserDeviceProfile,
@@ -26,7 +26,7 @@ import {
   getEffectiveOpticsMode,
   loadSavedOpticsOverride,
   saveOpticsOverride,
-} from './services/device-profile.js?v=13';
+} from './services/device-profile.js?v=14';
 import {
   VDO_VIEWPORT_POSITIONS,
   parseVdoNinjaInput,
@@ -35,12 +35,12 @@ import {
   clearSavedVdoNinjaLink,
   loadVdoViewportPrefs,
   saveVdoViewportPrefs,
-} from './services/vdo-ninja-camera.js?v=13';
+} from './services/vdo-ninja-camera.js?v=14';
 import {
   VoiceMenuNavigator,
   VOICE_COMMAND_CHEATSHEET,
-} from './services/voice-menu-navigator.js?v=13';
-import { AurallisionSpatialHud } from './xr/aurallision-hud.js?v=13';
+} from './services/voice-menu-navigator.js?v=14';
+import { AurallisionSpatialHud } from './xr/aurallision-hud.js?v=14';
 
 let edgeGlowTimer = null;
 let vdoInputDebounceTimer = null;
@@ -132,7 +132,7 @@ const els = {
   webaiSection: document.getElementById('webai-section'),
   webaiStatusBadge: document.getElementById('webai-status-badge'),
   optWebaiAudio: document.getElementById('opt-webai-audio'),
-  optWebaiVdo: document.getElementById('opt-webai-vdo'),
+  optWebaiVideo: document.getElementById('opt-webai-video'),
   optWebaiFace: document.getElementById('opt-webai-face'),
   cueLabelInput: document.getElementById('cue-label-input'),
   cueModalitySelect: document.getElementById('cue-modality-select'),
@@ -186,11 +186,15 @@ class XRRawCameraSampler extends xb.Script {
 
   update(_time, frame) {
     if (!frame || this._busy) return;
-    if (!guardian?.shouldRun || guardian.isPaused || guardian.hasCam) return;
-    if (!currentProfile?.sensors?.camera) return;
+    const isTrainingLocal = Boolean(localReflex?.isTraining);
+    if (!isTrainingLocal) {
+      if (!guardian?.shouldRun || guardian.isPaused || guardian.hasCam) return;
+      if (!currentProfile?.sensors?.camera) return;
+    }
 
     const now = performance.now();
-    if (now - this._lastCaptureMs < 450) return;
+    const minIntervalMs = isTrainingLocal ? 140 : 450;
+    if (now - this._lastCaptureMs < minIntervalMs) return;
 
     const renderer = xb.core?.renderer;
     if (!renderer?.xr?.isPresenting) return;
@@ -415,8 +419,12 @@ const spatialHud = new AurallisionSpatialHud({
     els.xrKeyboardBridge.value = '';
     els.xrKeyboardBridge.blur();
   },
-  onFocusTextInput: () => {
-    els.xrKeyboardBridge.value = spatialHud.draftText || '';
+  onFocusTextInput: (target = 'ask', initialValue = '') => {
+    els.xrKeyboardBridge.dataset.inputTarget = target;
+    els.xrKeyboardBridge.value =
+      initialValue ||
+      (target === 'train' ? spatialHud.trainDraftLabel : spatialHud.draftText) ||
+      '';
     els.xrKeyboardBridge.focus({ preventScroll: true });
   },
   onEnterXR: () => {
@@ -424,6 +432,13 @@ const spatialHud = new AurallisionSpatialHud({
   },
   onChangeVdoViewport: (nextPrefs) => {
     applyVdoViewportPrefs(nextPrefs);
+  },
+  onTrainLocalModel: ({ kind, label }) => {
+    startLocalModelTraining({ kind, label, tier: 2, fromXr: true });
+  },
+  onCancelTraining: () => {
+    localReflex.cancelActiveTraining();
+    spatialHud.setTrainingHudState(null);
   },
 });
 
@@ -854,8 +869,8 @@ function renderWebAiStatus(st) {
   if (els.optWebaiAudio && st?.prefs) {
     els.optWebaiAudio.checked = st.prefs.enableAudioReflex;
   }
-  if (els.optWebaiVdo && st?.prefs) {
-    els.optWebaiVdo.checked = st.prefs.enableVdoReflex;
+  if (els.optWebaiVideo && st?.prefs) {
+    els.optWebaiVideo.checked = st.prefs.enableFrontVideo;
   }
   if (els.optWebaiFace && st?.prefs) {
     els.optWebaiFace.checked = st.prefs.enableFaceRecognition;
@@ -865,8 +880,8 @@ function renderWebAiStatus(st) {
     const parts = [];
     if (st.audio?.state === 'ready') parts.push('YAMNet');
     else if (st.audio?.state === 'loading') parts.push('YAMNet...');
-    if (st.vdo?.state === 'ready') parts.push('EfficientDet');
-    else if (st.vdo?.state === 'loading') parts.push('EfficientDet...');
+    if (st.video?.state === 'ready') parts.push('FrontVision');
+    else if (st.video?.state === 'loading') parts.push('FrontVision...');
     if (st.face?.state === 'ready') parts.push('FaceID');
     else if (st.face?.state === 'loading') parts.push('FaceID...');
 
@@ -883,8 +898,7 @@ function renderWebAiStatus(st) {
     for (const cue of classes) {
       const chip = document.createElement('span');
       chip.className = 'cue-chip';
-      const modTag =
-        cue.modality === 'video' || cue.modality === 'vdo' ? 'Front Video' : 'Audio';
+      const modTag = cue.modality === 'video' ? 'Front Video' : 'Audio';
       const labelSpan = document.createElement('span');
       labelSpan.textContent = `[${modTag} • T${cue.tier || 2}] ${cue.label}`;
       const delBtn = document.createElement('button');
@@ -1393,50 +1407,87 @@ if (els.optTriggers) {
   });
 }
 
-if (els.optWebaiAudio || els.optWebaiVdo || els.optWebaiFace) {
+if (els.optWebaiAudio || els.optWebaiVideo || els.optWebaiFace) {
   const initPrefs = localReflex.prefs;
   if (els.optWebaiAudio) els.optWebaiAudio.checked = initPrefs.enableAudioReflex;
-  if (els.optWebaiVdo) els.optWebaiVdo.checked = initPrefs.enableVdoReflex;
+  if (els.optWebaiVideo) els.optWebaiVideo.checked = initPrefs.enableFrontVideo;
   if (els.optWebaiFace) els.optWebaiFace.checked = initPrefs.enableFaceRecognition;
 
   const onToggleWebAi = () => {
     localReflex.setPreferences({
       enableAudioReflex: els.optWebaiAudio ? els.optWebaiAudio.checked : true,
-      enableVdoReflex: els.optWebaiVdo ? els.optWebaiVdo.checked : true,
+      enableFrontVideo: els.optWebaiVideo ? els.optWebaiVideo.checked : true,
       enableFaceRecognition: els.optWebaiFace ? els.optWebaiFace.checked : true,
     });
   };
   els.optWebaiAudio?.addEventListener('change', onToggleWebAi);
-  els.optWebaiVdo?.addEventListener('change', onToggleWebAi);
+  els.optWebaiVideo?.addEventListener('change', onToggleWebAi);
   els.optWebaiFace?.addEventListener('change', onToggleWebAi);
 }
 
-if (els.trainFaceBtn) {
-  els.trainFaceBtn.addEventListener('click', async () => {
-    const label = els.faceNameInput?.value?.trim() || '';
-    if (!label) {
-      if (els.facePreviewRow) els.facePreviewRow.hidden = false;
-      if (els.faceTrainStatus) {
-        els.faceTrainStatus.textContent =
-          'Enter the person\'s name first (e.g., "Alex" or "Mom").';
+/**
+ * Unified Local WebAI Trainer (drives BOTH 2D Setup and 3D XR HUD & Menu + Voice training).
+ * Uses strictly Microphone (`audio`) and Front-Facing Camera (`face` / `video`) — never VDO.Ninja.
+ */
+async function startLocalModelTraining({
+  kind = 'face', // 'face' | 'audio' | 'video'
+  label = '',
+  tier = 2,
+  fromXr = false,
+} = {}) {
+  let resolvedLabel = String(label || '').trim();
+  if (!resolvedLabel) {
+    if (!fromXr) {
+      if (kind === 'face') {
+        if (els.facePreviewRow) els.facePreviewRow.hidden = false;
+        if (els.faceTrainStatus) {
+          els.faceTrainStatus.textContent =
+            'Enter the person\'s name first (e.g., "Alex" or "Mom").';
+        }
+        els.faceNameInput?.focus();
+      } else {
+        if (els.webaiTrainStatus) {
+          els.webaiTrainStatus.textContent =
+            'Enter a name for your custom cue first (e.g., "My Doorbell" or "Crosswalk").';
+        }
+        els.cueLabelInput?.focus();
       }
-      els.faceNameInput?.focus();
-      return;
+      return false;
     }
+    // In 3D XR or Voice without a typed name, auto-assign a clean default label so 1-tap XR training works instantly
+    if (kind === 'face') {
+      resolvedLabel = `Person ${(localReflex.trainedFaces?.length || 0) + 1}`;
+    } else if (kind === 'video') {
+      resolvedLabel = `Front Cue ${(localReflex.trainedClasses?.length || 0) + 1}`;
+    } else {
+      resolvedLabel = `Sound ${(localReflex.trainedClasses?.length || 0) + 1}`;
+    }
+  }
 
-    els.trainFaceBtn.disabled = true;
-    if (els.facePreviewRow) els.facePreviewRow.hidden = false;
-    try {
-      if (els.faceTrainStatus) {
-        els.faceTrainStatus.textContent = `Capturing 5s of Front Camera face video for "${label}" — gently turn head left/center/right...`;
-      }
+  if (els.trainFaceBtn) els.trainFaceBtn.disabled = true;
+  if (els.trainCueBtn) els.trainCueBtn.disabled = true;
+  feedback.playEarcon('active');
+
+  try {
+    if (kind === 'face') {
+      if (els.facePreviewRow) els.facePreviewRow.hidden = false;
+      const startMsg = `Look at person — recording 5s Front Camera video for "${resolvedLabel}"...`;
+      if (els.faceTrainStatus) els.faceTrainStatus.textContent = startMsg;
+      spatialHud.setTrainingHudState({
+        active: true,
+        kind: 'face',
+        headline: `ENROLLING "${resolvedLabel.toUpperCase()}"`,
+        detail: 'Keep face in front view (gently turn left / center / right)...',
+        progressRatio: 0.06,
+        previewSource: null,
+      });
 
       const { person } = await localReflex.trainFaceFromVideo({
-        label,
-        tier: 2,
+        label: resolvedLabel,
+        tier,
         durationMs: 5000,
         getFrontDrawable: () => guardian.getFrontCaptureDrawable(),
-        onProgress: ({ collected, faceDetected, previewBitmap }) => {
+        onProgress: ({ collected, faceDetected, previewBitmap, progressRatio }) => {
           if (previewBitmap && els.faceCropCanvas) {
             const ctx = els.faceCropCanvas.getContext('2d');
             if (ctx) {
@@ -1453,76 +1504,145 @@ if (els.trainFaceBtn) {
               previewBitmap.close?.();
             } catch {}
           }
-          if (els.faceTrainStatus) {
-            els.faceTrainStatus.textContent = faceDetected
-              ? `Front camera locked on "${label}" — ${collected} pose embedding(s) captured...`
-              : `Looking for a clear face on front camera... (${collected} captured so far)`;
-          }
+          const msg = faceDetected
+            ? `Face locked (${collected} pose frames captured)...`
+            : `Center face in front view (${collected} captured)...`;
+          if (els.faceTrainStatus) els.faceTrainStatus.textContent = msg;
+          spatialHud.setTrainingHudState({
+            active: true,
+            kind: 'face',
+            headline: `ENROLLING "${resolvedLabel.toUpperCase()}"`,
+            detail: msg,
+            progressRatio: progressRatio || Math.min(0.95, collected / 24),
+            previewSource: els.faceCropCanvas || null,
+          });
         },
       });
 
       if (els.faceNameInput) els.faceNameInput.value = '';
-      if (els.faceTrainStatus) {
-        els.faceTrainStatus.textContent = `Enrolled "${person.label}" via Front Camera (${person.sampleCount} face frames) — syncing f16 weights to Firestore...`;
+      spatialHud.setTrainDraftLabel('');
+      const doneMsg = `Enrolled "${person.label}" (${person.sampleCount} front-cam frames) • Synced to Firestore.`;
+      if (els.faceTrainStatus) els.faceTrainStatus.textContent = doneMsg;
+      spatialHud.setTrainingHudState({
+        active: false,
+        kind: 'face',
+        headline: `ENROLLED "${person.label.toUpperCase()}"`,
+        detail: `${person.sampleCount} front-camera frames • Saved f16 weights to Firestore`,
+        previewSource: els.faceCropCanvas || null,
+        holdMs: 4200,
+      });
+      feedback.playEarcon('active');
+      if (currentProfile.outputs?.spokenAudio) {
+        feedback.speakLocal(`Enrolled face model for ${person.label}.`, {
+          force: false,
+          interrupt: false,
+        });
       }
-    } catch (err) {
-      if (els.faceTrainStatus) {
-        els.faceTrainStatus.textContent = err?.message || 'Could not train face model.';
-      }
-    } finally {
-      els.trainFaceBtn.disabled = false;
+      return true;
     }
+
+    // Audio (Mic) or Front-Camera Video cue
+    const modality = kind === 'video' ? 'video' : 'audio';
+    const startDetail =
+      modality === 'video'
+        ? 'Point front camera at target for 3.5 seconds...'
+        : 'Play the sound near your microphone for 3.5 seconds...';
+    if (els.webaiTrainStatus) {
+      els.webaiTrainStatus.textContent = `${startDetail} ("${resolvedLabel}")`;
+    }
+    spatialHud.setTrainingHudState({
+      active: true,
+      kind: modality,
+      headline: `TRAINING "${resolvedLabel.toUpperCase()}"`,
+      detail: startDetail,
+      progressRatio: 0.08,
+    });
+
+    const { cue } = await localReflex.trainCustomCue({
+      label: resolvedLabel,
+      modality,
+      tier,
+      durationMs: 3500,
+      isGuardianMicActive: Boolean(
+        guardian.shouldRun && guardian.hasMic && !guardian.isPaused
+      ),
+      getFrontDrawable: () => guardian.getFrontCaptureDrawable(),
+      onProgress: (count, progressRatio) => {
+        const msg = `Recording "${resolvedLabel}" (${count} embeddings captured)...`;
+        if (els.webaiTrainStatus) els.webaiTrainStatus.textContent = msg;
+        spatialHud.setTrainingHudState({
+          active: true,
+          kind: modality,
+          headline: `TRAINING "${resolvedLabel.toUpperCase()}"`,
+          detail: msg,
+          progressRatio: progressRatio || Math.min(0.95, count / 16),
+        });
+      },
+    });
+
+    if (els.cueLabelInput) els.cueLabelInput.value = '';
+    spatialHud.setTrainDraftLabel('');
+    const doneDetail = `${cue.sampleCount} ${
+      modality === 'video' ? 'front-cam' : 'audio'
+    } samples • Saved f16 weights to Firestore`;
+    if (els.webaiTrainStatus) {
+      els.webaiTrainStatus.textContent = `Trained "${cue.label}" (${doneDetail}).`;
+    }
+    spatialHud.setTrainingHudState({
+      active: false,
+      kind: modality,
+      headline: `TRAINED "${cue.label.toUpperCase()}"`,
+      detail: doneDetail,
+      holdMs: 4200,
+    });
+    feedback.playEarcon('active');
+    if (currentProfile.outputs?.spokenAudio) {
+      feedback.speakLocal(`Trained ${cue.label}.`, { force: false, interrupt: false });
+    }
+    return true;
+  } catch (err) {
+    const errMsg = err?.message || 'Could not train local model.';
+    if (kind === 'face' && els.faceTrainStatus) {
+      els.faceTrainStatus.textContent = errMsg;
+    } else if (els.webaiTrainStatus) {
+      els.webaiTrainStatus.textContent = errMsg;
+    }
+    spatialHud.setTrainingHudState({
+      active: false,
+      isError: true,
+      kind,
+      headline: 'TRAINING STOPPED',
+      detail: errMsg,
+      holdMs: 4200,
+    });
+    return false;
+  } finally {
+    if (els.trainFaceBtn) els.trainFaceBtn.disabled = false;
+    if (els.trainCueBtn) els.trainCueBtn.disabled = false;
+  }
+}
+
+if (els.trainFaceBtn) {
+  els.trainFaceBtn.addEventListener('click', () => {
+    startLocalModelTraining({
+      kind: 'face',
+      label: els.faceNameInput?.value || '',
+      tier: 2,
+      fromXr: false,
+    });
   });
 }
 
 if (els.trainCueBtn) {
-  els.trainCueBtn.addEventListener('click', async () => {
-    const label = els.cueLabelInput?.value?.trim() || '';
+  els.trainCueBtn.addEventListener('click', () => {
     const modality = els.cueModalitySelect?.value === 'video' ? 'video' : 'audio';
     const tier = Number(els.cueTierSelect?.value) === 3 ? 3 : 2;
-    if (!label) {
-      if (els.webaiTrainStatus) {
-        els.webaiTrainStatus.textContent =
-          'Enter a name for your custom cue first (e.g., "My Doorbell" or "Crosswalk").';
-      }
-      els.cueLabelInput?.focus();
-      return;
-    }
-
-    els.trainCueBtn.disabled = true;
-    try {
-      if (els.webaiTrainStatus) {
-        els.webaiTrainStatus.textContent =
-          modality === 'video'
-            ? `Capturing 3.5s of Front-Facing Camera video for "${label}"...`
-            : `Listening for 3.5s — play "${label}" near your microphone now...`;
-      }
-
-      const { cue } = await localReflex.trainCustomCue({
-        label,
-        modality,
-        tier,
-        durationMs: 3500,
-        isGuardianMicActive: Boolean(guardian.shouldRun && guardian.hasMic && !guardian.isPaused),
-        getFrontDrawable: () => guardian.getFrontCaptureDrawable(),
-        onProgress: (count) => {
-          if (els.webaiTrainStatus) {
-            els.webaiTrainStatus.textContent = `Recording "${label}"... (${count} WebAI embeddings captured)`;
-          }
-        },
-      });
-
-      if (els.cueLabelInput) els.cueLabelInput.value = '';
-      if (els.webaiTrainStatus) {
-        els.webaiTrainStatus.textContent = `Trained "${cue.label}" (${cue.sampleCount} samples) — saving f16 weights to Firestore...`;
-      }
-    } catch (err) {
-      if (els.webaiTrainStatus) {
-        els.webaiTrainStatus.textContent = err?.message || 'Could not train custom cue.';
-      }
-    } finally {
-      els.trainCueBtn.disabled = false;
-    }
+    startLocalModelTraining({
+      kind: modality,
+      label: els.cueLabelInput?.value || '',
+      tier,
+      fromXr: false,
+    });
   });
 }
 
@@ -1715,16 +1835,24 @@ async function toggleQuietShield() {
   );
 }
 
-// Offscreen keyboard bridge -> mirrors keystrokes live into the 3D XR Glimmer input surface
+// Offscreen keyboard bridge -> mirrors keystrokes live into the active 3D XR Glimmer input surface ('ask' or 'train')
 els.xrKeyboardBridge.addEventListener('input', () => {
-  spatialHud.setDraftText(els.xrKeyboardBridge.value);
+  if (els.xrKeyboardBridge.dataset.inputTarget === 'train') {
+    spatialHud.setTrainDraftLabel(els.xrKeyboardBridge.value);
+  } else {
+    spatialHud.setDraftText(els.xrKeyboardBridge.value);
+  }
 });
 
 els.xrKeyboardBridge.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') {
     e.preventDefault();
     const text = els.xrKeyboardBridge.value.trim();
-    if (text) {
+    const target = els.xrKeyboardBridge.dataset.inputTarget || 'ask';
+    if (target === 'train') {
+      spatialHud.setTrainDraftLabel(text);
+      spatialHud.setInputFocused(false);
+    } else if (text) {
       guardian.sendTextPrompt(text);
       els.xrKeyboardBridge.value = '';
       spatialHud.setDraftText('');
@@ -1813,6 +1941,46 @@ function executeVoiceMenuCommand(cmd) {
       spatialHud.setMenuExpanded(true);
       spatialHud.setMenuTab('rear');
       showVoiceToast('Rear Cam Controls');
+      break;
+    case 'tab_train':
+      spatialHud.setMenuExpanded(true);
+      spatialHud.setMenuTab('train');
+      showVoiceToast('Local Trainer Tab');
+      break;
+    case 'train_face':
+      if (cmd.targetLabel) spatialHud.setTrainDraftLabel(cmd.targetLabel);
+      startLocalModelTraining({
+        kind: 'face',
+        label: cmd.targetLabel || spatialHud.trainDraftLabel || '',
+        tier: 2,
+        fromXr: true,
+      });
+      showVoiceToast(cmd.label);
+      break;
+    case 'train_audio':
+      if (cmd.targetLabel) spatialHud.setTrainDraftLabel(cmd.targetLabel);
+      startLocalModelTraining({
+        kind: 'audio',
+        label: cmd.targetLabel || spatialHud.trainDraftLabel || '',
+        tier: 2,
+        fromXr: true,
+      });
+      showVoiceToast(cmd.label);
+      break;
+    case 'train_video':
+      if (cmd.targetLabel) spatialHud.setTrainDraftLabel(cmd.targetLabel);
+      startLocalModelTraining({
+        kind: 'video',
+        label: cmd.targetLabel || spatialHud.trainDraftLabel || '',
+        tier: 2,
+        fromXr: true,
+      });
+      showVoiceToast(cmd.label);
+      break;
+    case 'cancel_training':
+      localReflex.cancelActiveTraining();
+      spatialHud.setTrainingHudState(null);
+      showVoiceToast('Training Cancelled');
       break;
     case 'tab_ask':
       spatialHud.setMenuExpanded(true);

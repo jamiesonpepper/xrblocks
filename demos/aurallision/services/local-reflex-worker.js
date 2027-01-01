@@ -9,12 +9,10 @@
  *    - Local acoustic speech/VAD activity detection
  *    - Extracts 544-dim L2-normalized acoustic + envelope embeddings for custom training
  *
- * 2. Small Rear-VDO Vision Reflex Model (`efficientdet_lite0` int8, ~4.4 MB, cached via Cache API):
- *    - High-rate (~8-12 FPS) rear-camera object & looming time-to-collision tracking on VDO.Ninja
- *      frames (`ImageBitmap` transferred zero-copy from main thread)
- *    - Immediate `direction: 'behind'` reflex alerts when vehicles, bicycles, or people rapidly
- *      approach from behind
- *    - Extracts 544-dim spatial + object descriptor embeddings for custom visual cue training
+ * 2. Small Front-Camera Vision Model (`efficientdet_lite0` int8, ~4.4 MB, cached via Cache API):
+ *    - Extracts 544-dim spatial + object descriptor embeddings strictly from Front-Facing Camera
+ *      frames (`ImageBitmap` transferred zero-copy from main thread) for custom visual cue training
+ *      and sub-50ms front-camera cue recognition (never uses VDO.Ninja).
  *
  * 3. Custom Trainable Dense Classifier Head (`[K, 544]`, `f16` / `f32`) with WebGPU Compute Shader
  *    & CPU Fallback (following Modern Web Guidance `custom-ml-model-inference`):
@@ -409,7 +407,7 @@ async function ensureObjectDetector() {
     objectDetectorPromise = (async () => {
       self.postMessage({
         type: 'model_status',
-        pipeline: 'vdo',
+        pipeline: 'video',
         state: 'loading',
         detail: 'Loading EfficientDet-Lite0 (4.4 MB)...',
       });
@@ -452,18 +450,18 @@ async function ensureObjectDetector() {
 
       self.postMessage({
         type: 'model_status',
-        pipeline: 'vdo',
+        pipeline: 'video',
         state: 'ready',
         fromCache: modelData.fromCache,
         delegate: delegateUsed,
-        detail: `EfficientDet Ready (${delegateUsed}, ${modelData.fromCache ? 'Cached' : '4.4 MB'})`,
+        detail: `FrontVision Ready (${delegateUsed}, ${modelData.fromCache ? 'Cached' : '4.4 MB'})`,
       });
       return detector;
     })().catch((err) => {
       objectDetectorPromise = null;
       self.postMessage({
         type: 'model_status',
-        pipeline: 'vdo',
+        pipeline: 'video',
         state: 'error',
         detail: err?.message || 'EfficientDet load failed',
       });
@@ -1027,18 +1025,16 @@ async function processAudioWindow(windowCopy, options) {
   }
 }
 
-function isVisualModality(mod) {
-  return mod === 'video' || mod === 'vdo';
-}
+// ---------- Front-Camera Custom Video Cue Training & Inference Step (Never VDO.Ninja) ----------
 
-// ---------- Front-Camera Custom Video Cue Training & Inference Step ----------
-
-async function processFrontVideoBitmap(bitmap, timestampMs) {
+async function processFrontVideoBitmap(bitmap) {
   const startMs = performance.now();
   try {
     const isTrainingVisual =
-      activeTrainingSession && isVisualModality(activeTrainingSession.modality);
-    const hasCustomVisual = customModel.classes.some((c) => isVisualModality(c.modality));
+      activeTrainingSession && activeTrainingSession.modality === 'video';
+    const hasCustomVisual =
+      runtimeOpts.enableFrontVideo &&
+      customModel.classes.some((c) => c.modality === 'video');
     if (!isTrainingVisual && !hasCustomVisual) return;
 
     const detector = await ensureObjectDetector();
@@ -1074,7 +1070,7 @@ async function processFrontVideoBitmap(bitmap, timestampMs) {
       const scores = await runCustomHead(visualEmbedding);
       for (let k = 0; k < customModel.classes.length; k++) {
         const cls = customModel.classes[k];
-        if (!isVisualModality(cls.modality)) continue;
+        if (cls.modality !== 'video') continue;
         const prob = scores[k];
         const thresh = Number(cls.threshold || 0.78);
         const streak = prob >= thresh ? (customCueStreaks.get(cls.id) || 0) + 1 : 0;
@@ -1090,104 +1086,6 @@ async function processFrontVideoBitmap(bitmap, timestampMs) {
               direction: 'front',
               headline: `${cls.label.toUpperCase()} (AHEAD)`,
               detail: `Local WebAI matched your trained front-camera cue (${Math.round(prob * 100)}%, ${inferMs}ms).`,
-            },
-          });
-        }
-      }
-    }
-  } finally {
-    try {
-      bitmap.close?.();
-    } catch {}
-  }
-}
-
-// ---------- Rear-VDO Built-In Looming Hazard Reflex Step (Zero Training on VDO) ----------
-
-async function processVdoBitmap(bitmap, timestampMs, options) {
-  const startMs = performance.now();
-  try {
-    if (!options?.enableBuiltinVdo) return;
-
-    const detector = await ensureObjectDetector();
-    const bw = bitmap.width || 320;
-    const bh = bitmap.height || 180;
-    const result = detector.detect(bitmap);
-    const detections = result?.detections || [];
-    const inferMs = Math.max(1, Math.round(performance.now() - startMs));
-
-    // Looming / time-to-collision tracking per hazard class behind the user
-    const nowMs = timestampMs || Date.now();
-    const seenThisFrame = new Set();
-
-    for (const det of detections) {
-      const cat = det.categories?.[0];
-      const bb = det.boundingBox;
-      if (!cat || !bb) continue;
-      const name = String(cat.categoryName || '').toLowerCase();
-      const isVehicle = REAR_VEHICLE_CLASSES.has(name);
-      const isPerson = name === 'person' || name === 'dog';
-      if (!isVehicle && !isPerson) continue;
-
-      const area = Math.max(0, (bb.width * bb.height) / Math.max(1, bw * bh));
-      const cx = (bb.originX + bb.width / 2) / Math.max(1, bw);
-      const clockSector =
-        cx < 0.34 ? 'behind-left (7 o\'clock)' : cx > 0.66 ? 'behind-right (5 o\'clock)' : 'directly behind (6 o\'clock)';
-
-      // Keep largest bounding box per class
-      const prev = rearTrackState.get(name);
-      if (seenThisFrame.has(name) && prev && prev.lastArea >= area) continue;
-      seenThisFrame.add(name);
-
-      let loomingRate = 0;
-      let approachStreak = 0;
-      if (prev && nowMs > prev.lastMs && nowMs - prev.lastMs < 1800) {
-        const dtSec = Math.max(0.05, (nowMs - prev.lastMs) / 1000);
-        loomingRate = (area - prev.lastArea) / dtSec;
-        approachStreak = loomingRate > 0.035 ? prev.streak + 1 : 0;
-      }
-
-      rearTrackState.set(name, {
-        lastArea: area,
-        lastMs: nowMs,
-        streak: approachStreak,
-      });
-
-      if (isVehicle) {
-        const criticalVehicle =
-          area >= 0.14 || (area >= 0.045 && loomingRate >= 0.075 && approachStreak >= 1);
-        if (criticalVehicle && canFireAlert(`vdo:${name}`, 5500)) {
-          const labelUpper = name.toUpperCase();
-          self.postMessage({
-            type: 'reflex_alert',
-            source: 'vdo_looming',
-            inferMs,
-            boostGeminiFps: true,
-            alert: {
-              tier: 3,
-              category: 'vehicle',
-              direction: 'behind',
-              headline: `${labelUpper} APPROACHING BEHIND`,
-              detail: `Detected ${clockSector} via local VDO WebAI (${inferMs}ms).`,
-            },
-          });
-        }
-      } else if (isPerson) {
-        const closeApproachingPerson =
-          area >= 0.38 || (area >= 0.18 && loomingRate >= 0.065 && approachStreak >= 2);
-        if (closeApproachingPerson && canFireAlert(`vdo:${name}`, 7500)) {
-          const labelUpper = name === 'dog' ? 'DOG' : 'PERSON';
-          self.postMessage({
-            type: 'reflex_alert',
-            source: 'vdo_looming',
-            inferMs,
-            boostGeminiFps: true,
-            alert: {
-              tier: 2,
-              category: 'obstacle',
-              direction: 'behind',
-              headline: `${labelUpper} APPROACHING BEHIND`,
-              detail: `Moving closer ${clockSector} (${inferMs}ms local VDO reflex).`,
             },
           });
         }
@@ -1239,7 +1137,10 @@ function hydrateCustomModel(payload) {
     }
   }
   const K = Math.min(16, classes.length);
-  classes = classes.slice(0, K);
+  // Migrate any legacy 'vdo' modality tag to 'video' (front camera)
+  classes = classes.slice(0, K).map((c) =>
+    c.modality === 'vdo' ? { ...c, modality: 'video', direction: 'front' } : c
+  );
 
   const wBytes = base64ToBytes(payload.weightsBase64 || '');
   const bBytes = base64ToBytes(payload.biasBase64 || '');
@@ -1283,9 +1184,10 @@ function finalizeActiveTraining() {
     self.postMessage({
       type: 'training_error',
       id: session.id,
-      message: isVisualModality(session.modality)
-        ? 'No front-facing camera video frames were captured. Allow camera permission and keep the target in front view.'
-        : 'No audio frames exceeded background silence. Make sure the sound is playing near your microphone.',
+      message:
+        session.modality === 'video'
+          ? 'No front-facing camera video frames were captured. Allow camera permission and keep the target in front view.'
+          : 'No audio frames exceeded background silence. Make sure the sound is playing near your microphone.',
     });
     return;
   }
@@ -1321,9 +1223,9 @@ function finalizeActiveTraining() {
         ? customModel.classes[existingIdx].id
         : `cue_${Date.now().toString(36)}`,
     label: session.label.slice(0, 48),
-    modality: isVisualModality(session.modality) ? 'video' : 'audio',
+    modality: session.modality === 'video' ? 'video' : 'audio',
     tier: session.tier || 2,
-    direction: isVisualModality(session.modality) ? 'front' : 'around',
+    direction: session.modality === 'video' ? 'front' : 'around',
     sampleCount: session.samples.length,
     threshold: 0.78,
   };
@@ -1678,7 +1580,10 @@ function hydrateFaceModel(payload) {
     }
   }
   const K = Math.min(16, classes.length);
-  classes = classes.slice(0, K);
+  // Migrate any legacy 'vdo' modality tag to 'video' (front camera)
+  classes = classes.slice(0, K).map((c) =>
+    c.modality === 'vdo' ? { ...c, modality: 'video', direction: 'front' } : c
+  );
 
   const wBytes = base64ToBytes(payload.weightsBase64 || '');
   const bBytes = base64ToBytes(payload.biasBase64 || '');
@@ -1968,7 +1873,7 @@ function removeFaceById(faceId) {
 
 let runtimeOpts = {
   enableBuiltinAudio: true,
-  enableBuiltinVdo: true,
+  enableFrontVideo: true,
   enableFaceRecognition: true,
 };
 
@@ -1980,8 +1885,8 @@ self.addEventListener('message', (ev) => {
       if (typeof data.enableBuiltinAudio === 'boolean') {
         runtimeOpts.enableBuiltinAudio = data.enableBuiltinAudio;
       }
-      if (typeof data.enableBuiltinVdo === 'boolean') {
-        runtimeOpts.enableBuiltinVdo = data.enableBuiltinVdo;
+      if (typeof data.enableFrontVideo === 'boolean') {
+        runtimeOpts.enableFrontVideo = data.enableFrontVideo;
       }
       if (typeof data.enableFaceRecognition === 'boolean') {
         runtimeOpts.enableFaceRecognition = data.enableFaceRecognition;
@@ -1989,7 +1894,7 @@ self.addEventListener('message', (ev) => {
       if (data.warmupAudio) {
         workerQueue = workerQueue.then(() => ensureAudioClassifier().catch(() => {}));
       }
-      if (data.warmupVdo) {
+      if (data.warmupVideo) {
         workerQueue = workerQueue.then(() => ensureObjectDetector().catch(() => {}));
       }
       if (data.warmupFace) {
@@ -2052,9 +1957,8 @@ self.addEventListener('message', (ev) => {
     case 'front_video_frame': {
       const bitmap = data.bitmap;
       if (!bitmap) return;
-      const ts = data.timestampMs || Date.now();
       workerQueue = workerQueue.then(() =>
-        processFrontVideoBitmap(bitmap, ts).catch(() => {})
+        processFrontVideoBitmap(bitmap).catch(() => {})
       );
       break;
     }
@@ -2084,7 +1988,7 @@ self.addEventListener('message', (ev) => {
     }
 
     case 'start_training': {
-      const mod = data.modality === 'video' || data.modality === 'vdo' ? 'video' : 'audio';
+      const mod = data.modality === 'video' ? 'video' : 'audio';
       activeTrainingSession = {
         id: data.id || `tr_${Date.now()}`,
         label: String(data.label || 'Custom Cue').trim().slice(0, 48),
@@ -2140,17 +2044,6 @@ self.addEventListener('message', (ev) => {
           processAudioWindow(windowCopy, optsSnap).catch(() => {})
         );
       }
-      break;
-    }
-
-    case 'vdo_frame': {
-      const bitmap = data.bitmap;
-      if (!bitmap) return;
-      const ts = data.timestampMs || Date.now();
-      const optsSnap = { ...runtimeOpts };
-      workerQueue = workerQueue.then(() =>
-        processVdoBitmap(bitmap, ts, optsSnap).catch(() => {})
-      );
       break;
     }
 

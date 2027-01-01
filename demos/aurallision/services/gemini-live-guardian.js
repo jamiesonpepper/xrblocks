@@ -168,9 +168,6 @@ export class GeminiLiveGuardian {
     this._emit('vdo_status', st);
 
     if (this.hasVdoCam && !prevStreaming && this.shouldRun) {
-      if (this.localReflex) {
-        this.localReflex.startVdoLoop(() => this.vdoService.getCaptureDrawable());
-      }
       if (!this.frameTimer) {
         this._scheduleNextFrame();
       }
@@ -186,7 +183,6 @@ export class GeminiLiveGuardian {
         });
       }
     } else if (!this.hasVdoCam && prevStreaming && this.shouldRun) {
-      this.localReflex?.stopVdoLoop();
       this._emit('status', {
         status: this.status,
         detail: st.detail || 'Rear VDO.Ninja camera disconnected',
@@ -271,17 +267,14 @@ export class GeminiLiveGuardian {
       return false;
     }
 
-    // Start local WebAI audio, rear-VDO & FaceID pipelines immediately (works even before/without cloud socket!)
+    // Start local WebAI audio, front-video & FaceID pipelines (strictly Mic + Front Camera; never VDO)
     if (this.localReflex) {
       this.localReflex.setPaused(false);
       this.localReflex.warmup({
         audio: Boolean(this.hasMic),
-        vdo: Boolean(vdoConnectRequested),
+        video: true,
         face: true,
       });
-      if (vdoConnectRequested) {
-        this.localReflex.startVdoLoop(() => this.vdoService.getCaptureDrawable());
-      }
       this.localReflex.startFrontVideoLoop(() => this.getFrontCaptureDrawable());
       this.localReflex.startFaceLoop({
         getFrontDrawable: () => this.getFrontCaptureDrawable(),
@@ -1185,16 +1178,12 @@ export class GeminiLiveGuardian {
     const cleaned = String(rawLink || '').trim();
     this.vdoNinjaLink = cleaned;
     if (!cleaned) {
-      this.localReflex?.stopVdoLoop();
       await this.vdoService.disconnect();
       return false;
     }
     const ok = await this.vdoService.ensureConnected(cleaned);
     if (this.shouldRun) {
       this.runtimeContext.hasVdoRearCam = true;
-      if (this.localReflex) {
-        this.localReflex.startVdoLoop(() => this.vdoService.getCaptureDrawable());
-      }
       if (!this.frameTimer) {
         this._scheduleNextFrame();
       }
@@ -1245,7 +1234,6 @@ export class GeminiLiveGuardian {
       this.captureAudioCtx = null;
     }
 
-    this.localReflex?.stopVdoLoop();
     this.localReflex?.stopFrontVideoLoop();
     this.localReflex?.stopFaceLoop();
     if (!keepVdo) {

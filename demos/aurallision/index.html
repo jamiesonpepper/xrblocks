@@ -10,7 +10,7 @@
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
     <meta http-equiv="Pragma" content="no-cache" />
     <meta http-equiv="Expires" content="0" />
-    <link rel="stylesheet" href="styles.css?v=13" />
+    <link rel="stylesheet" href="styles.css?v=14" />
     <script>
       window.litDisableBundleWarning = true;
     </script>
@@ -521,7 +521,7 @@
         >
           <details class="compact-details">
             <summary class="details-summary-flex">
-              <span id="webai-heading">4. Local WebAI Reflexes &amp; Video Face Recognition</span>
+              <span id="webai-heading">4. Local WebAI Trainer (Front Camera &amp; Mic)</span>
               <span id="webai-status-badge" class="device-badge" role="status">
                 WebAI Standby
               </span>
@@ -533,12 +533,12 @@
                 Local Audio (YAMNet)
               </label>
               <label class="toggle-item">
-                <input id="opt-webai-vdo" type="checkbox" checked />
-                Rear-VDO Reflex
+                <input id="opt-webai-video" type="checkbox" checked />
+                Front-Cam Video Cues
               </label>
               <label class="toggle-item">
                 <input id="opt-webai-face" type="checkbox" checked />
-                Local Face Recognition
+                Front-Cam FaceID
               </label>
             </div>
 
@@ -566,7 +566,7 @@
             </div>
 
             <p id="webai-train-status" class="hint-text" role="status" aria-live="polite">
-              Models cache on-device for sub-50ms alerts; trained f16 weights sync privately to your Firestore vault.
+              Trains exclusively via Microphone &amp; Front-Facing Camera (also available live inside the 3D XR Menu → Train tab); f16 weights sync to Firestore.
             </p>
 
             <div
@@ -629,6 +629,6 @@
       </div>
     </div>
 
-    <script type="module" src="main.js?v=13"></script>
+    <script type="module" src="main.js?v=14"></script>
   </body>
 </html>
