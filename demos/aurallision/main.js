@@ -10,16 +10,16 @@ import { GoogleGenAI } from '@google/genai';
 import * as THREE from 'three';
 import { FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
 import * as xb from 'xrblocks';
-import { AuthVaultService } from './services/auth-vault.js?v=18';
+import { AuthVaultService } from './services/auth-vault.js?v=19';
 import {
   createDefaultProfile,
   normalizeProfile,
   hasHardOfHearingOptions,
   parseTriggerPhrases,
-} from './services/profile-config.js?v=18';
-import { FeedbackEngine } from './services/feedback-engine.js?v=18';
-import { GeminiLiveGuardian } from './services/gemini-live-guardian.js?v=18';
-import { LocalReflexEngine } from './services/local-reflex-engine.js?v=18';
+} from './services/profile-config.js?v=19';
+import { FeedbackEngine } from './services/feedback-engine.js?v=19';
+import { GeminiLiveGuardian } from './services/gemini-live-guardian.js?v=19';
+import { LocalReflexEngine } from './services/local-reflex-engine.js?v=19';
 import {
   OPTICS_MODES,
   detectBrowserDeviceProfile,
@@ -27,7 +27,7 @@ import {
   getEffectiveOpticsMode,
   loadSavedOpticsOverride,
   saveOpticsOverride,
-} from './services/device-profile.js?v=18';
+} from './services/device-profile.js?v=19';
 import {
   VDO_VIEWPORT_POSITIONS,
   parseVdoNinjaInput,
@@ -36,12 +36,12 @@ import {
   clearSavedVdoNinjaLink,
   loadVdoViewportPrefs,
   saveVdoViewportPrefs,
-} from './services/vdo-ninja-camera.js?v=18';
+} from './services/vdo-ninja-camera.js?v=19';
 import {
   VoiceMenuNavigator,
   VOICE_COMMAND_CHEATSHEET,
-} from './services/voice-menu-navigator.js?v=18';
-import { AurallisionSpatialHud } from './xr/aurallision-hud.js?v=18';
+} from './services/voice-menu-navigator.js?v=19';
+import { AurallisionSpatialHud } from './xr/aurallision-hud.js?v=19';
 
 // Self-heal if a browser initially loaded a pre-fix cached index.html from disk cache:
 // strip any legacy rear-cam training elements immediately and refresh the cached HTML once.
@@ -62,8 +62,8 @@ if (typeof document !== 'undefined') {
     });
   if (foundStaleTrainingDom && typeof window !== 'undefined') {
     try {
-      if (sessionStorage.getItem('aurallision_html_revalidated') !== 'v18') {
-        sessionStorage.setItem('aurallision_html_revalidated', 'v18');
+      if (sessionStorage.getItem('aurallision_html_revalidated') !== 'v19') {
+        sessionStorage.setItem('aurallision_html_revalidated', 'v19');
         fetch(window.location.pathname, { cache: 'reload' })
           .then(() => window.location.reload())
           .catch(() => {});
@@ -80,6 +80,7 @@ let activeDictationGeneration = 0;
 let cancelActiveAudioDictation = null;
 let armedSetupClearScope = null;
 let armedSetupClearTimer = null;
+let suppressBridgeBlur = false;
 let xrInitialized = false;
 let xrInitPromise = null;
 let currentProfile = createDefaultProfile(['deaf_hoh']);
@@ -134,6 +135,7 @@ const els = {
   voiceNavBadge: document.getElementById('voice-nav-badge'),
   vdoStatusText: document.getElementById('vdo-status-text'),
   vaultDetails: document.getElementById('vault-details'),
+  xrKeyboardForm: document.getElementById('xr-keyboard-form'),
   xrKeyboardBridge: document.getElementById('xr-keyboard-bridge'),
   unauthPanel: document.getElementById('unauth-panel'),
   authPanel: document.getElementById('auth-panel'),
@@ -471,13 +473,28 @@ const spatialHud = new AurallisionSpatialHud({
   },
   onFocusTextInput: (target = 'ask', initialValue = undefined) => {
     els.xrKeyboardBridge.dataset.inputTarget = target;
-    els.xrKeyboardBridge.value =
+    const val =
       typeof initialValue === 'string'
         ? initialValue
         : (target === 'train' ? spatialHud.trainDraftLabel : spatialHud.draftText) || '';
-    if (!xb.core?.renderer?.xr?.isPresenting) {
-      els.xrKeyboardBridge.focus({ preventScroll: true });
+    els.xrKeyboardBridge.value = val;
+    // Blur-then-focus synchronously inside the trusted click / WebXR 'select' event so the
+    // browser always summons the native OS Virtual Keyboard (Meta Horizon OS, Android XR, iOS, Android, Desktop).
+    suppressBridgeBlur = true;
+    if (document.activeElement === els.xrKeyboardBridge) {
+      els.xrKeyboardBridge.blur();
     }
+    suppressBridgeBlur = false;
+    els.xrKeyboardBridge.focus({ preventScroll: true });
+    try {
+      const len = val.length;
+      els.xrKeyboardBridge.setSelectionRange(len, len);
+    } catch {}
+  },
+  onBlurTextInput: () => {
+    suppressBridgeBlur = true;
+    els.xrKeyboardBridge.blur();
+    suppressBridgeBlur = false;
   },
   onEnterXR: () => {
     requestImmersiveXRWithGesture();
@@ -843,14 +860,33 @@ async function initXRBlocks() {
       // Sync WebXR session lifecycle & inspect session.environmentBlendMode (`additive` vs `alpha-blend`)
       const xrManager = xb.core?.renderer?.xr;
       if (xrManager) {
+        let activeSessionSelectHandler = null;
+        let boundSession = null;
         xrManager.addEventListener('sessionstart', () => {
           const session = xrManager.getSession();
+          boundSession = session;
+          if (session && typeof session.addEventListener === 'function') {
+            activeSessionSelectHandler = (xrEv) => {
+              const refSpace = xrManager.getReferenceSpace?.() || null;
+              spatialHud.onNativeXRSelect(xrEv, refSpace);
+            };
+            session.addEventListener('select', activeSessionSelectHandler);
+            spatialHud.setNativeXRSelectAttached(true);
+          }
           deviceProfile = resolveSessionDeviceProfile(deviceProfile, session);
           feedback.setXRSession(session);
           applyDeviceOpticsState();
           spatialHud.setActiveVisible(true);
         });
         xrManager.addEventListener('sessionend', () => {
+          if (boundSession && activeSessionSelectHandler) {
+            try {
+              boundSession.removeEventListener('select', activeSessionSelectHandler);
+            } catch {}
+          }
+          boundSession = null;
+          activeSessionSelectHandler = null;
+          spatialHud.setNativeXRSelectAttached(false);
           xrRawCameraSampler.hasValidFrame = false;
           guardian.notifyXRCameraAvailability(false);
           feedback.setXRSession(null);
@@ -2047,12 +2083,12 @@ async function toggleXrTrainNameDictation() {
       feedback.triggerHaptics('tier2');
       showVoiceToast(`Name: "${cleanName}"`);
       const nextHint =
-        spatialHud.keyboardOpen && spatialHud.pendingTrainKind
+        spatialHud.namePromptOpen && spatialHud.pendingTrainKind
           ? `Name set to ${cleanName}. Select Start to begin training.`
           : `Name set to ${cleanName}.`;
       announceMenuGuidance(nextHint, {
         caption: `✓ Name: "${cleanName}"${
-          spatialHud.keyboardOpen && spatialHud.pendingTrainKind
+          spatialHud.namePromptOpen && spatialHud.pendingTrainKind
             ? ' — Tap Start to record'
             : ''
         }`,
@@ -2613,7 +2649,33 @@ async function toggleQuietShield() {
   );
 }
 
-// Offscreen keyboard bridge -> mirrors keystrokes live into the active 3D XR Glimmer input surface ('ask' or 'train')
+// Native OS Virtual Keyboard bridge -> mirrors OS keyboard input live into the active 3D HUD field ('ask' or 'train')
+function submitOsKeyboardBridgeInput() {
+  const text = els.xrKeyboardBridge.value.trim();
+  const target = els.xrKeyboardBridge.dataset.inputTarget || 'ask';
+  if (target === 'train') {
+    spatialHud.setTrainDraftLabel(text);
+    if (spatialHud.namePromptOpen) {
+      spatialHud.confirmNamePrompt();
+    } else {
+      spatialHud.setInputFocused(false);
+    }
+  } else if (text) {
+    guardian.sendTextPrompt(text);
+    els.xrKeyboardBridge.value = '';
+    spatialHud.setDraftText('');
+    spatialHud.setMenuExpanded(false);
+  }
+  suppressBridgeBlur = true;
+  els.xrKeyboardBridge.blur();
+  suppressBridgeBlur = false;
+}
+
+els.xrKeyboardForm?.addEventListener('submit', (e) => {
+  e.preventDefault();
+  submitOsKeyboardBridgeInput();
+});
+
 els.xrKeyboardBridge.addEventListener('input', () => {
   if (els.xrKeyboardBridge.dataset.inputTarget === 'train') {
     spatialHud.setTrainDraftLabel(els.xrKeyboardBridge.value);
@@ -2625,40 +2687,28 @@ els.xrKeyboardBridge.addEventListener('input', () => {
 els.xrKeyboardBridge.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') {
     e.preventDefault();
-    const text = els.xrKeyboardBridge.value.trim();
-    const target = els.xrKeyboardBridge.dataset.inputTarget || 'ask';
-    if (target === 'train') {
-      spatialHud.setTrainDraftLabel(text);
-      if (spatialHud.keyboardOpen) {
-        spatialHud.confirmNamePrompt();
-      } else {
-        spatialHud.setInputFocused(false);
-      }
-    } else if (text) {
-      guardian.sendTextPrompt(text);
-      els.xrKeyboardBridge.value = '';
-      spatialHud.setDraftText('');
-      spatialHud.setMenuExpanded(false);
-    }
-    els.xrKeyboardBridge.blur();
+    submitOsKeyboardBridgeInput();
   } else if (e.key === 'Escape') {
     e.preventDefault();
-    if (spatialHud.keyboardOpen) {
+    if (spatialHud.namePromptOpen) {
       spatialHud.closeNamePrompt();
     } else {
       spatialHud.setInputFocused(false);
     }
+    suppressBridgeBlur = true;
     els.xrKeyboardBridge.blur();
+    suppressBridgeBlur = false;
   }
 });
 
 els.xrKeyboardBridge.addEventListener('blur', () => {
-  if (!spatialHud.keyboardOpen) {
+  if (suppressBridgeBlur) return;
+  if (!spatialHud.namePromptOpen) {
     spatialHud.setInputFocused(false);
   }
 });
 
-// Keyboard shortcuts for desktop & assistive keyboards
+// Keyboard shortcuts for desktop & assistive keyboards (ignored whenever an OS text input is focused)
 window.addEventListener('keydown', (e) => {
   if (
     document.activeElement &&
@@ -2666,41 +2716,12 @@ window.addEventListener('keydown', (e) => {
   ) {
     return;
   }
-  if (spatialHud.keyboardOpen) {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      spatialHud.closeNamePrompt();
-      return;
-    }
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      spatialHud.confirmNamePrompt();
-      return;
-    }
-    if (e.key === 'Backspace') {
-      e.preventDefault();
-      const next = spatialHud.trainDraftLabel.slice(0, -1);
-      spatialHud.setTrainDraftLabel(next);
-      return;
-    }
-    if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
-      e.preventDefault();
-      if (e.key === ' ') {
-        if (spatialHud.trainDraftLabel && !spatialHud.trainDraftLabel.endsWith(' ')) {
-          spatialHud.setTrainDraftLabel(`${spatialHud.trainDraftLabel} `.slice(0, 48));
-        }
-      } else if (/^[\p{L}\p{N}'-]$/u.test(e.key)) {
-        spatialHud._appendKeyboardChar(e.key);
-      }
-      return;
-    }
-  }
   if (e.key === 'Escape' || e.key === ' ') {
     feedback.flushAudio();
     clearEdgeGlows();
     spatialHud.dismissAlert();
     if (e.key === 'Escape') {
-      if (spatialHud.keyboardOpen) {
+      if (spatialHud.namePromptOpen) {
         spatialHud.closeNamePrompt();
       }
       if (spatialHud.managerOpen) {
@@ -2829,25 +2850,20 @@ function executeVoiceMenuCommand(cmd) {
       clearTrainedWeightsByScope('all');
       break;
     case 'dictate_train_name':
-      if (!spatialHud.showTrainerPanel && !spatialHud.keyboardOpen) {
+      if (!spatialHud.showTrainerPanel && !spatialHud.namePromptOpen) {
         spatialHud.setTrainerPanelOpen(true);
       }
       toggleXrTrainNameDictation();
       break;
-    case 'kb_confirm':
+    case 'prompt_confirm':
       spatialHud.confirmNamePrompt();
       break;
-    case 'kb_cancel':
+    case 'prompt_cancel':
       spatialHud.closeNamePrompt();
       break;
-    case 'kb_backspace': {
-      const trimmed = spatialHud.trainDraftLabel.slice(0, -1);
-      spatialHud.setTrainDraftLabel(trimmed);
-      showVoiceToast('Backspace');
-      break;
-    }
-    case 'kb_clear':
+    case 'prompt_clear':
       spatialHud.setTrainDraftLabel('');
+      if (els.xrKeyboardBridge) els.xrKeyboardBridge.value = '';
       showVoiceToast('Name Cleared');
       break;
     case 'train_face':
@@ -3073,7 +3089,7 @@ function executeVoiceMenuCommand(cmd) {
 const voiceNav = new VoiceMenuNavigator({
   getContext: () => ({
     hudActive: Boolean(spatialHud.hudRoot?.visible),
-    keyboardOpen: Boolean(spatialHud.keyboardOpen),
+    namePromptOpen: Boolean(spatialHud.namePromptOpen),
     managerOpen: Boolean(spatialHud.managerOpen),
     menuExpanded: Boolean(spatialHud.menuExpanded),
     trainerOpen: Boolean(spatialHud.showTrainerPanel),

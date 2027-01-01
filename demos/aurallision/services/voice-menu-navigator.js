@@ -330,21 +330,18 @@ export function matchVoiceMenuCommand(rawTranscript, context = {}) {
     return { id: 'enter_xr', label: 'Enter XR Mode' };
   }
 
-  // 7. Voice D-Pad / Cursor Traversal ("Next", "Previous", "Select") & 3D Keyboard Prompt Actions
-  if (context.keyboardOpen) {
+  // 7. Voice D-Pad / Cursor Traversal ("Next", "Previous", "Select") & Name Prompt Actions
+  if (context.namePromptOpen) {
     if (/\b(?:start\s+train(?:ing)?|confirm\s+name|save\s+name|submit\s+name)\b/i.test(lower) || lower === 'done' || lower === 'start') {
-      return { id: 'kb_confirm', label: 'Confirm Name' };
-    }
-    if (/\b(?:backspace|delete\s+(?:letter|character))\b/i.test(lower)) {
-      return { id: 'kb_backspace', label: 'Backspace' };
+      return { id: 'prompt_confirm', label: 'Confirm Name' };
     }
     if (/\b(?:clear\s+name|clear\s+text)\b/i.test(lower) || lower === 'clear') {
-      return { id: 'kb_clear', label: 'Clear Name' };
+      return { id: 'prompt_clear', label: 'Clear Name' };
     }
   }
 
   const navSurfaceOpen = Boolean(
-    context.keyboardOpen ||
+    context.namePromptOpen ||
       context.managerOpen ||
       context.menuExpanded ||
       context.trainerOpen ||
@@ -365,8 +362,8 @@ export function matchVoiceMenuCommand(rawTranscript, context = {}) {
       return { id: 'cursor_select', label: 'Select Focused Option' };
     }
     if (navSurfaceOpen && (lower === 'close' || lower === 'cancel')) {
-      if (context.keyboardOpen) {
-        return { id: 'kb_cancel', label: 'Close Name Prompt' };
+      if (context.namePromptOpen) {
+        return { id: 'prompt_cancel', label: 'Cancel Name Prompt' };
       }
       if (context.managerOpen) {
         return { id: 'close_model_manager', label: 'Close Models Manager' };

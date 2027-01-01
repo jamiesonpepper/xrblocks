@@ -10,7 +10,7 @@
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
     <meta http-equiv="Pragma" content="no-cache" />
     <meta http-equiv="Expires" content="0" />
-    <link rel="stylesheet" href="styles.css?v=18" />
+    <link rel="stylesheet" href="styles.css?v=19" />
     <script>
       window.litDisableBundleWarning = true;
     </script>
@@ -164,14 +164,22 @@
     <div id="sr-urgent" class="sr-only" aria-live="assertive" aria-atomic="true"></div>
     <div id="sr-polite" class="sr-only" aria-live="polite" aria-atomic="true"></div>
 
-    <!-- Offscreen Keyboard Bridge (captures physical/mobile keyboard input for the 3D XR Ask/Speak field; zero visible 2D UI) -->
-    <input
-      id="xr-keyboard-bridge"
-      type="text"
-      class="xr-keyboard-bridge"
-      autocomplete="off"
-      aria-label="Type to Ask Aurallision, enter training name, or Speak Aloud in 3D menu"
-    />
+    <!-- Native OS Virtual Keyboard Input Bridge (summons Meta Horizon OS / Android XR / iOS / Android / Desktop system keyboard) -->
+    <form id="xr-keyboard-form" class="xr-keyboard-form" autocomplete="off">
+      <input
+        id="xr-keyboard-bridge"
+        type="text"
+        class="xr-keyboard-bridge"
+        inputmode="text"
+        enterkeyhint="done"
+        autocapitalize="words"
+        autocomplete="off"
+        autocorrect="off"
+        spellcheck="false"
+        maxlength="48"
+        aria-label="Type to Ask Aurallision, enter training name, or Speak Aloud in 3D menu"
+      />
+    </form>
 
     <!-- Accessible Onboarding, Google Auth, Firestore Key Vault & Profile Modal (Jetpack Glimmer) -->
     <div
@@ -669,6 +677,6 @@
       </div>
     </div>
 
-    <script type="module" src="main.js?v=18"></script>
+    <script type="module" src="main.js?v=19"></script>
   </body>
 </html>

@@ -260,6 +260,7 @@ export class AurallisionSpatialHud extends xb.Script {
     onAskText,
     onSpeakAloud,
     onFocusTextInput,
+    onBlurTextInput,
     onEnterXR,
     onChangeVdoViewport,
     onTrainLocalModel,
@@ -283,6 +284,7 @@ export class AurallisionSpatialHud extends xb.Script {
     this.onAskText = onAskText || (() => {});
     this.onSpeakAloud = onSpeakAloud || (() => {});
     this.onFocusTextInput = onFocusTextInput || (() => {});
+    this.onBlurTextInput = onBlurTextInput || (() => {});
     this.onEnterXR = onEnterXR || (() => {});
     this.onChangeVdoViewport = onChangeVdoViewport || (() => {});
     this.onTrainLocalModel = onTrainLocalModel || (() => {});
@@ -317,7 +319,7 @@ export class AurallisionSpatialHud extends xb.Script {
     this.managerPage = 0;
     this._armedClearScope = null; // 'faces' | 'cues' | 'all' | null
     this._armedClearTimer = null;
-    this.keyboardOpen = false;
+    this.namePromptOpen = false;
     this.pendingTrainKind = null; // 'face' | 'audio' | 'video' | null
     this.pendingRenameTarget = null; // { kind, id, oldLabel } | null
     this.dictatingTrainName = false;
@@ -343,7 +345,8 @@ export class AurallisionSpatialHud extends xb.Script {
     this.voiceFocusedButton = null;
     this._voiceFeedbackText = '';
     this._voiceFeedbackUntil = 0;
-    this._lastXrTriggerAt = 0;
+    this._lastXrTriggerAt = -1000;
+    this._hasNativeXrSelectListener = false;
 
     // VDO.Ninja 3D Rear-View Monitor state & customizable viewport prefs
     this.vdoMonitorEnabled = false;
@@ -361,6 +364,7 @@ export class AurallisionSpatialHud extends xb.Script {
     // Head-lock smoothing & raycasting helpers
     this._targetPos = new THREE.Vector3();
     this._targetQuat = new THREE.Quaternion();
+    this._tempQuat = new THREE.Quaternion();
     this._raycaster = new THREE.Raycaster();
     this._pointerNdc = new THREE.Vector2();
     this._tempMatrix = new THREE.Matrix4();
@@ -372,7 +376,7 @@ export class AurallisionSpatialHud extends xb.Script {
     this._buildExpandableMenu();
     this._buildTrainerPanel();
     this._buildModelManagerPanel();
-    this._buildKeyboardPromptPanel();
+    this._buildNamePromptBar();
     this._buildPhrasesPanel();
     this._buildHistoryPanel();
     this._buildVdoMonitorPanel();
@@ -1427,16 +1431,16 @@ export class AurallisionSpatialHud extends xb.Script {
     this._disarmClearScope();
     if (next) {
       this.managerPage = 0;
-      if (this.keyboardOpen) {
+      if (this.namePromptOpen) {
         this.closeNamePrompt({ silent: true });
       }
     }
     if (this.managerGroup) {
-      this.managerGroup.visible = Boolean(this.managerOpen && !this.keyboardOpen);
+      this.managerGroup.visible = Boolean(this.managerOpen && !this.namePromptOpen);
     }
     if (this.trainerGroup) {
       this.trainerGroup.visible = Boolean(
-        this.showTrainerPanel && !this.managerOpen && !this.keyboardOpen
+        this.showTrainerPanel && !this.managerOpen && !this.namePromptOpen
       );
     }
     this._syncModelManagerRows();
@@ -1453,30 +1457,28 @@ export class AurallisionSpatialHud extends xb.Script {
   }
 
   /**
-   * Built-in 3D Jetpack Glimmer Spatial Keyboard & Name Prompt (`0.66m x 0.34m`).
-   * Opens automatically whenever Face, Sound, or Front Video training is triggered from
-   * the 3D menu/HUD without a name entered yet (or when tapping the Name field directly),
-   * so WebXR headsets (Quest 3, Galaxy XR, XREAL Aura) always present an interactive
-   * in-scene keyboard + quick presets + voice dictation without dropping out of XR.
+   * Compact 3D Name Prompt Bar (`0.56m x 0.15m`) that defers text entry directly to the
+   * browser / native OS Virtual Keyboard (`#xr-keyboard-bridge.focus()`) or Voice (`🎙 Speak`),
+   * positioned at `y = +0.04m` so it stays clearly visible above the OS system keyboard.
    */
-  _buildKeyboardPromptPanel() {
-    this.keyboardGroup = new THREE.Group();
-    this.keyboardGroup.position.set(0, -0.005, -1.32);
-    this.keyboardGroup.rotation.x = -0.02;
-    this.keyboardGroup.visible = false;
-    this.hudRoot.add(this.keyboardGroup);
+  _buildNamePromptBar() {
+    this.namePromptGroup = new THREE.Group();
+    this.namePromptGroup.position.set(0, 0.04, -1.33);
+    this.namePromptGroup.rotation.x = -0.02;
+    this.namePromptGroup.visible = false;
+    this.hudRoot.add(this.namePromptGroup);
 
-    this.keyboardBgCanvas = document.createElement('canvas');
-    this.keyboardBgCanvas.width = 1056;
-    this.keyboardBgCanvas.height = 544;
-    this.keyboardBgTexture = new THREE.CanvasTexture(this.keyboardBgCanvas);
-    this.keyboardBgTexture.colorSpace = THREE.SRGBColorSpace;
-    this._renderKeyboardBackdrop();
+    this.namePromptBgCanvas = document.createElement('canvas');
+    this.namePromptBgCanvas.width = 896;
+    this.namePromptBgCanvas.height = 240;
+    this.namePromptBgTexture = new THREE.CanvasTexture(this.namePromptBgCanvas);
+    this.namePromptBgTexture.colorSpace = THREE.SRGBColorSpace;
+    this._renderNamePromptBackdrop();
 
     const bgMesh = new THREE.Mesh(
-      new THREE.PlaneGeometry(0.66, 0.34),
+      new THREE.PlaneGeometry(0.56, 0.15),
       new THREE.MeshBasicMaterial({
-        map: this.keyboardBgTexture,
+        map: this.namePromptBgTexture,
         transparent: true,
         depthTest: false,
         depthWrite: false,
@@ -1484,245 +1486,74 @@ export class AurallisionSpatialHud extends xb.Script {
     );
     bgMesh.position.set(0, 0, -0.005);
     bgMesh.renderOrder = 1002;
-    this.keyboardGroup.add(bgMesh);
+    this.namePromptGroup.add(bgMesh);
 
-    // Top Input Bar: Live Name Preview + Speak Name + Cancel
-    this.kbDisplayButton = this._registerButton({
-      id: 'kb_display',
+    // Row 1: OS Keyboard Input Mirror Surface + Voice Dictation
+    this.promptNameButton = this._registerButton({
+      id: 'prompt_name_input',
       label: '',
-      placeholder: 'Type or tap Speak...',
+      placeholder: 'Use OS Keyboard or Speak...',
       width: 0.355,
       height: 0.038,
-      x: -0.128,
-      y: 0.088,
+      x: -0.082,
+      y: 0.008,
       z: 0.006,
       canvasW: 720,
       canvasH: 96,
       fontSize: 28,
       align: 'left',
-      parent: this.keyboardGroup,
+      parent: this.namePromptGroup,
       onClick: () => {
         this.setInputFocused(true, 'train');
         this.onFocusTextInput('train', this.trainDraftLabel);
       },
     });
 
-    this.kbSpeakButton = this._registerButton({
-      id: 'kb_speak',
+    this.promptSpeakButton = this._registerButton({
+      id: 'prompt_speak_btn',
       label: '🎙 Speak',
-      width: 0.132,
+      width: 0.154,
       height: 0.038,
-      x: 0.128,
-      y: 0.088,
+      x: 0.184,
+      y: 0.008,
       z: 0.006,
-      canvasW: 300,
+      canvasW: 320,
       canvasH: 96,
       fontSize: 26,
-      parent: this.keyboardGroup,
+      parent: this.namePromptGroup,
       onClick: () => this.onDictateTrainName(),
     });
 
-    this._registerButton({
-      id: 'kb_cancel',
-      label: 'Cancel',
-      width: 0.104,
-      height: 0.038,
-      x: 0.256,
-      y: 0.088,
-      z: 0.006,
-      canvasW: 240,
-      canvasH: 96,
-      fontSize: 26,
-      parent: this.keyboardGroup,
-      onClick: () => this.closeNamePrompt(),
-    });
-
-    // Quick Preset Name Suggestion Chips (updated dynamically for Face vs Sound vs Video)
-    this.kbPresetButtons = [];
-    const chipW = 0.114;
-    const chipGap = 0.009;
-    const chipStartX = -((5 - 1) * (chipW + chipGap)) / 2;
-    const defaultChips = ['Mom', 'Dad', 'Alex', 'Partner', 'Friend'];
-    for (let i = 0; i < 5; i++) {
-      const chipBtn = this._registerButton({
-        id: `kb_chip_${i}`,
-        label: defaultChips[i],
-        width: chipW,
-        height: 0.032,
-        x: chipStartX + i * (chipW + chipGap),
-        y: 0.044,
-        z: 0.006,
-        canvasW: 260,
-        canvasH: 84,
-        fontSize: 25,
-        parent: this.keyboardGroup,
-        onClick: (btn) => {
-          this.setTrainDraftLabel(btn.label);
-          this.onFocusTextInput('train', btn.label);
-          this._announceMenu(`Name set to ${btn.label}.`, `Name: ${btn.label}`);
-        },
-      });
-      this.kbPresetButtons.push(chipBtn);
-    }
-
-    // 3D QWERTY Letter Rows
-    const keyW = 0.054;
-    const keyH = 0.034;
-    const keyGap = 0.006;
-
-    const row1 = ['Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P'];
-    const r1Start = -((row1.length - 1) * (keyW + keyGap)) / 2;
-    row1.forEach((ch, idx) => {
-      const kb = this._registerButton({
-        id: `kb_key_${ch}`,
-        label: ch,
-        width: keyW,
-        height: keyH,
-        x: r1Start + idx * (keyW + keyGap),
-        y: 0.003,
-        z: 0.006,
-        canvasW: 128,
-        canvasH: 88,
-        fontSize: 30,
-        parent: this.keyboardGroup,
-        onClick: () => this._appendKeyboardChar(ch),
-      });
-      kb.isKeyboardCharKey = true;
-    });
-
-    const row2 = ['A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L'];
-    const r2TotalW = row2.length * keyW + (row2.length - 1) * keyGap + keyGap + 0.068;
-    const r2Left = -r2TotalW / 2;
-    row2.forEach((ch, idx) => {
-      const kb = this._registerButton({
-        id: `kb_key_${ch}`,
-        label: ch,
-        width: keyW,
-        height: keyH,
-        x: r2Left + keyW / 2 + idx * (keyW + keyGap),
-        y: -0.037,
-        z: 0.006,
-        canvasW: 128,
-        canvasH: 88,
-        fontSize: 30,
-        parent: this.keyboardGroup,
-        onClick: () => this._appendKeyboardChar(ch),
-      });
-      kb.isKeyboardCharKey = true;
-    });
-    this._registerButton({
-      id: 'kb_backspace',
-      label: '⌫',
-      width: 0.068,
-      height: keyH,
-      x: r2Left + r2TotalW - 0.068 / 2,
-      y: -0.037,
-      z: 0.006,
-      canvasW: 160,
-      canvasH: 88,
-      fontSize: 30,
-      parent: this.keyboardGroup,
-      onClick: () => {
-        if (!this.trainDraftLabel.length) return;
-        const next = this.trainDraftLabel.slice(0, -1);
-        this.setTrainDraftLabel(next);
-        this.onFocusTextInput('train', next);
-      },
-    });
-
-    const row3 = ['Z', 'X', 'C', 'V', 'B', 'N', 'M'];
-    const spaceW = 0.102;
-    const clearW = 0.082;
-    const r3TotalW =
-      row3.length * keyW +
-      (row3.length - 1) * keyGap +
-      keyGap +
-      spaceW +
-      keyGap +
-      clearW;
-    const r3Left = -r3TotalW / 2;
-    row3.forEach((ch, idx) => {
-      const kb = this._registerButton({
-        id: `kb_key_${ch}`,
-        label: ch,
-        width: keyW,
-        height: keyH,
-        x: r3Left + keyW / 2 + idx * (keyW + keyGap),
-        y: -0.077,
-        z: 0.006,
-        canvasW: 128,
-        canvasH: 88,
-        fontSize: 30,
-        parent: this.keyboardGroup,
-        onClick: () => this._appendKeyboardChar(ch),
-      });
-      kb.isKeyboardCharKey = true;
-    });
-    const afterLettersX = r3Left + row3.length * keyW + (row3.length - 1) * keyGap + keyGap;
-    this._registerButton({
-      id: 'kb_space',
-      label: 'Space',
-      width: spaceW,
-      height: keyH,
-      x: afterLettersX + spaceW / 2,
-      y: -0.077,
-      z: 0.006,
-      canvasW: 220,
-      canvasH: 88,
-      fontSize: 26,
-      parent: this.keyboardGroup,
-      onClick: () => {
-        if (!this.trainDraftLabel || this.trainDraftLabel.endsWith(' ')) return;
-        const next = `${this.trainDraftLabel} `.slice(0, 48);
-        this.setTrainDraftLabel(next);
-        this.onFocusTextInput('train', next);
-      },
-    });
-    this._registerButton({
-      id: 'kb_clear',
-      label: 'Clear',
-      width: clearW,
-      height: keyH,
-      x: afterLettersX + spaceW + keyGap + clearW / 2,
-      y: -0.077,
-      z: 0.006,
-      canvasW: 190,
-      canvasH: 88,
-      fontSize: 26,
-      parent: this.keyboardGroup,
-      onClick: () => {
-        this.setTrainDraftLabel('');
-        this.onFocusTextInput('train', '');
-        this._announceMenu('Cleared name.', 'Name Cleared');
-      },
-    });
-
-    // Bottom Confirm / Start Training CTA
-    this.kbConfirmButton = this._registerButton({
-      id: 'kb_confirm',
+    // Row 2: Start Training / Save + Cancel
+    this.promptConfirmButton = this._registerButton({
+      id: 'prompt_confirm_btn',
       label: '✓ Save Name',
-      width: 0.36,
-      height: 0.042,
-      x: 0,
-      y: -0.126,
+      width: 0.34,
+      height: 0.038,
+      x: -0.09,
+      y: -0.042,
       z: 0.006,
-      canvasW: 720,
+      canvasW: 680,
       canvasH: 96,
-      fontSize: 28,
-      parent: this.keyboardGroup,
+      fontSize: 27,
+      parent: this.namePromptGroup,
       onClick: () => this.confirmNamePrompt(),
     });
-  }
 
-  _appendKeyboardChar(rawChar) {
-    const ch = String(rawChar || '').slice(0, 1);
-    if (!ch || this.trainDraftLabel.length >= 48) return;
-    const capitalize =
-      this.trainDraftLabel.length === 0 || this.trainDraftLabel.endsWith(' ');
-    const formatted = capitalize ? ch.toUpperCase() : ch.toLowerCase();
-    const next = `${this.trainDraftLabel}${formatted}`;
-    this.setTrainDraftLabel(next);
-    this.onFocusTextInput('train', next);
+    this._registerButton({
+      id: 'prompt_cancel_btn',
+      label: 'Cancel',
+      width: 0.168,
+      height: 0.038,
+      x: 0.176,
+      y: -0.042,
+      z: 0.006,
+      canvasW: 340,
+      canvasH: 96,
+      fontSize: 26,
+      parent: this.namePromptGroup,
+      onClick: () => this.closeNamePrompt(),
+    });
   }
 
   _triggerOrPromptTraining(kind) {
@@ -1737,9 +1568,9 @@ export class AurallisionSpatialHud extends xb.Script {
   openNamePrompt({ pendingKind = null, renameTarget = null } = {}) {
     this.pendingTrainKind = renameTarget ? null : pendingKind;
     this.pendingRenameTarget = renameTarget || null;
-    this.keyboardOpen = true;
-    if (this.keyboardGroup) {
-      this.keyboardGroup.visible = true;
+    this.namePromptOpen = true;
+    if (this.namePromptGroup) {
+      this.namePromptGroup.visible = true;
     }
     if (this.trainerGroup) {
       this.trainerGroup.visible = false;
@@ -1751,16 +1582,6 @@ export class AurallisionSpatialHud extends xb.Script {
       this.setTrainDraftLabel(renameTarget.oldLabel);
     }
 
-    const presets =
-      (renameTarget?.kind === 'cue' || pendingKind === 'audio')
-        ? ['Doorbell', 'Timer', 'Knock', 'Kettle', 'Alarm']
-        : pendingKind === 'video'
-          ? ['Crosswalk', 'Wave', 'Door', 'Package', 'Stove']
-          : ['Mom', 'Dad', 'Alex', 'Partner', 'Friend'];
-    this.kbPresetButtons?.forEach((btn, idx) => {
-      if (presets[idx]) btn.setLabel(presets[idx]);
-    });
-
     const confirmLabel = renameTarget
       ? '✓ Save New Name'
       : pendingKind === 'face'
@@ -1770,17 +1591,18 @@ export class AurallisionSpatialHud extends xb.Script {
           : pendingKind === 'video'
             ? '✓ Start Video Training (3.5s)'
             : '✓ Save Name';
-    this.kbConfirmButton?.setLabel(confirmLabel);
+    this.promptConfirmButton?.setLabel(confirmLabel);
 
+    // Defer immediately & synchronously to the Browser / OS System Virtual Keyboard
     this.setInputFocused(true, 'train');
     this.onFocusTextInput('train', this.trainDraftLabel);
-    this._renderKeyboardBackdrop();
+    this._renderNamePromptBackdrop();
     this._syncVoiceFocusAfterLayoutChange();
 
     if (renameTarget) {
       this._announceMenu(
-        `Rename ${renameTarget.oldLabel}. Edit on the keyboard or select Speak, then press Save New Name.`,
-        `Rename: "${renameTarget.oldLabel}"`
+        `Rename ${renameTarget.oldLabel}. Type on your system keyboard or select Speak, then press Enter or Save New Name.`,
+        `Rename: "${renameTarget.oldLabel}" (OS Keyboard active)`
       );
       return;
     }
@@ -1794,18 +1616,18 @@ export class AurallisionSpatialHud extends xb.Script {
             ? 'Front Video Training'
             : 'Local Model';
     this._announceMenu(
-      `Enter a name for ${targetDesc}. Type on the keyboard, pick a quick name, or select Speak, then press Start.`,
-      `Prompt: Enter name for ${targetDesc}`
+      `Enter a name for ${targetDesc} on your system keyboard or select Speak, then press Done or Start.`,
+      `OS Keyboard open: Enter name for ${targetDesc}`
     );
   }
 
   closeNamePrompt({ silent = false } = {}) {
-    if (!this.keyboardOpen) return;
-    this.keyboardOpen = false;
+    if (!this.namePromptOpen) return;
+    this.namePromptOpen = false;
     this.pendingTrainKind = null;
     this.pendingRenameTarget = null;
-    if (this.keyboardGroup) {
-      this.keyboardGroup.visible = false;
+    if (this.namePromptGroup) {
+      this.namePromptGroup.visible = false;
     }
     if (this.managerGroup) {
       this.managerGroup.visible = Boolean(this.managerOpen);
@@ -1816,18 +1638,20 @@ export class AurallisionSpatialHud extends xb.Script {
       );
     }
     this.setInputFocused(false);
+    this.onBlurTextInput();
     this._syncVoiceFocusAfterLayoutChange();
     if (!silent) {
-      this._announceMenu('Closed name keyboard.', 'Name Prompt Closed');
+      this._announceMenu('Cancelled name prompt.', 'Name Prompt Closed');
     }
   }
 
   confirmNamePrompt() {
     const clean = this.trainDraftLabel.trim();
     if (!clean) {
+      this.onFocusTextInput('train', '');
       this._announceMenu(
-        'Please enter a name first using the letter keys, a quick preset, or Speak.',
-        'Enter or speak a name first'
+        'Please type a name on your system keyboard or select Speak first.',
+        'Type on system keyboard or tap Speak first'
       );
       return false;
     }
@@ -2361,10 +2185,22 @@ export class AurallisionSpatialHud extends xb.Script {
       if (!this.hudRoot.visible) return;
       const hitBtn = this._raycastFromPointer(ev, domEl);
       if (hitBtn) {
+        // Prevent <canvas> mousedown from stealing focus away from #xr-keyboard-bridge
+        ev.preventDefault();
+        ev.stopPropagation();
+      }
+    });
+
+    domEl.addEventListener('pointerup', (ev) => {
+      if (!this.hudRoot.visible) return;
+      const hitBtn = this._raycastFromPointer(ev, domEl);
+      if (hitBtn) {
+        ev.preventDefault();
         ev.stopPropagation();
         hitBtn.trigger();
-      } else if (this.inputFocused && !this.keyboardOpen) {
+      } else if (this.inputFocused && !this.namePromptOpen) {
         this.setInputFocused(false);
+        this.onBlurTextInput();
       }
     });
   }
@@ -2481,15 +2317,14 @@ export class AurallisionSpatialHud extends xb.Script {
         this._armedClearScope === 'all'
           ? 'Confirm clearing all trained weights'
           : 'Clear all trained face and cue weights',
-      kb_display: this.trainDraftLabel
-        ? `Typed name: ${this.trainDraftLabel}`
-        : 'Name field empty',
-      kb_speak: 'Speak Name by voice',
-      kb_cancel: 'Cancel Name Prompt',
-      kb_backspace: 'Backspace',
-      kb_space: 'Space',
-      kb_clear: 'Clear Name',
-      kb_confirm: btn.label ? btn.label.replace(/^✓\s*/, '') : 'Confirm Name',
+      prompt_name_input: this.trainDraftLabel
+        ? `Name: ${this.trainDraftLabel}. Select to open system keyboard`
+        : 'Select to open system keyboard',
+      prompt_speak_btn: 'Speak Name by voice',
+      prompt_cancel_btn: 'Cancel Name Prompt',
+      prompt_confirm_btn: btn.label
+        ? btn.label.replace(/^✓\s*/, '')
+        : 'Confirm Name',
       dismiss: this.trainingHudState?.active ? 'Cancel Training' : 'Dismiss Alert',
     };
     if (map[btn.id]) return map[btn.id];
@@ -2510,8 +2345,6 @@ export class AurallisionSpatialHud extends xb.Script {
       const item = this.managerRowSlots?.[idx]?.item;
       return item ? `Delete ${item.label} weights` : 'Delete model';
     }
-    if (btn.id?.startsWith('kb_chip_')) return `Preset name: ${btn.label}`;
-    if (btn.isKeyboardCharKey) return `Letter ${btn.label}`;
     return String(btn.label || btn.placeholder || btn.id).replace(/[▴▾⟳✓🎙●◐⚠◌○]/g, '').trim();
   }
 
@@ -2525,8 +2358,7 @@ export class AurallisionSpatialHud extends xb.Script {
     }
     if (btn) {
       btn.setHovered(true);
-      // Read hovered menu/trainer controls aloud after brief dwell (skip individual A-Z keys on hover)
-      if (!btn.isKeyboardCharKey && this.hudRoot.visible) {
+      if (this.hudRoot.visible) {
         this._hoverAnnounceTimer = setTimeout(() => {
           if (this.hoveredButton === btn && this.hudRoot.visible) {
             const desc = this._describeButtonForSpeech(btn);
@@ -2539,10 +2371,82 @@ export class AurallisionSpatialHud extends xb.Script {
     }
   }
 
+  setNativeXRSelectAttached(attached) {
+    this._hasNativeXrSelectListener = Boolean(attached);
+  }
+
+  /**
+   * Executes synchronously inside the browser's trusted WebXR `XRSession` `'select'` event
+   * so `.focus()` on `#xr-keyboard-bridge` carries full transient UserActivation to summon
+   * the native OS Virtual Keyboard on Meta Quest 3, Samsung Galaxy XR, and XREAL Aura.
+   */
+  onNativeXRSelect(xrEvent, refSpace = null) {
+    if (!this.hudRoot.visible) return false;
+    const now = performance.now();
+    if (now - this._lastXrTriggerAt < 160) return false;
+
+    let hitBtn = null;
+    const frame = xrEvent?.frame;
+    const inputSource = xrEvent?.inputSource;
+    if (frame && inputSource?.targetRaySpace && refSpace) {
+      try {
+        const rayPose = frame.getPose(inputSource.targetRaySpace, refSpace);
+        if (rayPose?.transform) {
+          const p = rayPose.transform.position;
+          const o = rayPose.transform.orientation;
+          this._rayOrigin.set(p.x, p.y, p.z);
+          this._tempQuat.set(o.x, o.y, o.z, o.w);
+          this._rayDir.set(0, 0, -1).applyQuaternion(this._tempQuat).normalize();
+          const worldMat = xb.core?.camera?.parent?.matrixWorld;
+          if (worldMat) {
+            this._rayOrigin.applyMatrix4(worldMat);
+            this._tempMatrix.identity().extractRotation(worldMat);
+            this._rayDir.applyMatrix4(this._tempMatrix).normalize();
+          }
+          this._raycaster.set(this._rayOrigin, this._rayDir);
+          const hits = this._raycaster.intersectObjects(
+            this._getVisibleButtonMeshes(),
+            false
+          );
+          if (hits.length) {
+            hitBtn = hits[0].object.userData.glimmerButton;
+          }
+        }
+      } catch {}
+    }
+
+    if (!hitBtn) {
+      const controllers = xb.core?.input?.controllers;
+      if (Array.isArray(controllers)) {
+        for (const ctrl of controllers) {
+          hitBtn = this._raycastFromController(ctrl);
+          if (hitBtn) break;
+        }
+      }
+    }
+
+    if (!hitBtn && this.hoveredButton && this._isButtonVisible(this.hoveredButton)) {
+      hitBtn = this.hoveredButton;
+    }
+
+    if (hitBtn) {
+      this._lastXrTriggerAt = now;
+      hitBtn.trigger();
+      return true;
+    }
+    if (this.currentAlert) {
+      this._lastXrTriggerAt = now;
+      this.dismissAlert();
+      this.onQuickDismiss();
+      return true;
+    }
+    return false;
+  }
+
   onSelectStart(event) {
     if (!this.hudRoot.visible) return;
-    // 2D mouse/touch is already handled directly via attachPointerEvents()
-    if (event?.source?.type === 'mouse') return;
+    // 2D mouse/touch is handled via attachPointerEvents(); live XRSession uses trusted 'select'
+    if (event?.source?.type === 'mouse' || this._hasNativeXrSelectListener) return;
 
     const now = performance.now();
     if (now - this._lastXrTriggerAt < 140) return;
@@ -2589,7 +2493,7 @@ export class AurallisionSpatialHud extends xb.Script {
       (tab !== 'ask' && this.focusedInputTarget === 'ask') ||
       (tab !== 'train' &&
         !this.showTrainerPanel &&
-        !this.keyboardOpen &&
+        !this.namePromptOpen &&
         this.focusedInputTarget === 'train')
     ) {
       this.setInputFocused(false);
@@ -2626,12 +2530,12 @@ export class AurallisionSpatialHud extends xb.Script {
     const wasOpen = this.showTrainerPanel;
     this.showTrainerPanel = next;
     if (!next) {
-      if (this.keyboardOpen) this.closeNamePrompt({ silent: true });
+      if (this.namePromptOpen) this.closeNamePrompt({ silent: true });
       if (this.managerOpen) this.setManagerPanelOpen(false);
     }
     if (this.trainerGroup) {
       this.trainerGroup.visible = Boolean(
-        this.showTrainerPanel && !this.keyboardOpen && !this.managerOpen
+        this.showTrainerPanel && !this.namePromptOpen && !this.managerOpen
       );
     }
     if (this.hudTrainButton) {
@@ -2641,7 +2545,7 @@ export class AurallisionSpatialHud extends xb.Script {
     if (!this.showTrainerPanel) {
       this.setDictatingTrainName(false);
       if (!this.menuExpanded || this.activeMenuTab !== 'train') {
-        if (this.focusedInputTarget === 'train' && !this.keyboardOpen) {
+        if (this.focusedInputTarget === 'train' && !this.namePromptOpen) {
           this.setInputFocused(false);
         }
       }
@@ -2671,9 +2575,9 @@ export class AurallisionSpatialHud extends xb.Script {
         this.dictatingTrainName ? '🎙 Say Name...' : '🎙 Speak Name'
       );
     }
-    if (this.kbSpeakButton) {
-      this.kbSpeakButton.setActive(this.dictatingTrainName);
-      this.kbSpeakButton.setLabel(
+    if (this.promptSpeakButton) {
+      this.promptSpeakButton.setActive(this.dictatingTrainName);
+      this.promptSpeakButton.setLabel(
         this.dictatingTrainName ? '🎙 Say Name...' : '🎙 Speak'
       );
     }
@@ -2708,7 +2612,7 @@ export class AurallisionSpatialHud extends xb.Script {
     this.menuGroup.visible = this.menuExpanded;
 
     if (!this.menuExpanded) {
-      if (!this.keyboardOpen) {
+      if (!this.namePromptOpen) {
         this.setInputFocused(false);
       }
       this.togglePhrasesPanel(false);
@@ -2719,7 +2623,7 @@ export class AurallisionSpatialHud extends xb.Script {
       this._suppressNextTabAnnounce = true;
       this.setMenuTab('ask');
       this._suppressNextTabAnnounce = false;
-      if (!this.showTrainerPanel && !this.keyboardOpen) {
+      if (!this.showTrainerPanel && !this.namePromptOpen && !this.managerOpen) {
         this._setVoiceFocusedButton(null);
       }
     } else {
@@ -2781,7 +2685,7 @@ export class AurallisionSpatialHud extends xb.Script {
     this.trainDraftLabel = String(text || '');
     const focusedTrain =
       (this.inputFocused && this.focusedInputTarget === 'train') ||
-      this.keyboardOpen;
+      this.namePromptOpen;
     const display = focusedTrain ? `${this.trainDraftLabel}|` : this.trainDraftLabel;
     if (this.trainNameButton) {
       this.trainNameButton.setLabel(display);
@@ -2789,8 +2693,8 @@ export class AurallisionSpatialHud extends xb.Script {
     if (this.trainerCardNameButton) {
       this.trainerCardNameButton.setLabel(display);
     }
-    if (this.kbDisplayButton) {
-      this.kbDisplayButton.setLabel(display);
+    if (this.promptNameButton) {
+      this.promptNameButton.setLabel(display);
     }
   }
 
@@ -2804,7 +2708,7 @@ export class AurallisionSpatialHud extends xb.Script {
 
     const focusedTrain =
       (this.inputFocused && this.focusedInputTarget === 'train') ||
-      this.keyboardOpen;
+      this.namePromptOpen;
     const trainDisplay = focusedTrain ? `${this.trainDraftLabel}|` : this.trainDraftLabel;
     if (this.trainNameButton) {
       this.trainNameButton.setActive(focusedTrain);
@@ -2814,9 +2718,9 @@ export class AurallisionSpatialHud extends xb.Script {
       this.trainerCardNameButton.setActive(focusedTrain);
       this.trainerCardNameButton.setLabel(trainDisplay);
     }
-    if (this.kbDisplayButton) {
-      this.kbDisplayButton.setActive(focusedTrain);
-      this.kbDisplayButton.setLabel(trainDisplay);
+    if (this.promptNameButton) {
+      this.promptNameButton.setActive(focusedTrain);
+      this.promptNameButton.setLabel(trainDisplay);
     }
   }
 
@@ -2948,45 +2852,45 @@ export class AurallisionSpatialHud extends xb.Script {
     this.managerBgTexture.needsUpdate = true;
   }
 
-  _renderKeyboardBackdrop() {
-    if (!this.keyboardBgCanvas || !this.keyboardBgTexture) return;
-    const ctx = this.keyboardBgCanvas.getContext('2d');
-    const w = this.keyboardBgCanvas.width;
-    const h = this.keyboardBgCanvas.height;
+  _renderNamePromptBackdrop() {
+    if (!this.namePromptBgCanvas || !this.namePromptBgTexture) return;
+    const ctx = this.namePromptBgCanvas.getContext('2d');
+    const w = this.namePromptBgCanvas.width;
+    const h = this.namePromptBgCanvas.height;
     ctx.clearRect(0, 0, w, h);
 
-    const pad = 12;
-    drawRoundRect(ctx, pad, pad, w - pad * 2, h - pad * 2, 32);
+    const pad = 10;
+    drawRoundRect(ctx, pad, pad, w - pad * 2, h - pad * 2, 28);
     ctx.fillStyle = GLIMMER.surfacePanel;
     ctx.fill();
 
-    drawRoundRect(ctx, pad + 7, pad + 7, w - (pad + 7) * 2, h - (pad + 7) * 2, 26);
+    drawRoundRect(ctx, pad + 6, pad + 6, w - (pad + 6) * 2, h - (pad + 6) * 2, 22);
     ctx.lineWidth = 2;
     ctx.strokeStyle = GLIMMER.borderInner;
     ctx.stroke();
 
-    drawRoundRect(ctx, pad, pad, w - pad * 2, h - pad * 2, 32);
+    drawRoundRect(ctx, pad, pad, w - pad * 2, h - pad * 2, 28);
     ctx.lineWidth = 4;
     ctx.strokeStyle = GLIMMER.borderFocus;
     ctx.stroke();
 
     const title = this.pendingRenameTarget
-      ? `RENAME "${this.pendingRenameTarget.oldLabel.toUpperCase().slice(0, 22)}"`
+      ? `RENAME "${this.pendingRenameTarget.oldLabel.toUpperCase().slice(0, 22)}"  •  SYSTEM KEYBOARD`
       : this.pendingTrainKind === 'face'
-        ? 'ENTER NAME FOR FACE TRAINING  •  FRONT CAM (5S)'
+        ? 'ENTER PERSON NAME  •  SYSTEM KEYBOARD (5S FACE)'
         : this.pendingTrainKind === 'audio'
-          ? 'ENTER NAME FOR SOUND CUE  •  MICROPHONE (3.5S)'
+          ? 'ENTER SOUND CUE NAME  •  SYSTEM KEYBOARD (3.5S MIC)'
           : this.pendingTrainKind === 'video'
-            ? 'ENTER NAME FOR VIDEO CUE  •  FRONT CAM (3.5S)'
-            : 'ENTER PERSON OR CUE NAME  •  KEYBOARD OR VOICE';
+            ? 'ENTER VIDEO CUE NAME  •  SYSTEM KEYBOARD (3.5S CAM)'
+            : 'ENTER NAME  •  SYSTEM KEYBOARD OR VOICE';
 
     ctx.fillStyle = GLIMMER.text;
-    ctx.font = '800 24px system-ui, -apple-system, sans-serif';
+    ctx.font = '800 22px system-ui, -apple-system, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText(title, w / 2, 50);
+    ctx.fillText(title, w / 2, 42);
 
-    this.keyboardBgTexture.needsUpdate = true;
+    this.namePromptBgTexture.needsUpdate = true;
   }
 
   _renderPhrasesBackdrop() {
@@ -3023,7 +2927,7 @@ export class AurallisionSpatialHud extends xb.Script {
     this._renderMenuBackdrop();
     this._renderTrainerBackdrop();
     this._renderManagerBackdrop();
-    this._renderKeyboardBackdrop();
+    this._renderNamePromptBackdrop();
     this._renderPhrasesBackdrop();
     for (const btn of this.buttons) {
       btn.render();
@@ -3124,18 +3028,12 @@ export class AurallisionSpatialHud extends xb.Script {
     // Ordered logical traversal when navigating the 3D HUD using "Next" / "Previous" / "Select"
     const orderedIds = [];
     if (this.alertGroup?.visible) orderedIds.push('dismiss');
-    if (this.keyboardOpen) {
+    if (this.namePromptOpen) {
       orderedIds.push(
-        'kb_speak',
-        'kb_confirm',
-        'kb_chip_0',
-        'kb_chip_1',
-        'kb_chip_2',
-        'kb_chip_3',
-        'kb_chip_4',
-        'kb_backspace',
-        'kb_clear',
-        'kb_cancel'
+        'prompt_name_input',
+        'prompt_speak_btn',
+        'prompt_confirm_btn',
+        'prompt_cancel_btn'
       );
       return orderedIds
         .map((id) => this.buttonMap.get(id))
@@ -3232,7 +3130,7 @@ export class AurallisionSpatialHud extends xb.Script {
 
   moveVoiceFocus(delta = 1) {
     if (
-      !this.keyboardOpen &&
+      !this.namePromptOpen &&
       !this.managerOpen &&
       !this.menuExpanded &&
       !this.showTrainerPanel &&

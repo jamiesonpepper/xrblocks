@@ -107,7 +107,7 @@ export class LocalReflexEngine {
 
   ensureWorker() {
     if (this.worker) return this.worker;
-    const workerUrl = new URL('./local-reflex-worker.js?v=18', import.meta.url);
+    const workerUrl = new URL('./local-reflex-worker.js?v=19', import.meta.url);
     // Classic Worker (not type: 'module') so MediaPipe's internal `importScripts` WASM loader works natively
     this.worker = new Worker(workerUrl);
     this.worker.addEventListener('message', (ev) => this._handleWorkerMessage(ev.data || {}));
