@@ -285,9 +285,22 @@ export function matchVoiceMenuCommand(rawTranscript, context = {}) {
     return { id: 'enter_xr', label: 'Enter XR Mode' };
   }
 
-  // 7. Voice D-Pad / Cursor Traversal ("Next", "Previous", "Select")
+  // 7. Voice D-Pad / Cursor Traversal ("Next", "Previous", "Select") & 3D Keyboard Prompt Actions
+  if (context.keyboardOpen) {
+    if (/\b(?:start\s+train(?:ing)?|confirm\s+name|save\s+name|submit\s+name)\b/i.test(lower) || lower === 'done' || lower === 'start') {
+      return { id: 'kb_confirm', label: 'Confirm Name' };
+    }
+    if (/\b(?:backspace|delete\s+(?:letter|character))\b/i.test(lower)) {
+      return { id: 'kb_backspace', label: 'Backspace' };
+    }
+    if (/\b(?:clear\s+name|clear\s+text)\b/i.test(lower) || lower === 'clear') {
+      return { id: 'kb_clear', label: 'Clear Name' };
+    }
+  }
+
   const navSurfaceOpen = Boolean(
-    context.menuExpanded ||
+    context.keyboardOpen ||
+      context.menuExpanded ||
       context.trainerOpen ||
       context.phrasesOpen ||
       context.alertVisible ||
@@ -306,6 +319,9 @@ export function matchVoiceMenuCommand(rawTranscript, context = {}) {
       return { id: 'cursor_select', label: 'Select Focused Option' };
     }
     if (navSurfaceOpen && (lower === 'close' || lower === 'cancel')) {
+      if (context.keyboardOpen) {
+        return { id: 'kb_cancel', label: 'Close Name Prompt' };
+      }
       return context.trainerOpen && !context.menuExpanded
         ? { id: 'close_trainer', label: 'Close XR Trainer' }
         : { id: 'close_menu', label: 'Close Menu' };
@@ -374,10 +390,21 @@ export class VoiceMenuNavigator {
   /**
    * Captures the user's next spoken utterance as a person/cue name for keyboardless XR headsets.
    */
-  startNameDictation(onCaptured, timeoutMs = 8000) {
+  startNameDictation(onCaptured, optsOrTimeout = 10000) {
     this.cancelNameDictation(false);
     this._dictationCallback = typeof onCaptured === 'function' ? onCaptured : null;
     if (!this._dictationCallback) return false;
+
+    const timeoutMs =
+      typeof optsOrTimeout === 'number'
+        ? optsOrTimeout
+        : Number(optsOrTimeout?.timeoutMs || 10000);
+    const currentTurnText =
+      typeof optsOrTimeout === 'object' && optsOrTimeout !== null
+        ? String(optsOrTimeout.currentTurnText || '')
+        : '';
+
+    this._consumedTurnOffset = currentTurnText.length;
 
     if (!this.cloudTranscriptActive && this.speechApiSupported && !this.recognition) {
       this._startLocalRecognition();
@@ -392,6 +419,10 @@ export class VoiceMenuNavigator {
       }
     }, timeoutMs);
     return true;
+  }
+
+  get isDictatingName() {
+    return Boolean(this._dictationCallback);
   }
 
   cancelNameDictation(notifyEmpty = false) {
@@ -411,16 +442,29 @@ export class VoiceMenuNavigator {
     }
   }
 
-  _completeNameDictation(rawText) {
-    const cb = this._dictationCallback;
-    this.cancelNameDictation(false);
-    if (!cb) return null;
-    const cleaned = String(rawText || '')
-      .replace(/^(?:the\s+name\s+is|name\s+is|call\s+them|call\s+it|named)\s+/i, '')
+  _sanitizeDictatedName(rawText) {
+    return String(rawText || '')
+      .replace(
+        /^(?:the\s+name\s+is|my\s+name\s+is|their\s+name\s+is|name\s+is|call\s+them|call\s+it|named|it\s+is|this\s+is)\s+/i,
+        ''
+      )
       .replace(/[^\p{L}\p{N}\s'-]/gu, ' ')
       .replace(/\s+/g, ' ')
       .trim()
       .slice(0, 48);
+  }
+
+  _isPromptEcho(cleaned) {
+    return /^(?:speak\s+name|dictate\s+name|say\s+(?:the\s+)?(?:person\s+or\s+cue\s+)?name(?:\s+now)?|open\s+trainer|train\s+face|train\s+sound|train\s+video)$/i.test(
+      cleaned
+    );
+  }
+
+  _completeNameDictation(rawText) {
+    const cb = this._dictationCallback;
+    this.cancelNameDictation(false);
+    if (!cb) return null;
+    const cleaned = this._sanitizeDictatedName(rawText);
     if (!cleaned || /^(?:cancel|stop|never\s*mind)$/i.test(cleaned)) {
       cb('');
       return null;
@@ -441,10 +485,11 @@ export class VoiceMenuNavigator {
       return null;
     }
 
-    // Slice past any prefix already consumed earlier in this same streaming utterance
+    // Slice past any prefix already consumed earlier in this same streaming utterance.
+    // Using Math.min ensures an identical-length final transcript never resets startOffset to 0!
     const startOffset =
-      this._consumedTurnOffset > 0 && this._consumedTurnOffset < text.length
-        ? this._consumedTurnOffset
+      this._consumedTurnOffset > 0
+        ? Math.min(this._consumedTurnOffset, text.length)
         : 0;
     const unconsumed = text.slice(startOffset).trim();
 
@@ -453,14 +498,29 @@ export class VoiceMenuNavigator {
     }
     if (!unconsumed) return null;
 
-    // One-shot name dictation mode for the 3D XR Trainer Card ("🎙 Speak Name")
+    // One-shot name dictation mode for the 3D XR Trainer Card & 3D Keyboard Prompt
     if (this._dictationCallback) {
-      this._dictationDraft = unconsumed;
+      const candidate = this._sanitizeDictatedName(unconsumed);
+      // Ignore empty trailing punctuation (e.g. "." arriving on turnComplete of previous command)
+      // or acoustic echo of the "Speak Name" command/prompt itself!
+      if (!candidate || this._isPromptEcho(candidate)) {
+        if (!isFinal) {
+          this._consumedTurnOffset = text.length;
+        }
+        return null;
+      }
+
+      if (/^(?:cancel|stop|never\s*mind)$/i.test(candidate)) {
+        this._completeNameDictation('cancel');
+        return { id: 'dictation_cancelled', label: 'Dictation Cancelled' };
+      }
+
+      this._dictationDraft = candidate;
       if (isFinal) {
-        const captured = this._completeNameDictation(unconsumed);
+        const captured = this._completeNameDictation(candidate);
         return captured
           ? { id: 'dictated_name', label: `Name: ${captured}`, dictatedText: captured }
-          : { id: 'dictation_cancelled', label: 'Dictation Cancelled' };
+          : null;
       }
       if (this._dictationDebounce) clearTimeout(this._dictationDebounce);
       this._dictationDebounce = setTimeout(() => {
@@ -468,8 +528,8 @@ export class VoiceMenuNavigator {
           this._consumedTurnOffset = text.length;
           this._completeNameDictation(this._dictationDraft);
         }
-      }, 850);
-      return { id: 'dictating_partial', label: 'Listening for Name...' };
+      }, 900);
+      return { id: 'dictating_partial', label: `Hearing: "${candidate}"` };
     }
 
     const ctx = this.getContext() || {};

@@ -26,6 +26,9 @@ export class FeedbackEngine {
     this.currentPan = 0;
     this.profile = null;
     this.xrSession = null;
+    this._currentUtterance = null;
+    this._utteranceDoneResolver = null;
+    this._utteranceTimer = null;
   }
 
   setProfile(profile) {
@@ -63,8 +66,24 @@ export class FeedbackEngine {
     if (this.playbackCtx) {
       this.nextPlayTime = this.playbackCtx.currentTime;
     }
-    if ('speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
+    if (this._utteranceTimer) {
+      clearTimeout(this._utteranceTimer);
+      this._utteranceTimer = null;
+    }
+    if (this._utteranceDoneResolver) {
+      const resolve = this._utteranceDoneResolver;
+      this._utteranceDoneResolver = null;
+      resolve(false);
+    }
+    this._currentUtterance = null;
+    if (
+      typeof window !== 'undefined' &&
+      'speechSynthesis' in window &&
+      (window.speechSynthesis.speaking || window.speechSynthesis.pending)
+    ) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {}
     }
   }
 
@@ -222,24 +241,73 @@ export class FeedbackEngine {
   }
 
   /**
-   * Speaks a short local safety announcement (used for offline fail-safes, privacy pause,
-   * or Deaf/HoH "Speak Aloud" quick replies).
+   * Speaks a short local safety or UI menu announcement (used for offline fail-safes,
+   * privacy pause, Deaf/HoH "Speak Aloud" replies, and HoH / XR menu option readouts).
+   * Returns a Promise that resolves once speech completes (or immediately if skipped).
    */
   speakLocal(text, { force = false, interrupt = false } = {}) {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window) || !text) {
-      return;
+    const clean = String(text || '').trim();
+    if (
+      typeof window === 'undefined' ||
+      !('speechSynthesis' in window) ||
+      !clean
+    ) {
+      return Promise.resolve(false);
     }
-    if (!force && !this.profile?.outputs?.spokenAudio) return;
+    if (!force && !this.profile?.outputs?.spokenAudio) {
+      return Promise.resolve(false);
+    }
 
     if (interrupt) {
       this.flushAudio();
     } else if (this.activeSources.size > 0) {
       // Do not layer local OS speech synthesis on top of active Gemini Live voice playback
-      return;
+      return Promise.resolve(false);
     }
-    const utterance = new SpeechSynthesisUtterance(text);
-    utterance.rate = Math.min(1.8, Math.max(0.75, Number(this.profile?.speechRate || 1.0)));
-    window.speechSynthesis.speak(utterance);
+
+    return new Promise((resolve) => {
+      try {
+        window.speechSynthesis.resume?.();
+        const utterance = new SpeechSynthesisUtterance(clean);
+        const rate = Math.min(
+          1.8,
+          Math.max(0.75, Number(this.profile?.speechRate || 1.0))
+        );
+        utterance.rate = rate;
+        this._currentUtterance = utterance;
+
+        let settled = false;
+        const finish = (completed) => {
+          if (settled) return;
+          settled = true;
+          if (this._utteranceTimer) {
+            clearTimeout(this._utteranceTimer);
+            this._utteranceTimer = null;
+          }
+          if (this._currentUtterance === utterance) {
+            this._currentUtterance = null;
+          }
+          if (this._utteranceDoneResolver === finish) {
+            this._utteranceDoneResolver = null;
+          }
+          resolve(completed);
+        };
+
+        this._utteranceDoneResolver = finish;
+        utterance.onend = () => finish(true);
+        utterance.onerror = () => finish(false);
+
+        const maxDurationMs = Math.min(
+          9000,
+          Math.max(1200, Math.round((clean.length * 75) / rate) + 700)
+        );
+        this._utteranceTimer = setTimeout(() => finish(true), maxDurationMs);
+
+        window.speechSynthesis.speak(utterance);
+      } catch {
+        resolve(false);
+      }
+    });
   }
 
   /**

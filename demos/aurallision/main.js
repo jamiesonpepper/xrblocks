@@ -6,19 +6,20 @@
  * Jetpack Glimmer aesthetic across WebXR headsets, desktop, and mobile browsers.
  */
 
+import { GoogleGenAI } from '@google/genai';
 import * as THREE from 'three';
 import { FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
 import * as xb from 'xrblocks';
-import { AuthVaultService } from './services/auth-vault.js?v=16';
+import { AuthVaultService } from './services/auth-vault.js?v=17';
 import {
   createDefaultProfile,
   normalizeProfile,
   hasHardOfHearingOptions,
   parseTriggerPhrases,
-} from './services/profile-config.js?v=16';
-import { FeedbackEngine } from './services/feedback-engine.js?v=16';
-import { GeminiLiveGuardian } from './services/gemini-live-guardian.js?v=16';
-import { LocalReflexEngine } from './services/local-reflex-engine.js?v=16';
+} from './services/profile-config.js?v=17';
+import { FeedbackEngine } from './services/feedback-engine.js?v=17';
+import { GeminiLiveGuardian } from './services/gemini-live-guardian.js?v=17';
+import { LocalReflexEngine } from './services/local-reflex-engine.js?v=17';
 import {
   OPTICS_MODES,
   detectBrowserDeviceProfile,
@@ -26,7 +27,7 @@ import {
   getEffectiveOpticsMode,
   loadSavedOpticsOverride,
   saveOpticsOverride,
-} from './services/device-profile.js?v=16';
+} from './services/device-profile.js?v=17';
 import {
   VDO_VIEWPORT_POSITIONS,
   parseVdoNinjaInput,
@@ -35,12 +36,12 @@ import {
   clearSavedVdoNinjaLink,
   loadVdoViewportPrefs,
   saveVdoViewportPrefs,
-} from './services/vdo-ninja-camera.js?v=16';
+} from './services/vdo-ninja-camera.js?v=17';
 import {
   VoiceMenuNavigator,
   VOICE_COMMAND_CHEATSHEET,
-} from './services/voice-menu-navigator.js?v=16';
-import { AurallisionSpatialHud } from './xr/aurallision-hud.js?v=16';
+} from './services/voice-menu-navigator.js?v=17';
+import { AurallisionSpatialHud } from './xr/aurallision-hud.js?v=17';
 
 // Self-heal if a browser initially loaded a pre-fix cached index.html from disk cache:
 // strip any legacy rear-cam training elements immediately and refresh the cached HTML once.
@@ -61,8 +62,8 @@ if (typeof document !== 'undefined') {
     });
   if (foundStaleTrainingDom && typeof window !== 'undefined') {
     try {
-      if (sessionStorage.getItem('aurallision_html_revalidated') !== 'v16') {
-        sessionStorage.setItem('aurallision_html_revalidated', 'v16');
+      if (sessionStorage.getItem('aurallision_html_revalidated') !== 'v17') {
+        sessionStorage.setItem('aurallision_html_revalidated', 'v17');
         fetch(window.location.pathname, { cache: 'reload' })
           .then(() => window.location.reload())
           .catch(() => {});
@@ -75,6 +76,8 @@ let edgeGlowTimer = null;
 let vdoInputDebounceTimer = null;
 let vdoSetupPreviewTimer = null;
 let voiceStatusPillTimer = null;
+let activeDictationGeneration = 0;
+let cancelActiveAudioDictation = null;
 let xrInitialized = false;
 let xrInitPromise = null;
 let currentProfile = createDefaultProfile(['deaf_hoh']);
@@ -455,13 +458,15 @@ const spatialHud = new AurallisionSpatialHud({
     els.xrKeyboardBridge.value = '';
     els.xrKeyboardBridge.blur();
   },
-  onFocusTextInput: (target = 'ask', initialValue = '') => {
+  onFocusTextInput: (target = 'ask', initialValue = undefined) => {
     els.xrKeyboardBridge.dataset.inputTarget = target;
     els.xrKeyboardBridge.value =
-      initialValue ||
-      (target === 'train' ? spatialHud.trainDraftLabel : spatialHud.draftText) ||
-      '';
-    els.xrKeyboardBridge.focus({ preventScroll: true });
+      typeof initialValue === 'string'
+        ? initialValue
+        : (target === 'train' ? spatialHud.trainDraftLabel : spatialHud.draftText) || '';
+    if (!xb.core?.renderer?.xr?.isPresenting) {
+      els.xrKeyboardBridge.focus({ preventScroll: true });
+    }
   },
   onEnterXR: () => {
     requestImmersiveXRWithGesture();
@@ -485,7 +490,46 @@ const spatialHud = new AurallisionSpatialHud({
   onRemoveLastModel: () => {
     removeLastLocalModelFromHud();
   },
+  onMenuAnnouncement: ({ spoken, caption, interrupt = true }) => {
+    announceMenuGuidance(spoken, { caption, interrupt });
+  },
 });
+
+/**
+ * Returns true when interactive menu options, submenus, and trainer prompts should be read aloud:
+ * enabled whenever Spoken Audio, Deaf / Hard of Hearing options, or Voice Menu Navigation are active.
+ */
+function shouldReadMenuAloud() {
+  return Boolean(
+    currentProfile?.outputs?.spokenAudio ||
+      hasHardOfHearingOptions(currentProfile) ||
+      voiceNav?.enabled
+  );
+}
+
+function announceMenuGuidance(
+  spokenText,
+  { caption = null, interrupt = true } = {}
+) {
+  const spoken = String(spokenText || '').trim();
+  if (!spoken) return Promise.resolve(false);
+
+  const captionLine = String(caption ?? spoken).trim();
+  if (
+    captionLine &&
+    (currentProfile?.outputs?.liveCaptions ||
+      hasHardOfHearingOptions(currentProfile))
+  ) {
+    spatialHud.setCaption(captionLine);
+  }
+  if (els.srPolite) {
+    els.srPolite.textContent = spoken;
+  }
+  if (shouldReadMenuAloud()) {
+    return feedback.speakLocal(spoken, { force: true, interrupt });
+  }
+  return Promise.resolve(false);
+}
 
 function applyVdoViewportPrefs(nextPrefs) {
   vdoViewportPrefs = saveVdoViewportPrefs(nextPrefs);
@@ -1166,6 +1210,7 @@ authVault.onChange(async (state) => {
     spatialHud.setActiveVisible(false);
     spatialHud.setMenuExpanded(false);
     spatialHud.setTrainerPanelOpen(false);
+    spatialHud.closeNamePrompt({ silent: true });
     clearEdgeGlows();
     els.setupOverlay.hidden = false;
     els.unauthPanel.hidden = false;
@@ -1477,31 +1522,363 @@ if (els.optWebaiAudio || els.optWebaiVideo || els.optWebaiFace) {
 }
 
 /**
- * Hands-free voice dictation for Person / Cue Name inside the 3D Spatial XR Trainer Card.
+ * Encodes 16 kHz mono 16-bit PCM samples into a base64-encoded standard RIFF WAV file.
  */
-function toggleXrTrainNameDictation() {
-  if (spatialHud.dictatingTrainName) {
-    voiceNav.cancelNameDictation(false);
-    spatialHud.setDictatingTrainName(false);
-    showVoiceToast('Name Dictation Cancelled');
-    return;
+function encodePcm16kToWavBase64(pcmSamples) {
+  const numSamples = pcmSamples.length;
+  const byteRate = 16000 * 2;
+  const dataBytes = numSamples * 2;
+  const buf = new ArrayBuffer(44 + dataBytes);
+  const view = new DataView(buf);
+  const writeStr = (offset, str) => {
+    for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+  };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + dataBytes, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // Mono
+  view.setUint32(24, 16000, true);
+  view.setUint32(28, byteRate, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, dataBytes, true);
+  let outOffset = 44;
+  for (let i = 0; i < numSamples; i++) {
+    view.setInt16(outOffset, pcmSamples[i], true);
+    outOffset += 2;
   }
-  voiceNav.nudgeFromUserGesture();
-  spatialHud.setDictatingTrainName(true);
-  feedback.playEarcon('active');
-  showVoiceToast('Speak Name Now...');
-  voiceNav.startNameDictation((capturedName) => {
-    spatialHud.setDictatingTrainName(false);
-    if (capturedName) {
-      spatialHud.setTrainDraftLabel(capturedName);
-      if (els.faceNameInput) els.faceNameInput.value = capturedName;
-      if (els.cueLabelInput) els.cueLabelInput.value = capturedName;
-      feedback.playEarcon('active');
-      showVoiceToast(`Name: "${capturedName}"`);
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+/**
+ * Direct microphone PCM -> Gemini Flash audio recognizer for spoken name dictation.
+ * Works inside immersive WebXR on Meta Quest 3, Galaxy XR, and XREAL Aura where
+ * webkitSpeechRecognition is unavailable or hardware-locked, reusing Guardian's open
+ * 16 kHz PCM stream with zero extra getUserMedia contention when Guardian is running.
+ */
+async function captureSpokenNameDirectAudio({ isCancelled }) {
+  const apiKey = authVault.getGeminiApiKey();
+  if (!apiKey || apiKey.length < 10) return '';
+
+  const pcmSamples = await new Promise((resolve) => {
+    const preRoll = new Int16Array(5600); // ~350ms pre-roll so initial consonant is never clipped
+    let preRollFilled = 0;
+    const speechChunks = [];
+    let speechSampleCount = 0;
+    let voiceStarted = false;
+    let lastVoiceAt = 0;
+    const startedWaitAt = Date.now();
+    let settled = false;
+    let removeTap = null;
+    let tempCleanup = null;
+
+    const finishCapture = (samples) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(maxWaitTimer);
+      if (removeTap) removeTap();
+      if (tempCleanup) tempCleanup();
+      cancelActiveAudioDictation = null;
+      resolve(samples);
+    };
+
+    cancelActiveAudioDictation = () => finishCapture(null);
+
+    const onPcmChunk = (int16) => {
+      if (settled || isCancelled()) {
+        finishCapture(null);
+        return;
+      }
+      if (!int16?.length) return;
+
+      let sumSq = 0;
+      for (let i = 0; i < int16.length; i++) {
+        const v = int16[i] / 32768.0;
+        sumSq += v * v;
+      }
+      const rms = Math.sqrt(sumSq / int16.length);
+      const now = Date.now();
+
+      if (!voiceStarted) {
+        if (rms >= 0.011) {
+          voiceStarted = true;
+          lastVoiceAt = now;
+          if (preRollFilled > 0) {
+            speechChunks.push(preRoll.slice(preRoll.length - preRollFilled));
+            speechSampleCount += preRollFilled;
+          }
+          speechChunks.push(new Int16Array(int16));
+          speechSampleCount += int16.length;
+        } else {
+          // Maintain sliding 350ms pre-roll buffer
+          if (int16.length >= preRoll.length) {
+            preRoll.set(int16.subarray(int16.length - preRoll.length));
+            preRollFilled = preRoll.length;
+          } else {
+            preRoll.copyWithin(0, int16.length);
+            preRoll.set(int16, preRoll.length - int16.length);
+            preRollFilled = Math.min(preRoll.length, preRollFilled + int16.length);
+          }
+          if (now - startedWaitAt > 6500) {
+            finishCapture(null);
+          }
+        }
+        return;
+      }
+
+      speechChunks.push(new Int16Array(int16));
+      speechSampleCount += int16.length;
+      if (rms >= 0.009) {
+        lastVoiceAt = now;
+      }
+
+      // Complete once 850ms of silence follows >=250ms of speech, or after 3.4s of speech
+      if (
+        (speechSampleCount >= 4000 && now - lastVoiceAt >= 850) ||
+        speechSampleCount >= 54400
+      ) {
+        const merged = new Int16Array(speechSampleCount);
+        let offset = 0;
+        for (const c of speechChunks) {
+          merged.set(c, offset);
+          offset += c.length;
+        }
+        finishCapture(merged);
+      }
+    };
+
+    const maxWaitTimer = setTimeout(() => {
+      if (voiceStarted && speechSampleCount >= 3200) {
+        const merged = new Int16Array(speechSampleCount);
+        let offset = 0;
+        for (const c of speechChunks) {
+          merged.set(c, offset);
+          offset += c.length;
+        }
+        finishCapture(merged);
+      } else {
+        finishCapture(null);
+      }
+    }, 7800);
+
+    if (guardian.shouldRun && guardian.hasMic && guardian.captureAudioCtx) {
+      removeTap = guardian.addPcmTap(onPcmChunk);
+    } else if (navigator.mediaDevices?.getUserMedia) {
+      navigator.mediaDevices
+        .getUserMedia({
+          audio: {
+            sampleRate: 16000,
+            channelCount: 1,
+            echoCancellation: true,
+            noiseSuppression: true,
+          },
+        })
+        .then(async (stream) => {
+          if (settled || isCancelled()) {
+            stream.getTracks().forEach((t) => t.stop());
+            return;
+          }
+          const AudioCtx = window.AudioContext || window.webkitAudioContext;
+          const ctx = new AudioCtx({ sampleRate: 16000 });
+          if (ctx.state === 'suspended') await ctx.resume().catch(() => {});
+          const src = ctx.createMediaStreamSource(stream);
+          const proc = ctx.createScriptProcessor(2048, 1, 1);
+          proc.onaudioprocess = (ev) => {
+            const ch = ev.inputBuffer.getChannelData(0);
+            const pcm = new Int16Array(ch.length);
+            for (let i = 0; i < ch.length; i++) {
+              const s = Math.max(-1, Math.min(1, ch[i]));
+              pcm[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+            }
+            onPcmChunk(pcm);
+          };
+          src.connect(proc);
+          proc.connect(ctx.destination);
+          tempCleanup = () => {
+            try {
+              proc.disconnect();
+              src.disconnect();
+            } catch {}
+            ctx.close().catch(() => {});
+            stream.getTracks().forEach((t) => t.stop());
+          };
+        })
+        .catch(() => finishCapture(null));
     } else {
-      showVoiceToast('No Name Heard');
+      finishCapture(null);
     }
   });
+
+  if (!pcmSamples || !pcmSamples.length || isCancelled()) return '';
+
+  const wavBase64 = encodePcm16kToWavBase64(pcmSamples);
+  const ai = new GoogleGenAI({ apiKey });
+  for (const modelName of ['gemini-2.5-flash', 'gemini-2.0-flash']) {
+    if (isCancelled()) return '';
+    try {
+      const resp = await ai.models.generateContent({
+        model: modelName,
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              { inlineData: { mimeType: 'audio/wav', data: wavBase64 } },
+              {
+                text: 'Transcribe ONLY the short spoken person name or sound/visual cue name in this audio (1 to 4 words max, Title Case, no quotes or punctuation). Strip prefixes like "name is" or "call it". If only silence, coughs, or background noise are present, reply with the single word NONE.',
+              },
+            ],
+          },
+        ],
+      });
+      const raw = String(resp?.text || '')
+        .replace(/^(?:the\s+name\s+is|name\s+is|call\s+them|call\s+it|named)\s+/i, '')
+        .replace(/[^\p{L}\p{N}\s'-]/gu, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 48);
+      if (!raw || /^none$/i.test(raw)) return '';
+      return raw;
+    } catch (err) {
+      console.warn(`[Aurallision] Spoken name transcription (${modelName}) warning:`, err?.message || err);
+    }
+  }
+  return '';
+}
+
+/**
+ * Hands-free voice dictation for Person / Cue Name inside the 3D Spatial XR Trainer Card & 3D Keyboard Prompt.
+ * Combines live SpeechRecognition / Gemini Live transcript capture WITH direct 16 kHz PCM audio -> Gemini Flash
+ * transcription so spoken names are reliably picked up on Quest 3, Galaxy XR, XREAL Aura, and 2D browsers.
+ */
+async function toggleXrTrainNameDictation() {
+  if (spatialHud.dictatingTrainName) {
+    activeDictationGeneration++;
+    voiceNav.cancelNameDictation(false);
+    cancelActiveAudioDictation?.();
+    spatialHud.setDictatingTrainName(false);
+    showVoiceToast('Name Dictation Cancelled');
+    announceMenuGuidance('Name dictation cancelled.', {
+      caption: 'Name Dictation Cancelled',
+    });
+    return;
+  }
+
+  const gen = ++activeDictationGeneration;
+  voiceNav.nudgeFromUserGesture();
+  guardian.suppressCurrentTurnOutput(11000);
+  guardian.resetCurrentInputTurn();
+  spatialHud.setDictatingTrainName(true);
+  showVoiceToast('Speak Name Now...');
+
+  // Finish speaking the short prompt BEFORE opening mic capture so headset speakers never self-transcribe
+  await Promise.race([
+    announceMenuGuidance('Say the name now.', {
+      caption: '🎙 Listening — say the person or cue name now...',
+      interrupt: true,
+    }),
+    new Promise((r) => setTimeout(r, 1250)),
+  ]);
+  if (gen !== activeDictationGeneration) return;
+
+  feedback.playEarcon('active');
+  feedback.triggerHaptics('paused');
+  guardian.resetCurrentInputTurn();
+
+  let resolved = false;
+  const finishWithName = (rawCaptured) => {
+    if (resolved || gen !== activeDictationGeneration) return;
+    resolved = true;
+    activeDictationGeneration++;
+    voiceNav.cancelNameDictation(false);
+    cancelActiveAudioDictation?.();
+    spatialHud.setDictatingTrainName(false);
+
+    const cleanName = String(rawCaptured || '').trim();
+    if (cleanName) {
+      spatialHud.setTrainDraftLabel(cleanName);
+      if (els.faceNameInput) els.faceNameInput.value = cleanName;
+      if (els.cueLabelInput) els.cueLabelInput.value = cleanName;
+      if (
+        els.xrKeyboardBridge &&
+        els.xrKeyboardBridge.dataset.inputTarget === 'train'
+      ) {
+        els.xrKeyboardBridge.value = cleanName;
+      }
+      feedback.playEarcon('active');
+      feedback.triggerHaptics('tier2');
+      showVoiceToast(`Name: "${cleanName}"`);
+      const nextHint =
+        spatialHud.keyboardOpen && spatialHud.pendingTrainKind
+          ? `Name set to ${cleanName}. Select Start to begin training.`
+          : `Name set to ${cleanName}.`;
+      announceMenuGuidance(nextHint, {
+        caption: `✓ Name: "${cleanName}"${
+          spatialHud.keyboardOpen && spatialHud.pendingTrainKind
+            ? ' — Tap Start to record'
+            : ''
+        }`,
+      });
+    } else {
+      showVoiceToast('No Name Heard');
+      announceMenuGuidance(
+        'No name heard. Select Speak Name to try again or type on the keyboard.',
+        { caption: 'No name heard — tap Speak Name again or use keyboard' }
+      );
+    }
+  };
+
+  // Path 1: Instant browser SpeechRecognition / Gemini Live inputAudioTranscription
+  let path1FinishedEmpty = false;
+  let path2FinishedEmpty = false;
+  const hasDirectAudioFallback = Boolean(
+    authVault.getGeminiApiKey()?.length >= 10
+  );
+
+  voiceNav.startNameDictation(
+    (capturedName) => {
+      if (capturedName) {
+        finishWithName(capturedName);
+      } else {
+        path1FinishedEmpty = true;
+        if (!hasDirectAudioFallback || path2FinishedEmpty) {
+          finishWithName('');
+        }
+      }
+    },
+    { timeoutMs: 8500, currentTurnText: guardian.currentInputText }
+  );
+
+  // Path 2: Direct 16 kHz PCM audio -> Gemini Flash recognizer (guarantees capture on Quest 3 / WebXR)
+  if (hasDirectAudioFallback) {
+    captureSpokenNameDirectAudio({
+      isCancelled: () => resolved || gen !== activeDictationGeneration,
+    })
+      .then((audioName) => {
+        if (resolved || gen !== activeDictationGeneration) return;
+        if (audioName) {
+          finishWithName(audioName);
+        } else {
+          path2FinishedEmpty = true;
+          if (path1FinishedEmpty || !voiceNav.isDictatingName) {
+            finishWithName('');
+          }
+        }
+      })
+      .catch(() => {
+        path2FinishedEmpty = true;
+        if (path1FinishedEmpty) finishWithName('');
+      });
+  }
 }
 
 /**
@@ -1610,14 +1987,9 @@ async function startLocalModelTraining({
       }
       return false;
     }
-    // In 3D XR or Voice without a typed name, auto-assign a clean default label so 1-tap XR training works instantly
-    if (kind === 'face') {
-      resolvedLabel = `Person ${(localReflex.trainedFaces?.length || 0) + 1}`;
-    } else if (kind === 'video') {
-      resolvedLabel = `Front Cue ${(localReflex.trainedClasses?.length || 0) + 1}`;
-    } else {
-      resolvedLabel = `Sound ${(localReflex.trainedClasses?.length || 0) + 1}`;
-    }
+    // In 3D XR HUD / Submenu, bring up the interactive 3D Spatial Keyboard & Voice Name Prompt!
+    spatialHud.openNamePrompt({ pendingKind: kind });
+    return false;
   }
 
   if (els.trainFaceBtn) els.trainFaceBtn.disabled = true;
@@ -1688,12 +2060,10 @@ async function startLocalModelTraining({
         holdMs: 4200,
       });
       feedback.playEarcon('active');
-      if (currentProfile.outputs?.spokenAudio) {
-        feedback.speakLocal(`Enrolled face model for ${person.label}.`, {
-          force: false,
-          interrupt: false,
-        });
-      }
+      announceMenuGuidance(`Enrolled face model for ${person.label}.`, {
+        caption: `✓ Enrolled FaceID: "${person.label}"`,
+        interrupt: false,
+      });
       return true;
     }
 
@@ -1752,9 +2122,10 @@ async function startLocalModelTraining({
       holdMs: 4200,
     });
     feedback.playEarcon('active');
-    if (currentProfile.outputs?.spokenAudio) {
-      feedback.speakLocal(`Trained ${cue.label}.`, { force: false, interrupt: false });
-    }
+    announceMenuGuidance(`Trained ${cue.label}.`, {
+      caption: `✓ Trained Cue: "${cue.label}"`,
+      interrupt: false,
+    });
     return true;
   } catch (err) {
     const errMsg = err?.message || 'Could not train local model.';
@@ -2007,7 +2378,11 @@ els.xrKeyboardBridge.addEventListener('keydown', (e) => {
     const target = els.xrKeyboardBridge.dataset.inputTarget || 'ask';
     if (target === 'train') {
       spatialHud.setTrainDraftLabel(text);
-      spatialHud.setInputFocused(false);
+      if (spatialHud.keyboardOpen) {
+        spatialHud.confirmNamePrompt();
+      } else {
+        spatialHud.setInputFocused(false);
+      }
     } else if (text) {
       guardian.sendTextPrompt(text);
       els.xrKeyboardBridge.value = '';
@@ -2017,13 +2392,19 @@ els.xrKeyboardBridge.addEventListener('keydown', (e) => {
     els.xrKeyboardBridge.blur();
   } else if (e.key === 'Escape') {
     e.preventDefault();
-    spatialHud.setInputFocused(false);
+    if (spatialHud.keyboardOpen) {
+      spatialHud.closeNamePrompt();
+    } else {
+      spatialHud.setInputFocused(false);
+    }
     els.xrKeyboardBridge.blur();
   }
 });
 
 els.xrKeyboardBridge.addEventListener('blur', () => {
-  spatialHud.setInputFocused(false);
+  if (!spatialHud.keyboardOpen) {
+    spatialHud.setInputFocused(false);
+  }
 });
 
 // Keyboard shortcuts for desktop & assistive keyboards
@@ -2034,11 +2415,43 @@ window.addEventListener('keydown', (e) => {
   ) {
     return;
   }
+  if (spatialHud.keyboardOpen) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      spatialHud.closeNamePrompt();
+      return;
+    }
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      spatialHud.confirmNamePrompt();
+      return;
+    }
+    if (e.key === 'Backspace') {
+      e.preventDefault();
+      const next = spatialHud.trainDraftLabel.slice(0, -1);
+      spatialHud.setTrainDraftLabel(next);
+      return;
+    }
+    if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      if (e.key === ' ') {
+        if (spatialHud.trainDraftLabel && !spatialHud.trainDraftLabel.endsWith(' ')) {
+          spatialHud.setTrainDraftLabel(`${spatialHud.trainDraftLabel} `.slice(0, 48));
+        }
+      } else if (/^[\p{L}\p{N}'-]$/u.test(e.key)) {
+        spatialHud._appendKeyboardChar(e.key);
+      }
+      return;
+    }
+  }
   if (e.key === 'Escape' || e.key === ' ') {
     feedback.flushAudio();
     clearEdgeGlows();
     spatialHud.dismissAlert();
     if (e.key === 'Escape') {
+      if (spatialHud.keyboardOpen) {
+        spatialHud.closeNamePrompt();
+      }
       if (spatialHud.showTrainerPanel) {
         spatialHud.setTrainerPanelOpen(false);
       }
@@ -2115,8 +2528,26 @@ function executeVoiceMenuCommand(cmd) {
       showVoiceToast('Closed XR Local Trainer');
       break;
     case 'dictate_train_name':
-      spatialHud.setTrainerPanelOpen(true);
+      if (!spatialHud.showTrainerPanel && !spatialHud.keyboardOpen) {
+        spatialHud.setTrainerPanelOpen(true);
+      }
       toggleXrTrainNameDictation();
+      break;
+    case 'kb_confirm':
+      spatialHud.confirmNamePrompt();
+      break;
+    case 'kb_cancel':
+      spatialHud.closeNamePrompt();
+      break;
+    case 'kb_backspace': {
+      const trimmed = spatialHud.trainDraftLabel.slice(0, -1);
+      spatialHud.setTrainDraftLabel(trimmed);
+      showVoiceToast('Backspace');
+      break;
+    }
+    case 'kb_clear':
+      spatialHud.setTrainDraftLabel('');
+      showVoiceToast('Name Cleared');
       break;
     case 'train_face':
       if (cmd.targetLabel) spatialHud.setTrainDraftLabel(cmd.targetLabel);
@@ -2320,11 +2751,11 @@ function executeVoiceMenuCommand(cmd) {
       showVoiceToast('Entering XR');
       break;
     case 'voice_help':
-      spatialHud.setCaption(VOICE_COMMAND_CHEATSHEET);
+      announceMenuGuidance(VOICE_COMMAND_CHEATSHEET, {
+        caption: VOICE_COMMAND_CHEATSHEET,
+        interrupt: true,
+      });
       setSetupFeedback(VOICE_COMMAND_CHEATSHEET, false);
-      if (currentProfile.outputs?.spokenAudio) {
-        feedback.speakLocal(VOICE_COMMAND_CHEATSHEET, { force: true, interrupt: true });
-      }
       showVoiceToast('Showing Voice Commands');
       break;
     case 'voice_nav_off':
@@ -2341,6 +2772,7 @@ function executeVoiceMenuCommand(cmd) {
 const voiceNav = new VoiceMenuNavigator({
   getContext: () => ({
     hudActive: Boolean(spatialHud.hudRoot?.visible),
+    keyboardOpen: Boolean(spatialHud.keyboardOpen),
     menuExpanded: Boolean(spatialHud.menuExpanded),
     trainerOpen: Boolean(spatialHud.showTrainerPanel),
     phrasesOpen: Boolean(spatialHud.showPhrasesPanel),
@@ -2381,9 +2813,10 @@ if (els.voiceCommandsBtn) {
   els.voiceCommandsBtn.addEventListener('click', () => {
     voiceNav.nudgeFromUserGesture();
     setSetupFeedback(VOICE_COMMAND_CHEATSHEET, false);
-    if (currentProfile.outputs?.spokenAudio) {
-      feedback.speakLocal(VOICE_COMMAND_CHEATSHEET, { force: true, interrupt: true });
-    }
+    announceMenuGuidance(VOICE_COMMAND_CHEATSHEET, {
+      caption: VOICE_COMMAND_CHEATSHEET,
+      interrupt: true,
+    });
   });
 }
 

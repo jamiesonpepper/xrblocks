@@ -77,6 +77,21 @@ body {
   border: 0;
 }
 
+.xr-keyboard-bridge {
+  position: fixed;
+  bottom: 4px;
+  left: 50%;
+  width: 120px;
+  height: 28px;
+  transform: translateX(-50%);
+  opacity: 0.001;
+  pointer-events: none;
+  z-index: -1;
+  border: 0;
+  background: transparent;
+  color: transparent;
+}
+
 /* Offscreen Sensor Video Feeds:
    Kept inside viewport (0,0) at 2x2px with 0.001 opacity so Chromium never throttles
    WebRTC VideoTexture uploads while remaining completely invisible to the user. */

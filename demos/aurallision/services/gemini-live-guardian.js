@@ -134,6 +134,7 @@ export class GeminiLiveGuardian {
     this._lastPresenceContextSig = '';
     this._lastPresenceContextAt = 0;
     this._muteModelTurnUntil = 0;
+    this._pcmTaps = new Set();
 
     // Reconnection backoff
     this.reconnectAttempts = 0;
@@ -647,7 +648,30 @@ export class GeminiLiveGuardian {
     this.audioNode = processor;
   }
 
+  /**
+   * Registers a temporary 16 kHz mono Int16 PCM tap on Guardian's open microphone stream
+   * so spoken-name dictation can capture audio without opening a second competing getUserMedia stream.
+   */
+  addPcmTap(fn) {
+    if (typeof fn === 'function') {
+      this._pcmTaps.add(fn);
+    }
+    return () => this._pcmTaps.delete(fn);
+  }
+
+  resetCurrentInputTurn() {
+    this.currentInputText = '';
+  }
+
   _sendPcmBuffer(arrayBuffer) {
+    if (this._pcmTaps.size > 0 && arrayBuffer) {
+      const pcmView = new Int16Array(arrayBuffer);
+      for (const tap of this._pcmTaps) {
+        try {
+          tap(pcmView);
+        } catch {}
+      }
+    }
     if (this.isPaused || !this.shouldRun) return;
 
     // Always feed local WebAI audio reflex first (operates sub-50ms even when offline!)
