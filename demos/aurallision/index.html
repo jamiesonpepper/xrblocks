@@ -10,7 +10,7 @@
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
     <meta http-equiv="Pragma" content="no-cache" />
     <meta http-equiv="Expires" content="0" />
-    <link rel="stylesheet" href="styles.css?v=17" />
+    <link rel="stylesheet" href="styles.css?v=18" />
     <script>
       window.litDisableBundleWarning = true;
     </script>
@@ -569,6 +569,19 @@
               Trains exclusively via Microphone &amp; Front-Facing Camera (also available directly on the 3D XR HUD via the "+ Train" button); f16 weights sync to Firestore.
             </p>
 
+            <div id="cues-mgmt-row" class="model-mgmt-header" hidden>
+              <span id="cues-mgmt-summary" class="hint-text" style="margin: 0">
+                Custom Sound &amp; Video Cues (0)
+              </span>
+              <button
+                id="clear-cues-btn"
+                type="button"
+                class="glimmer-btn compact model-clear-btn"
+              >
+                Clear All Cues
+              </button>
+            </div>
+
             <div
               id="trained-cues-list"
               class="cue-chip-list"
@@ -604,11 +617,38 @@
                 </p>
               </div>
 
+              <div id="faces-mgmt-row" class="model-mgmt-header" hidden>
+                <span id="faces-mgmt-summary" class="hint-text" style="margin: 0">
+                  Enrolled FaceID Profiles (0)
+                </span>
+                <button
+                  id="clear-faces-btn"
+                  type="button"
+                  class="glimmer-btn compact model-clear-btn"
+                >
+                  Clear All Faces
+                </button>
+              </div>
+
               <div
                 id="trained-faces-list"
                 class="cue-chip-list"
                 aria-label="Enrolled local FaceID profiles stored in Firestore"
               ></div>
+            </div>
+
+            <!-- Global Trained Weights & Trainings Reset Bar -->
+            <div id="weights-vault-bar" class="weights-vault-bar" hidden>
+              <span id="weights-vault-summary" class="hint-text" style="margin: 0">
+                Firestore f16 weights active
+              </span>
+              <button
+                id="clear-all-weights-btn"
+                type="button"
+                class="glimmer-btn compact model-clear-btn"
+              >
+                Clear All Weights &amp; Trainings
+              </button>
             </div>
           </details>
         </section>
@@ -629,6 +669,6 @@
       </div>
     </div>
 
-    <script type="module" src="main.js?v=17"></script>
+    <script type="module" src="main.js?v=18"></script>
   </body>
 </html>

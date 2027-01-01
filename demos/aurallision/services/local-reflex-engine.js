@@ -107,7 +107,7 @@ export class LocalReflexEngine {
 
   ensureWorker() {
     if (this.worker) return this.worker;
-    const workerUrl = new URL('./local-reflex-worker.js?v=17', import.meta.url);
+    const workerUrl = new URL('./local-reflex-worker.js?v=18', import.meta.url);
     // Classic Worker (not type: 'module') so MediaPipe's internal `importScripts` WASM loader works natively
     this.worker = new Worker(workerUrl);
     this.worker.addEventListener('message', (ev) => this._handleWorkerMessage(ev.data || {}));
@@ -625,25 +625,85 @@ export class LocalReflexEngine {
   }
 
   removeCue(cueId) {
-    if (!cueId) return;
+    if (!cueId) return false;
     this.ensureWorker().postMessage({ type: 'remove_cue', cueId });
+    return true;
+  }
+
+  renameCue(cueId, nextLabel) {
+    const clean = String(nextLabel || '').trim().slice(0, 48);
+    if (!cueId || !clean) return false;
+    this.ensureWorker().postMessage({ type: 'rename_cue', cueId, label: clean });
+    return true;
+  }
+
+  removeCueByName(nameQuery) {
+    const q = String(nameQuery || '').trim().toLowerCase();
+    if (!q) return null;
+    const match =
+      this.trainedClasses.find((c) => c.label.toLowerCase() === q) ||
+      this.trainedClasses.find((c) => c.label.toLowerCase().includes(q));
+    if (!match) return null;
+    this.removeCue(match.id);
+    return { kind: 'cue', id: match.id, label: match.label };
   }
 
   clearAllCues() {
+    const count = this.trainedClasses.length;
     this.ensureWorker().postMessage({ type: 'clear_cues' });
+    return count;
   }
 
   removeFace(faceId) {
-    if (!faceId) return;
+    if (!faceId) return false;
     this.activePresentFaces = this.activePresentFaces.filter((p) => p.id !== faceId);
     this.recentSeenFaces.delete(faceId);
     this.ensureWorker().postMessage({ type: 'remove_face', faceId });
+    return true;
+  }
+
+  renameFace(faceId, nextLabel) {
+    const clean = String(nextLabel || '').trim().slice(0, 48);
+    if (!faceId || !clean) return false;
+    this.activePresentFaces = this.activePresentFaces.map((p) =>
+      p.id === faceId ? { ...p, label: clean } : p
+    );
+    if (this.recentSeenFaces.has(faceId)) {
+      const prev = this.recentSeenFaces.get(faceId);
+      this.recentSeenFaces.set(faceId, { ...prev, label: clean });
+    }
+    this.ensureWorker().postMessage({ type: 'rename_face', faceId, label: clean });
+    return true;
+  }
+
+  removeFaceByName(nameQuery) {
+    const q = String(nameQuery || '').trim().toLowerCase();
+    if (!q) return null;
+    const match =
+      this.trainedFaces.find((f) => f.label.toLowerCase() === q) ||
+      this.trainedFaces.find((f) => f.label.toLowerCase().includes(q));
+    if (!match) return null;
+    this.removeFace(match.id);
+    return { kind: 'face', id: match.id, label: match.label };
   }
 
   clearAllFaces() {
+    const count = this.trainedFaces.length;
     this.activePresentFaces = [];
     this.recentSeenFaces.clear();
     this.ensureWorker().postMessage({ type: 'clear_faces' });
+    return count;
+  }
+
+  /**
+   * Clears ALL trained FaceID weights and custom Sound/Video cue weights locally and in Firestore.
+   */
+  clearAllWeights() {
+    const clearedFaces = this.trainedFaces.length;
+    const clearedCues = this.trainedClasses.length;
+    this.clearAllFaces();
+    this.clearAllCues();
+    return { clearedFaces, clearedCues, totalCleared: clearedFaces + clearedCues };
   }
 
   /**

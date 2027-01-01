@@ -1303,6 +1303,21 @@ function removeCustomCueById(cueId) {
   });
 }
 
+function renameCustomCueById(cueId, rawLabel) {
+  const cleanLabel = String(rawLabel || '').trim().slice(0, 48);
+  if (!cueId || !cleanLabel) return;
+  const idx = customModel.classes.findIndex((c) => c.id === cueId);
+  if (idx < 0) return;
+
+  customModel.classes = customModel.classes.map((c, i) =>
+    i === idx ? { ...c, label: cleanLabel } : c
+  );
+  self.postMessage({
+    type: 'weights_updated',
+    modelPayload: serializeCustomModelForFirestore(),
+  });
+}
+
 // ---------- Local Video Face Recognition Pipeline & Few-Shot Trainer ----------
 
 function extractAlignedFaceCrop(bitmap, detection) {
@@ -1965,6 +1980,21 @@ function removeFaceById(faceId) {
   });
 }
 
+function renameFaceById(faceId, rawLabel) {
+  const cleanLabel = String(rawLabel || '').trim().slice(0, 48);
+  if (!faceId || !cleanLabel) return;
+  const idx = faceModel.classes.findIndex((c) => c.id === faceId);
+  if (idx < 0) return;
+
+  faceModel.classes = faceModel.classes.map((c, i) =>
+    i === idx ? { ...c, label: cleanLabel } : c
+  );
+  self.postMessage({
+    type: 'face_weights_updated',
+    modelPayload: serializeFaceModelForFirestore(),
+  });
+}
+
 // ---------- Worker Message Router ----------
 
 let runtimeOpts = {
@@ -2011,6 +2041,11 @@ self.addEventListener('message', (ev) => {
 
     case 'remove_face': {
       removeFaceById(data.faceId);
+      break;
+    }
+
+    case 'rename_face': {
+      renameFaceById(data.faceId, data.label);
       break;
     }
 
@@ -2109,6 +2144,11 @@ self.addEventListener('message', (ev) => {
 
     case 'remove_cue': {
       removeCustomCueById(data.cueId);
+      break;
+    }
+
+    case 'rename_cue': {
+      renameCustomCueById(data.cueId, data.label);
       break;
     }
 

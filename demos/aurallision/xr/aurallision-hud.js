@@ -267,6 +267,9 @@ export class AurallisionSpatialHud extends xb.Script {
     onDictateTrainName,
     onQueryWhoIsHere,
     onRemoveLastModel,
+    onDeleteTrainedItem,
+    onRenameTrainedItem,
+    onClearWeights,
     onMenuAnnouncement,
   } = {}) {
     super();
@@ -287,6 +290,9 @@ export class AurallisionSpatialHud extends xb.Script {
     this.onDictateTrainName = onDictateTrainName || (() => {});
     this.onQueryWhoIsHere = onQueryWhoIsHere || (() => {});
     this.onRemoveLastModel = onRemoveLastModel || (() => {});
+    this.onDeleteTrainedItem = onDeleteTrainedItem || (() => {});
+    this.onRenameTrainedItem = onRenameTrainedItem || (() => {});
+    this.onClearWeights = onClearWeights || (() => {});
     this.onMenuAnnouncement = onMenuAnnouncement || (() => {});
     this.opticsMode = 'desktop_2d';
 
@@ -307,8 +313,13 @@ export class AurallisionSpatialHud extends xb.Script {
     this.menuExpanded = false;
     this.activeMenuTab = 'ask'; // 'ask' | 'prompts' | 'rear' | 'train'
     this.showTrainerPanel = false;
+    this.managerOpen = false;
+    this.managerPage = 0;
+    this._armedClearScope = null; // 'faces' | 'cues' | 'all' | null
+    this._armedClearTimer = null;
     this.keyboardOpen = false;
     this.pendingTrainKind = null; // 'face' | 'audio' | 'video' | null
+    this.pendingRenameTarget = null; // { kind, id, oldLabel } | null
     this.dictatingTrainName = false;
     this.enrolledModelsSummary = { faces: [], cues: [] };
     this.showHistoryPanel = false;
@@ -360,6 +371,7 @@ export class AurallisionSpatialHud extends xb.Script {
     this._buildBottomAnchorBar();
     this._buildExpandableMenu();
     this._buildTrainerPanel();
+    this._buildModelManagerPanel();
     this._buildKeyboardPromptPanel();
     this._buildPhrasesPanel();
     this._buildHistoryPanel();
@@ -775,7 +787,7 @@ export class AurallisionSpatialHud extends xb.Script {
       },
     });
 
-    // --- Row 2D: In-Headset Local Model Trainer (Front Camera FaceID, Sound, Front Video) ---
+    // --- Row 2D: In-Headset Local Model Trainer (Front Camera FaceID, Sound, Front Video, Manage) ---
     this.rowTrainGroup = new THREE.Group();
     this.rowTrainGroup.visible = false;
     this.menuGroup.add(this.rowTrainGroup);
@@ -784,14 +796,14 @@ export class AurallisionSpatialHud extends xb.Script {
       id: 'train_name_input',
       label: '',
       placeholder: 'Name / Cue...',
-      width: 0.212,
+      width: 0.168,
       height: 0.038,
-      x: -0.196,
+      x: -0.218,
       y: -0.026,
       z: 0.004,
-      canvasW: 540,
+      canvasW: 440,
       canvasH: 96,
-      fontSize: 27,
+      fontSize: 26,
       align: 'left',
       parent: this.rowTrainGroup,
       onClick: () => {
@@ -802,14 +814,14 @@ export class AurallisionSpatialHud extends xb.Script {
     this._registerButton({
       id: 'train_face_btn',
       label: '+ Face (5s)',
-      width: 0.124,
+      width: 0.112,
       height: 0.038,
-      x: -0.019,
+      x: -0.071,
       y: -0.026,
       z: 0.004,
-      canvasW: 310,
+      canvasW: 290,
       canvasH: 96,
-      fontSize: 26,
+      fontSize: 25,
       parent: this.rowTrainGroup,
       onClick: () => {
         this._triggerOrPromptTraining('face');
@@ -819,14 +831,14 @@ export class AurallisionSpatialHud extends xb.Script {
     this._registerButton({
       id: 'train_audio_btn',
       label: '+ Sound',
-      width: 0.118,
+      width: 0.102,
       height: 0.038,
-      x: 0.110,
+      x: 0.043,
       y: -0.026,
       z: 0.004,
-      canvasW: 300,
+      canvasW: 260,
       canvasH: 96,
-      fontSize: 27,
+      fontSize: 26,
       parent: this.rowTrainGroup,
       onClick: () => {
         this._triggerOrPromptTraining('audio');
@@ -836,17 +848,34 @@ export class AurallisionSpatialHud extends xb.Script {
     this._registerButton({
       id: 'train_video_btn',
       label: '+ Front Vid',
-      width: 0.128,
+      width: 0.112,
       height: 0.038,
-      x: 0.241,
+      x: 0.157,
       y: -0.026,
       z: 0.004,
-      canvasW: 320,
+      canvasW: 290,
       canvasH: 96,
-      fontSize: 26,
+      fontSize: 25,
       parent: this.rowTrainGroup,
       onClick: () => {
         this._triggerOrPromptTraining('video');
+      },
+    });
+
+    this.submenuManageButton = this._registerButton({
+      id: 'train_manage_btn',
+      label: 'Manage',
+      width: 0.088,
+      height: 0.038,
+      x: 0.264,
+      y: -0.026,
+      z: 0.004,
+      canvasW: 230,
+      canvasH: 96,
+      fontSize: 25,
+      parent: this.rowTrainGroup,
+      onClick: () => {
+        this.setManagerPanelOpen(true);
       },
     });
   }
@@ -987,7 +1016,7 @@ export class AurallisionSpatialHud extends xb.Script {
       },
     });
 
-    // Row 3: Live FaceID Query ("Who's Here?") & Quick Remove Last Model
+    // Row 3: Live FaceID Query ("Who's Here?") & Trained Models / Weights Manager
     this._registerButton({
       id: 'trainer_whos_here',
       label: "Who's Here?",
@@ -1003,9 +1032,9 @@ export class AurallisionSpatialHud extends xb.Script {
       onClick: () => this.onQueryWhoIsHere(),
     });
 
-    this._registerButton({
-      id: 'trainer_remove_last',
-      label: 'Remove Last',
+    this.trainerManageButton = this._registerButton({
+      id: 'trainer_manage_models',
+      label: 'Manage Models',
       width: 0.255,
       height: 0.036,
       x: 0.136,
@@ -1015,8 +1044,412 @@ export class AurallisionSpatialHud extends xb.Script {
       canvasH: 92,
       fontSize: 27,
       parent: this.trainerGroup,
-      onClick: () => this.onRemoveLastModel(),
+      onClick: () => this.setManagerPanelOpen(true),
     });
+  }
+
+  /**
+   * 3D Spatial Trained Models & Weights Manager (`0.64m x 0.34m`).
+   * Lets users inspect, rename, refine/retrain, or delete individual enrolled Faces and Custom Cues,
+   * or clear all Faces, all Cues, or all Weights with safe 2-tap armed confirmation.
+   */
+  _buildModelManagerPanel() {
+    this.managerGroup = new THREE.Group();
+    this.managerGroup.position.set(0, -0.005, -1.33);
+    this.managerGroup.rotation.x = -0.02;
+    this.managerGroup.visible = false;
+    this.hudRoot.add(this.managerGroup);
+
+    this.managerBgCanvas = document.createElement('canvas');
+    this.managerBgCanvas.width = 1024;
+    this.managerBgCanvas.height = 544;
+    this.managerBgTexture = new THREE.CanvasTexture(this.managerBgCanvas);
+    this.managerBgTexture.colorSpace = THREE.SRGBColorSpace;
+
+    const bgMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.64, 0.34),
+      new THREE.MeshBasicMaterial({
+        map: this.managerBgTexture,
+        transparent: true,
+        depthTest: false,
+        depthWrite: false,
+      })
+    );
+    bgMesh.position.set(0, 0, -0.005);
+    bgMesh.renderOrder = 1002;
+    this.managerGroup.add(bgMesh);
+
+    // Header Row: Back to Trainer & Close
+    this._registerButton({
+      id: 'mgr_back',
+      label: '← Trainer',
+      width: 0.132,
+      height: 0.034,
+      x: -0.228,
+      y: 0.128,
+      z: 0.006,
+      canvasW: 280,
+      canvasH: 88,
+      fontSize: 25,
+      parent: this.managerGroup,
+      onClick: () => {
+        this.setManagerPanelOpen(false);
+        this.setTrainerPanelOpen(true);
+      },
+    });
+
+    this._registerButton({
+      id: 'mgr_close',
+      label: 'Close ×',
+      width: 0.112,
+      height: 0.034,
+      x: 0.238,
+      y: 0.128,
+      z: 0.006,
+      canvasW: 250,
+      canvasH: 88,
+      fontSize: 25,
+      parent: this.managerGroup,
+      onClick: () => this.setManagerPanelOpen(false),
+    });
+
+    // 4 Paginated Item Slots (Rename / Retrain / Delete Individual)
+    this.managerRowSlots = [];
+    const slotYs = [0.068, 0.026, -0.016, -0.058];
+    slotYs.forEach((rowY, slotIdx) => {
+      const editBtn = this._registerButton({
+        id: `mgr_item_edit_${slotIdx}`,
+        label: '',
+        width: 0.342,
+        height: 0.035,
+        x: -0.122,
+        y: rowY,
+        z: 0.006,
+        canvasW: 700,
+        canvasH: 88,
+        fontSize: 25,
+        align: 'left',
+        parent: this.managerGroup,
+        onClick: () => {
+          const item = this.managerRowSlots[slotIdx]?.item;
+          if (!item) return;
+          this.openNamePrompt({
+            renameTarget: {
+              kind: item.kind,
+              id: item.id,
+              oldLabel: item.label,
+            },
+          });
+        },
+      });
+
+      const retrainBtn = this._registerButton({
+        id: `mgr_item_retrain_${slotIdx}`,
+        label: '↻ Retrain',
+        width: 0.112,
+        height: 0.035,
+        x: 0.114,
+        y: rowY,
+        z: 0.006,
+        canvasW: 240,
+        canvasH: 88,
+        fontSize: 24,
+        parent: this.managerGroup,
+        onClick: () => {
+          const item = this.managerRowSlots[slotIdx]?.item;
+          if (!item) return;
+          this.setManagerPanelOpen(false);
+          this.onTrainLocalModel({
+            kind: item.trainKind,
+            label: item.label,
+          });
+        },
+      });
+
+      const clearBtn = this._registerButton({
+        id: `mgr_item_clear_${slotIdx}`,
+        label: '× Clear',
+        width: 0.106,
+        height: 0.035,
+        x: 0.232,
+        y: rowY,
+        z: 0.006,
+        canvasW: 230,
+        canvasH: 88,
+        fontSize: 24,
+        parent: this.managerGroup,
+        onClick: () => {
+          const item = this.managerRowSlots[slotIdx]?.item;
+          if (!item) return;
+          this._disarmClearScope();
+          this.onDeleteTrainedItem(item);
+        },
+      });
+
+      this.managerRowSlots.push({
+        item: null,
+        editBtn,
+        retrainBtn,
+        clearBtn,
+      });
+    });
+
+    // Optional Pagination Controls (shown when > 4 trained models exist)
+    this.mgrPrevPageBtn = this._registerButton({
+      id: 'mgr_prev_page',
+      label: '◀ Prev',
+      width: 0.112,
+      height: 0.028,
+      x: -0.075,
+      y: -0.092,
+      z: 0.006,
+      canvasW: 240,
+      canvasH: 76,
+      fontSize: 23,
+      parent: this.managerGroup,
+      onClick: () => {
+        if (this.managerPage > 0) {
+          this.managerPage--;
+          this._syncModelManagerRows();
+        }
+      },
+    });
+
+    this.mgrNextPageBtn = this._registerButton({
+      id: 'mgr_next_page',
+      label: 'Next ▶',
+      width: 0.112,
+      height: 0.028,
+      x: 0.075,
+      y: -0.092,
+      z: 0.006,
+      canvasW: 240,
+      canvasH: 76,
+      fontSize: 23,
+      parent: this.managerGroup,
+      onClick: () => {
+        const total = this._getManagedItemsList().length;
+        const maxPage = Math.max(0, Math.ceil(total / 4) - 1);
+        if (this.managerPage < maxPage) {
+          this.managerPage++;
+          this._syncModelManagerRows();
+        }
+      },
+    });
+
+    // Bottom Bulk Clear Weights Bar (Safe 2-Tap Armed Confirmation)
+    this.mgrClearFacesBtn = this._registerButton({
+      id: 'mgr_clear_faces',
+      label: 'Clear Faces (0)',
+      width: 0.188,
+      height: 0.036,
+      x: -0.198,
+      y: -0.128,
+      z: 0.006,
+      canvasW: 400,
+      canvasH: 88,
+      fontSize: 24,
+      parent: this.managerGroup,
+      onClick: () => this._handleBulkClearClick('faces'),
+    });
+
+    this.mgrClearCuesBtn = this._registerButton({
+      id: 'mgr_clear_cues',
+      label: 'Clear Cues (0)',
+      width: 0.188,
+      height: 0.036,
+      x: 0,
+      y: -0.128,
+      z: 0.006,
+      canvasW: 400,
+      canvasH: 88,
+      fontSize: 24,
+      parent: this.managerGroup,
+      onClick: () => this._handleBulkClearClick('cues'),
+    });
+
+    this.mgrClearAllBtn = this._registerButton({
+      id: 'mgr_clear_all',
+      label: 'Clear All Weights',
+      width: 0.194,
+      height: 0.036,
+      x: 0.198,
+      y: -0.128,
+      z: 0.006,
+      canvasW: 420,
+      canvasH: 88,
+      fontSize: 24,
+      parent: this.managerGroup,
+      onClick: () => this._handleBulkClearClick('all'),
+    });
+
+    this._syncModelManagerRows();
+  }
+
+  _getManagedItemsList() {
+    const faces = (this.enrolledModelsSummary?.faces || []).map((f) => ({
+      kind: 'face',
+      id: f.id,
+      label: f.label,
+      tag: `[Face] ${f.label} (${f.sampleCount || 0}f) ✎`,
+      trainKind: 'face',
+    }));
+    const cues = (this.enrolledModelsSummary?.cues || []).map((c) => ({
+      kind: 'cue',
+      id: c.id,
+      label: c.label,
+      tag: `[${c.modality === 'video' ? 'Vid' : 'Sound'}•T${c.tier || 2}] ${c.label} ✎`,
+      trainKind: c.modality === 'video' ? 'video' : 'audio',
+    }));
+    return [...faces, ...cues];
+  }
+
+  _disarmClearScope() {
+    this._armedClearScope = null;
+    if (this._armedClearTimer) {
+      clearTimeout(this._armedClearTimer);
+      this._armedClearTimer = null;
+    }
+    this._syncBulkClearButtonLabels();
+  }
+
+  _syncBulkClearButtonLabels() {
+    const faceCount = this.enrolledModelsSummary?.faces?.length || 0;
+    const cueCount = this.enrolledModelsSummary?.cues?.length || 0;
+
+    if (this.mgrClearFacesBtn) {
+      const armed = this._armedClearScope === 'faces';
+      this.mgrClearFacesBtn.setActive(armed);
+      this.mgrClearFacesBtn.setLabel(
+        armed ? 'Confirm Faces?' : `Clear Faces (${faceCount})`
+      );
+    }
+    if (this.mgrClearCuesBtn) {
+      const armed = this._armedClearScope === 'cues';
+      this.mgrClearCuesBtn.setActive(armed);
+      this.mgrClearCuesBtn.setLabel(
+        armed ? 'Confirm Cues?' : `Clear Cues (${cueCount})`
+      );
+    }
+    if (this.mgrClearAllBtn) {
+      const armed = this._armedClearScope === 'all';
+      this.mgrClearAllBtn.setActive(armed);
+      this.mgrClearAllBtn.setLabel(
+        armed ? 'Confirm Clear All?' : 'Clear All Weights'
+      );
+    }
+  }
+
+  _handleBulkClearClick(scope) {
+    const faceCount = this.enrolledModelsSummary?.faces?.length || 0;
+    const cueCount = this.enrolledModelsSummary?.cues?.length || 0;
+    const relevantCount =
+      scope === 'faces'
+        ? faceCount
+        : scope === 'cues'
+          ? cueCount
+          : faceCount + cueCount;
+
+    if (relevantCount === 0) {
+      const emptyMsg =
+        scope === 'faces'
+          ? 'No enrolled faces to clear.'
+          : scope === 'cues'
+            ? 'No custom cues to clear.'
+            : 'No trained weights to clear.';
+      this._announceMenu(emptyMsg, emptyMsg);
+      return;
+    }
+
+    if (this._armedClearScope === scope) {
+      this._disarmClearScope();
+      this.onClearWeights({ scope });
+      return;
+    }
+
+    this._disarmClearScope();
+    this._armedClearScope = scope;
+    this._syncBulkClearButtonLabels();
+    const targetName =
+      scope === 'faces'
+        ? `all ${faceCount} enrolled face profiles`
+        : scope === 'cues'
+          ? `all ${cueCount} custom cues`
+          : `all ${relevantCount} trained face and cue weights`;
+    this._announceMenu(
+      `Confirm required. Select Confirm again within 5 seconds to delete ${targetName}.`,
+      `⚠ Select Confirm again to clear ${targetName}`
+    );
+    this._armedClearTimer = setTimeout(() => {
+      this._disarmClearScope();
+    }, 5500);
+  }
+
+  _syncModelManagerRows() {
+    if (!this.managerRowSlots) return;
+    const items = this._getManagedItemsList();
+    const maxPage = Math.max(0, Math.ceil(items.length / 4) - 1);
+    if (this.managerPage > maxPage) {
+      this.managerPage = maxPage;
+    }
+    const offset = this.managerPage * 4;
+
+    this.managerRowSlots.forEach((slot, idx) => {
+      const item = items[offset + idx] || null;
+      slot.item = item;
+      const vis = Boolean(item);
+      slot.editBtn.mesh.visible = vis;
+      slot.retrainBtn.mesh.visible = vis;
+      slot.clearBtn.mesh.visible = vis;
+      if (item) {
+        slot.editBtn.setLabel(item.tag);
+      }
+    });
+
+    const hasPages = items.length > 4;
+    if (this.mgrPrevPageBtn) {
+      this.mgrPrevPageBtn.mesh.visible = Boolean(hasPages && this.managerPage > 0);
+    }
+    if (this.mgrNextPageBtn) {
+      this.mgrNextPageBtn.mesh.visible = Boolean(
+        hasPages && this.managerPage < maxPage
+      );
+    }
+
+    this._syncBulkClearButtonLabels();
+    this._renderManagerBackdrop();
+  }
+
+  setManagerPanelOpen(open) {
+    const next = Boolean(open);
+    const wasOpen = this.managerOpen;
+    this.managerOpen = next;
+    this._disarmClearScope();
+    if (next) {
+      this.managerPage = 0;
+      if (this.keyboardOpen) {
+        this.closeNamePrompt({ silent: true });
+      }
+    }
+    if (this.managerGroup) {
+      this.managerGroup.visible = Boolean(this.managerOpen && !this.keyboardOpen);
+    }
+    if (this.trainerGroup) {
+      this.trainerGroup.visible = Boolean(
+        this.showTrainerPanel && !this.managerOpen && !this.keyboardOpen
+      );
+    }
+    this._syncModelManagerRows();
+    this._syncVoiceFocusAfterLayoutChange();
+
+    if (this.managerOpen && !wasOpen && this.hudRoot.visible) {
+      const faceCount = this.enrolledModelsSummary?.faces?.length || 0;
+      const cueCount = this.enrolledModelsSummary?.cues?.length || 0;
+      this._announceMenu(
+        `Trained Models Manager. ${faceCount} face${faceCount === 1 ? '' : 's'} and ${cueCount} custom cue${cueCount === 1 ? '' : 's'}. Select any item to rename, Retrain to refine, Clear to delete individually, or Clear All at the bottom.`,
+        `Manage Weights: ${faceCount} Face(s) • ${cueCount} Cue(s)`
+      );
+    }
   }
 
   /**
@@ -1301,8 +1734,9 @@ export class AurallisionSpatialHud extends xb.Script {
     this.onTrainLocalModel({ kind, label: clean });
   }
 
-  openNamePrompt({ pendingKind = null } = {}) {
-    this.pendingTrainKind = pendingKind;
+  openNamePrompt({ pendingKind = null, renameTarget = null } = {}) {
+    this.pendingTrainKind = renameTarget ? null : pendingKind;
+    this.pendingRenameTarget = renameTarget || null;
     this.keyboardOpen = true;
     if (this.keyboardGroup) {
       this.keyboardGroup.visible = true;
@@ -1310,9 +1744,15 @@ export class AurallisionSpatialHud extends xb.Script {
     if (this.trainerGroup) {
       this.trainerGroup.visible = false;
     }
+    if (this.managerGroup) {
+      this.managerGroup.visible = false;
+    }
+    if (renameTarget?.oldLabel) {
+      this.setTrainDraftLabel(renameTarget.oldLabel);
+    }
 
     const presets =
-      pendingKind === 'audio'
+      (renameTarget?.kind === 'cue' || pendingKind === 'audio')
         ? ['Doorbell', 'Timer', 'Knock', 'Kettle', 'Alarm']
         : pendingKind === 'video'
           ? ['Crosswalk', 'Wave', 'Door', 'Package', 'Stove']
@@ -1321,8 +1761,9 @@ export class AurallisionSpatialHud extends xb.Script {
       if (presets[idx]) btn.setLabel(presets[idx]);
     });
 
-    const confirmLabel =
-      pendingKind === 'face'
+    const confirmLabel = renameTarget
+      ? '✓ Save New Name'
+      : pendingKind === 'face'
         ? '✓ Start Face Training (5s)'
         : pendingKind === 'audio'
           ? '✓ Start Sound Training (3.5s)'
@@ -1335,6 +1776,14 @@ export class AurallisionSpatialHud extends xb.Script {
     this.onFocusTextInput('train', this.trainDraftLabel);
     this._renderKeyboardBackdrop();
     this._syncVoiceFocusAfterLayoutChange();
+
+    if (renameTarget) {
+      this._announceMenu(
+        `Rename ${renameTarget.oldLabel}. Edit on the keyboard or select Speak, then press Save New Name.`,
+        `Rename: "${renameTarget.oldLabel}"`
+      );
+      return;
+    }
 
     const targetDesc =
       pendingKind === 'face'
@@ -1354,11 +1803,17 @@ export class AurallisionSpatialHud extends xb.Script {
     if (!this.keyboardOpen) return;
     this.keyboardOpen = false;
     this.pendingTrainKind = null;
+    this.pendingRenameTarget = null;
     if (this.keyboardGroup) {
       this.keyboardGroup.visible = false;
     }
+    if (this.managerGroup) {
+      this.managerGroup.visible = Boolean(this.managerOpen);
+    }
     if (this.trainerGroup) {
-      this.trainerGroup.visible = Boolean(this.showTrainerPanel);
+      this.trainerGroup.visible = Boolean(
+        this.showTrainerPanel && !this.managerOpen
+      );
     }
     this.setInputFocused(false);
     this._syncVoiceFocusAfterLayoutChange();
@@ -1376,8 +1831,19 @@ export class AurallisionSpatialHud extends xb.Script {
       );
       return false;
     }
+    const renameTarget = this.pendingRenameTarget;
     const kindToRun = this.pendingTrainKind;
     this.closeNamePrompt({ silent: true });
+
+    if (renameTarget) {
+      this.setTrainDraftLabel('');
+      this.onRenameTrainedItem({
+        ...renameTarget,
+        newLabel: clean,
+      });
+      return true;
+    }
+
     if (kindToRun) {
       this.onTrainLocalModel({ kind: kindToRun, label: clean });
     } else {
@@ -1994,9 +2460,27 @@ export class AurallisionSpatialHud extends xb.Script {
       trainer_card_audio: 'Train Sound, 3.5 seconds Microphone',
       train_video_btn: 'Train Front Camera Video, 3.5 seconds',
       trainer_card_video: 'Train Front Camera Video, 3.5 seconds',
+      train_manage_btn: 'Manage trained faces, cues, and weights',
+      trainer_manage_models: 'Manage trained faces, cues, and weights',
       trainer_whos_here: "Who's Here? Scan Front Camera faces",
       trainer_remove_last: 'Remove last trained model',
       trainer_close: 'Close Local Trainer',
+      mgr_back: 'Back to Local Trainer',
+      mgr_close: 'Close Models Manager',
+      mgr_prev_page: 'Previous page of trained models',
+      mgr_next_page: 'Next page of trained models',
+      mgr_clear_faces:
+        this._armedClearScope === 'faces'
+          ? 'Confirm clearing all enrolled faces'
+          : 'Clear all enrolled face weights',
+      mgr_clear_cues:
+        this._armedClearScope === 'cues'
+          ? 'Confirm clearing all custom cues'
+          : 'Clear all custom sound and video cue weights',
+      mgr_clear_all:
+        this._armedClearScope === 'all'
+          ? 'Confirm clearing all trained weights'
+          : 'Clear all trained face and cue weights',
       kb_display: this.trainDraftLabel
         ? `Typed name: ${this.trainDraftLabel}`
         : 'Name field empty',
@@ -2009,6 +2493,23 @@ export class AurallisionSpatialHud extends xb.Script {
       dismiss: this.trainingHudState?.active ? 'Cancel Training' : 'Dismiss Alert',
     };
     if (map[btn.id]) return map[btn.id];
+    if (btn.id?.startsWith('mgr_item_edit_')) {
+      const idx = Number(btn.id.replace('mgr_item_edit_', ''));
+      const item = this.managerRowSlots?.[idx]?.item;
+      return item
+        ? `${item.kind === 'face' ? 'Face' : 'Cue'} ${item.label}. Select to rename`
+        : 'Trained item';
+    }
+    if (btn.id?.startsWith('mgr_item_retrain_')) {
+      const idx = Number(btn.id.replace('mgr_item_retrain_', ''));
+      const item = this.managerRowSlots?.[idx]?.item;
+      return item ? `Retrain ${item.label}` : 'Retrain model';
+    }
+    if (btn.id?.startsWith('mgr_item_clear_')) {
+      const idx = Number(btn.id.replace('mgr_item_clear_', ''));
+      const item = this.managerRowSlots?.[idx]?.item;
+      return item ? `Delete ${item.label} weights` : 'Delete model';
+    }
     if (btn.id?.startsWith('kb_chip_')) return `Preset name: ${btn.label}`;
     if (btn.isKeyboardCharKey) return `Letter ${btn.label}`;
     return String(btn.label || btn.placeholder || btn.id).replace(/[▴▾⟳✓🎙●◐⚠◌○]/g, '').trim();
@@ -2124,11 +2625,14 @@ export class AurallisionSpatialHud extends xb.Script {
     const next = Boolean(open);
     const wasOpen = this.showTrainerPanel;
     this.showTrainerPanel = next;
-    if (!next && this.keyboardOpen) {
-      this.closeNamePrompt({ silent: true });
+    if (!next) {
+      if (this.keyboardOpen) this.closeNamePrompt({ silent: true });
+      if (this.managerOpen) this.setManagerPanelOpen(false);
     }
     if (this.trainerGroup) {
-      this.trainerGroup.visible = Boolean(this.showTrainerPanel && !this.keyboardOpen);
+      this.trainerGroup.visible = Boolean(
+        this.showTrainerPanel && !this.keyboardOpen && !this.managerOpen
+      );
     }
     if (this.hudTrainButton) {
       this.hudTrainButton.setActive(this.showTrainerPanel);
@@ -2180,7 +2684,21 @@ export class AurallisionSpatialHud extends xb.Script {
       faces: Array.isArray(faces) ? faces : [],
       cues: Array.isArray(cues) ? cues : [],
     };
+    const total =
+      this.enrolledModelsSummary.faces.length +
+      this.enrolledModelsSummary.cues.length;
+    if (this.trainerManageButton) {
+      this.trainerManageButton.setLabel(
+        total > 0 ? `Manage (${total})` : 'Manage Models'
+      );
+    }
+    if (this.submenuManageButton) {
+      this.submenuManageButton.setLabel(
+        total > 0 ? `Manage (${total})` : 'Manage'
+      );
+    }
     this._renderTrainerBackdrop();
+    this._syncModelManagerRows();
   }
 
   setMenuExpanded(expanded) {
@@ -2374,6 +2892,62 @@ export class AurallisionSpatialHud extends xb.Script {
     this.trainerBgTexture.needsUpdate = true;
   }
 
+  _renderManagerBackdrop() {
+    if (!this.managerBgCanvas || !this.managerBgTexture) return;
+    const ctx = this.managerBgCanvas.getContext('2d');
+    const w = this.managerBgCanvas.width;
+    const h = this.managerBgCanvas.height;
+    ctx.clearRect(0, 0, w, h);
+
+    const pad = 12;
+    drawRoundRect(ctx, pad, pad, w - pad * 2, h - pad * 2, 32);
+    ctx.fillStyle = GLIMMER.surfacePanel;
+    ctx.fill();
+
+    drawRoundRect(ctx, pad + 7, pad + 7, w - (pad + 7) * 2, h - (pad + 7) * 2, 26);
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = GLIMMER.borderInner;
+    ctx.stroke();
+
+    drawRoundRect(ctx, pad, pad, w - pad * 2, h - pad * 2, 32);
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = GLIMMER.borderDefault;
+    ctx.stroke();
+
+    const faceCount = this.enrolledModelsSummary?.faces?.length || 0;
+    const cueCount = this.enrolledModelsSummary?.cues?.length || 0;
+    const total = faceCount + cueCount;
+
+    ctx.fillStyle = GLIMMER.text;
+    ctx.font = '800 24px system-ui, -apple-system, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('TRAINED FACES & CUES  •  WEIGHTS', w / 2 + 6, 56);
+
+    if (total === 0) {
+      ctx.fillStyle = GLIMMER.textSoft;
+      ctx.font = '600 23px system-ui, -apple-system, sans-serif';
+      ctx.fillText(
+        'No trained FaceID profiles or custom cues stored yet.',
+        w / 2,
+        h / 2 - 20
+      );
+      ctx.font = '500 20px system-ui, -apple-system, sans-serif';
+      ctx.fillText(
+        'Tap "← Trainer" to enroll a Front-Camera face or sound/video cue.',
+        w / 2,
+        h / 2 + 18
+      );
+    } else if (total > 4) {
+      const totalPages = Math.ceil(total / 4);
+      ctx.fillStyle = GLIMMER.textSoft;
+      ctx.font = '600 18px system-ui, -apple-system, sans-serif';
+      ctx.fillText(`Page ${this.managerPage + 1} of ${totalPages}`, w / 2, 408);
+    }
+
+    this.managerBgTexture.needsUpdate = true;
+  }
+
   _renderKeyboardBackdrop() {
     if (!this.keyboardBgCanvas || !this.keyboardBgTexture) return;
     const ctx = this.keyboardBgCanvas.getContext('2d');
@@ -2396,8 +2970,9 @@ export class AurallisionSpatialHud extends xb.Script {
     ctx.strokeStyle = GLIMMER.borderFocus;
     ctx.stroke();
 
-    const title =
-      this.pendingTrainKind === 'face'
+    const title = this.pendingRenameTarget
+      ? `RENAME "${this.pendingRenameTarget.oldLabel.toUpperCase().slice(0, 22)}"`
+      : this.pendingTrainKind === 'face'
         ? 'ENTER NAME FOR FACE TRAINING  •  FRONT CAM (5S)'
         : this.pendingTrainKind === 'audio'
           ? 'ENTER NAME FOR SOUND CUE  •  MICROPHONE (3.5S)'
@@ -2447,6 +3022,7 @@ export class AurallisionSpatialHud extends xb.Script {
     GLIMMER = nextTheme;
     this._renderMenuBackdrop();
     this._renderTrainerBackdrop();
+    this._renderManagerBackdrop();
     this._renderKeyboardBackdrop();
     this._renderPhrasesBackdrop();
     for (const btn of this.buttons) {
@@ -2565,6 +3141,27 @@ export class AurallisionSpatialHud extends xb.Script {
         .map((id) => this.buttonMap.get(id))
         .filter((b) => b && this._isButtonVisible(b));
     }
+    if (this.managerOpen) {
+      orderedIds.push('mgr_back');
+      for (let s = 0; s < 4; s++) {
+        orderedIds.push(
+          `mgr_item_edit_${s}`,
+          `mgr_item_retrain_${s}`,
+          `mgr_item_clear_${s}`
+        );
+      }
+      orderedIds.push(
+        'mgr_prev_page',
+        'mgr_next_page',
+        'mgr_clear_faces',
+        'mgr_clear_cues',
+        'mgr_clear_all',
+        'mgr_close'
+      );
+      return orderedIds
+        .map((id) => this.buttonMap.get(id))
+        .filter((b) => b && this._isButtonVisible(b));
+    }
     if (this.showTrainerPanel) {
       orderedIds.push(
         'trainer_card_name',
@@ -2573,7 +3170,7 @@ export class AurallisionSpatialHud extends xb.Script {
         'trainer_card_audio',
         'trainer_card_video',
         'trainer_whos_here',
-        'trainer_remove_last',
+        'trainer_manage_models',
         'trainer_close'
       );
     }
@@ -2604,7 +3201,8 @@ export class AurallisionSpatialHud extends xb.Script {
           'train_name_input',
           'train_face_btn',
           'train_audio_btn',
-          'train_video_btn'
+          'train_video_btn',
+          'train_manage_btn'
         );
       }
     } else {
@@ -2635,6 +3233,7 @@ export class AurallisionSpatialHud extends xb.Script {
   moveVoiceFocus(delta = 1) {
     if (
       !this.keyboardOpen &&
+      !this.managerOpen &&
       !this.menuExpanded &&
       !this.showTrainerPanel &&
       !this.showPhrasesPanel &&

@@ -51,7 +51,7 @@ const POSITION_PATTERNS = [
 ];
 
 export const VOICE_COMMAND_CHEATSHEET =
-  'Say: "Open trainer", "Train face Alex", "Train sound Doorbell", "Train video Crosswalk", "Open menu", "Next", "Previous", "Select", "Rear camera top left", "Hide rear camera", "Safety check", "Quiet shield", or "Pause guardian".';
+  'Say: "Open trainer", "Manage models", "Train face Alex", "Delete face Alex", "Clear all weights", "Open menu", "Next", "Previous", "Select", "Rear camera top left", "Safety check", or "Quiet shield".';
 
 /**
  * Pure parser that maps a spoken transcript segment to a structured menu command
@@ -106,6 +106,51 @@ export function matchVoiceMenuCommand(rawTranscript, context = {}) {
   }
   if (/\b(?:speak|dictate)\s+(?:the\s+)?name\b/i.test(lower)) {
     return { id: 'dictate_train_name', label: 'Speak Name' };
+  }
+  if (
+    /\b(?:manage|view|list|edit)\s+(?:trained\s+|local\s+)?(?:models?|faces?|cues?|weights?|trainings?)\b/i.test(
+      lower
+    )
+  ) {
+    return { id: 'open_model_manager', label: 'Manage Trained Models' };
+  }
+  if (/\b(?:close|hide)\s+(?:the\s+)?(?:models?\s+)?manager\b/i.test(lower)) {
+    return { id: 'close_model_manager', label: 'Close Models Manager' };
+  }
+  if (
+    /\b(?:clear|delete|remove|reset|wipe)\s+all\s+(?:trained\s+|local\s+)?(?:weights?|trainings?|models?)\b/i.test(
+      lower
+    )
+  ) {
+    return { id: 'clear_all_weights', label: 'Clear All Weights' };
+  }
+  if (/\b(?:clear|delete|remove|wipe)\s+all\s+(?:enrolled\s+|trained\s+)?faces?\b/i.test(lower)) {
+    return { id: 'clear_all_faces', label: 'Clear All Faces' };
+  }
+  if (/\b(?:clear|delete|remove|wipe)\s+all\s+(?:trained\s+|custom\s+)?cues?\b/i.test(lower)) {
+    return { id: 'clear_all_cues', label: 'Clear All Cues' };
+  }
+  const delFaceMatch = cleaned.match(
+    /\b(?:delete|remove|clear)\s+(?:enrolled\s+|trained\s+)?face(?:\s+(?:for|named))?\s+(.+)$/i
+  );
+  if (delFaceMatch && delFaceMatch[1]?.trim() && !/^all\b/i.test(delFaceMatch[1].trim())) {
+    const targetLabel = delFaceMatch[1].trim().slice(0, 48);
+    return {
+      id: 'delete_named_face',
+      targetLabel,
+      label: `Clear Face: ${targetLabel}`,
+    };
+  }
+  const delCueMatch = cleaned.match(
+    /\b(?:delete|remove|clear)\s+(?:trained\s+|custom\s+)?(?:cue|sound)(?:\s+(?:for|named))?\s+(.+)$/i
+  );
+  if (delCueMatch && delCueMatch[1]?.trim() && !/^all\b/i.test(delCueMatch[1].trim())) {
+    const targetLabel = delCueMatch[1].trim().slice(0, 48);
+    return {
+      id: 'delete_named_cue',
+      targetLabel,
+      label: `Clear Cue: ${targetLabel}`,
+    };
   }
   // Never allow training commands targeting rear camera
   if (/\b(?:train|enroll|record|learn)\b/i.test(lower) && /\b(?:rear|vdo)\b/i.test(lower)) {
@@ -300,6 +345,7 @@ export function matchVoiceMenuCommand(rawTranscript, context = {}) {
 
   const navSurfaceOpen = Boolean(
     context.keyboardOpen ||
+      context.managerOpen ||
       context.menuExpanded ||
       context.trainerOpen ||
       context.phrasesOpen ||
@@ -321,6 +367,9 @@ export function matchVoiceMenuCommand(rawTranscript, context = {}) {
     if (navSurfaceOpen && (lower === 'close' || lower === 'cancel')) {
       if (context.keyboardOpen) {
         return { id: 'kb_cancel', label: 'Close Name Prompt' };
+      }
+      if (context.managerOpen) {
+        return { id: 'close_model_manager', label: 'Close Models Manager' };
       }
       return context.trainerOpen && !context.menuExpanded
         ? { id: 'close_trainer', label: 'Close XR Trainer' }

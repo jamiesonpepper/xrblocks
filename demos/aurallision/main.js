@@ -10,16 +10,16 @@ import { GoogleGenAI } from '@google/genai';
 import * as THREE from 'three';
 import { FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
 import * as xb from 'xrblocks';
-import { AuthVaultService } from './services/auth-vault.js?v=17';
+import { AuthVaultService } from './services/auth-vault.js?v=18';
 import {
   createDefaultProfile,
   normalizeProfile,
   hasHardOfHearingOptions,
   parseTriggerPhrases,
-} from './services/profile-config.js?v=17';
-import { FeedbackEngine } from './services/feedback-engine.js?v=17';
-import { GeminiLiveGuardian } from './services/gemini-live-guardian.js?v=17';
-import { LocalReflexEngine } from './services/local-reflex-engine.js?v=17';
+} from './services/profile-config.js?v=18';
+import { FeedbackEngine } from './services/feedback-engine.js?v=18';
+import { GeminiLiveGuardian } from './services/gemini-live-guardian.js?v=18';
+import { LocalReflexEngine } from './services/local-reflex-engine.js?v=18';
 import {
   OPTICS_MODES,
   detectBrowserDeviceProfile,
@@ -27,7 +27,7 @@ import {
   getEffectiveOpticsMode,
   loadSavedOpticsOverride,
   saveOpticsOverride,
-} from './services/device-profile.js?v=17';
+} from './services/device-profile.js?v=18';
 import {
   VDO_VIEWPORT_POSITIONS,
   parseVdoNinjaInput,
@@ -36,12 +36,12 @@ import {
   clearSavedVdoNinjaLink,
   loadVdoViewportPrefs,
   saveVdoViewportPrefs,
-} from './services/vdo-ninja-camera.js?v=17';
+} from './services/vdo-ninja-camera.js?v=18';
 import {
   VoiceMenuNavigator,
   VOICE_COMMAND_CHEATSHEET,
-} from './services/voice-menu-navigator.js?v=17';
-import { AurallisionSpatialHud } from './xr/aurallision-hud.js?v=17';
+} from './services/voice-menu-navigator.js?v=18';
+import { AurallisionSpatialHud } from './xr/aurallision-hud.js?v=18';
 
 // Self-heal if a browser initially loaded a pre-fix cached index.html from disk cache:
 // strip any legacy rear-cam training elements immediately and refresh the cached HTML once.
@@ -62,8 +62,8 @@ if (typeof document !== 'undefined') {
     });
   if (foundStaleTrainingDom && typeof window !== 'undefined') {
     try {
-      if (sessionStorage.getItem('aurallision_html_revalidated') !== 'v17') {
-        sessionStorage.setItem('aurallision_html_revalidated', 'v17');
+      if (sessionStorage.getItem('aurallision_html_revalidated') !== 'v18') {
+        sessionStorage.setItem('aurallision_html_revalidated', 'v18');
         fetch(window.location.pathname, { cache: 'reload' })
           .then(() => window.location.reload())
           .catch(() => {});
@@ -78,6 +78,8 @@ let vdoSetupPreviewTimer = null;
 let voiceStatusPillTimer = null;
 let activeDictationGeneration = 0;
 let cancelActiveAudioDictation = null;
+let armedSetupClearScope = null;
+let armedSetupClearTimer = null;
 let xrInitialized = false;
 let xrInitPromise = null;
 let currentProfile = createDefaultProfile(['deaf_hoh']);
@@ -171,13 +173,22 @@ const els = {
   cueTierSelect: document.getElementById('cue-tier-select'),
   trainCueBtn: document.getElementById('train-cue-btn'),
   webaiTrainStatus: document.getElementById('webai-train-status'),
+  cuesMgmtRow: document.getElementById('cues-mgmt-row'),
+  cuesMgmtSummary: document.getElementById('cues-mgmt-summary'),
+  clearCuesBtn: document.getElementById('clear-cues-btn'),
   trainedCuesList: document.getElementById('trained-cues-list'),
   faceNameInput: document.getElementById('face-name-input'),
   trainFaceBtn: document.getElementById('train-face-btn'),
   facePreviewRow: document.getElementById('face-preview-row'),
   faceCropCanvas: document.getElementById('face-crop-canvas'),
   faceTrainStatus: document.getElementById('face-train-status'),
+  facesMgmtRow: document.getElementById('faces-mgmt-row'),
+  facesMgmtSummary: document.getElementById('faces-mgmt-summary'),
+  clearFacesBtn: document.getElementById('clear-faces-btn'),
   trainedFacesList: document.getElementById('trained-faces-list'),
+  weightsVaultBar: document.getElementById('weights-vault-bar'),
+  weightsVaultSummary: document.getElementById('weights-vault-summary'),
+  clearAllWeightsBtn: document.getElementById('clear-all-weights-btn'),
   setupFeedback: document.getElementById('setup-feedback'),
   saveProfileBtn: document.getElementById('save-profile-btn'),
   launchBtn: document.getElementById('launch-btn'),
@@ -489,6 +500,36 @@ const spatialHud = new AurallisionSpatialHud({
   },
   onRemoveLastModel: () => {
     removeLastLocalModelFromHud();
+  },
+  onDeleteTrainedItem: ({ kind, id, label }) => {
+    if (kind === 'face') {
+      localReflex.removeFace(id);
+    } else {
+      localReflex.removeCue(id);
+    }
+    feedback.playEarcon('active');
+    showVoiceToast(`Cleared ${label}`);
+    announceMenuGuidance(
+      `Cleared ${kind === 'face' ? 'face profile' : 'custom cue'} ${label}.`,
+      { caption: `✓ Cleared ${kind === 'face' ? 'FaceID' : 'Cue'}: "${label}"` }
+    );
+  },
+  onRenameTrainedItem: ({ kind, id, oldLabel, newLabel }) => {
+    const clean = String(newLabel || '').trim();
+    if (!clean) return;
+    if (kind === 'face') {
+      localReflex.renameFace(id, clean);
+    } else {
+      localReflex.renameCue(id, clean);
+    }
+    feedback.playEarcon('active');
+    showVoiceToast(`Renamed: ${clean}`);
+    announceMenuGuidance(`Renamed ${oldLabel} to ${clean}.`, {
+      caption: `✓ Renamed "${oldLabel}" → "${clean}"`,
+    });
+  },
+  onClearWeights: ({ scope }) => {
+    clearTrainedWeightsByScope(scope);
   },
   onMenuAnnouncement: ({ spoken, caption, interrupt = true }) => {
     announceMenuGuidance(spoken, { caption, interrupt });
@@ -954,6 +995,160 @@ function readProfileFromForm() {
   });
 }
 
+function disarmSetupClearScope() {
+  armedSetupClearScope = null;
+  if (armedSetupClearTimer) {
+    clearTimeout(armedSetupClearTimer);
+    armedSetupClearTimer = null;
+  }
+  if (els.clearCuesBtn) {
+    els.clearCuesBtn.classList.remove('armed');
+    els.clearCuesBtn.textContent = 'Clear All Cues';
+  }
+  if (els.clearFacesBtn) {
+    els.clearFacesBtn.classList.remove('armed');
+    els.clearFacesBtn.textContent = 'Clear All Faces';
+  }
+  if (els.clearAllWeightsBtn) {
+    els.clearAllWeightsBtn.classList.remove('armed');
+    els.clearAllWeightsBtn.textContent = 'Clear All Weights & Trainings';
+  }
+}
+
+function clearTrainedWeightsByScope(scope = 'all') {
+  disarmSetupClearScope();
+  feedback.playEarcon('active');
+  if (scope === 'faces') {
+    const n = localReflex.clearAllFaces();
+    const msg = n > 0 ? `Cleared all ${n} enrolled FaceID profile(s) and weights.` : 'No enrolled faces to clear.';
+    if (els.faceTrainStatus) els.faceTrainStatus.textContent = msg;
+    showVoiceToast('Cleared All Faces');
+    announceMenuGuidance(msg, { caption: msg });
+    return n;
+  }
+  if (scope === 'cues') {
+    const n = localReflex.clearAllCues();
+    const msg = n > 0 ? `Cleared all ${n} custom sound and video cue(s) and weights.` : 'No custom cues to clear.';
+    if (els.webaiTrainStatus) els.webaiTrainStatus.textContent = msg;
+    showVoiceToast('Cleared All Cues');
+    announceMenuGuidance(msg, { caption: msg });
+    return n;
+  }
+  const { clearedFaces, clearedCues, totalCleared } = localReflex.clearAllWeights();
+  const msg =
+    totalCleared > 0
+      ? `Cleared all trained weights (${clearedFaces} face(s), ${clearedCues} cue(s)) from device and Firestore.`
+      : 'No trained weights to clear.';
+  if (els.webaiTrainStatus) els.webaiTrainStatus.textContent = msg;
+  if (els.faceTrainStatus) els.faceTrainStatus.textContent = msg;
+  showVoiceToast('Cleared All Weights');
+  announceMenuGuidance(msg, { caption: msg });
+  return totalCleared;
+}
+
+function handleSetupBulkClearClick(scope, btnEl, confirmLabel) {
+  if (armedSetupClearScope === scope) {
+    clearTrainedWeightsByScope(scope);
+    return;
+  }
+  disarmSetupClearScope();
+  armedSetupClearScope = scope;
+  if (btnEl) {
+    btnEl.classList.add('armed');
+    btnEl.textContent = confirmLabel;
+  }
+  setSetupFeedback(`${confirmLabel} Click again within 5 seconds to delete from device and Firestore.`);
+  armedSetupClearTimer = setTimeout(() => {
+    disarmSetupClearScope();
+  }, 5500);
+}
+
+function buildManagedChipElement({
+  badgeText,
+  label,
+  kind,
+  onRename,
+  onRetrain,
+  onDelete,
+}) {
+  const chip = document.createElement('span');
+  chip.className = 'cue-chip';
+
+  const labelSpan = document.createElement('span');
+  labelSpan.textContent = `${badgeText} ${label}`;
+
+  const actions = document.createElement('span');
+  actions.className = 'cue-chip-actions';
+
+  const renameBtn = document.createElement('button');
+  renameBtn.type = 'button';
+  renameBtn.textContent = '✎';
+  renameBtn.title = `Rename ${label}`;
+  renameBtn.setAttribute('aria-label', `Rename ${kind} ${label}`);
+  renameBtn.addEventListener('click', () => {
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'cue-chip-rename-input';
+    input.value = label;
+    input.maxLength = 48;
+    input.setAttribute('aria-label', `New name for ${label}`);
+
+    const commitRename = () => {
+      const next = input.value.trim();
+      if (next && next !== label) {
+        onRename(next);
+      } else {
+        labelSpan.hidden = false;
+        actions.hidden = false;
+        input.remove();
+      }
+    };
+    input.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        commitRename();
+      } else if (ev.key === 'Escape') {
+        ev.preventDefault();
+        labelSpan.hidden = false;
+        actions.hidden = false;
+        input.remove();
+      }
+    });
+    input.addEventListener('blur', commitRename, { once: true });
+
+    labelSpan.hidden = true;
+    actions.hidden = true;
+    chip.insertBefore(input, actions);
+    input.focus();
+    input.select();
+  });
+
+  const retrainBtn = document.createElement('button');
+  retrainBtn.type = 'button';
+  retrainBtn.textContent = '↻';
+  retrainBtn.title = `Retrain / refine ${label}`;
+  retrainBtn.setAttribute('aria-label', `Retrain ${kind} ${label}`);
+  retrainBtn.addEventListener('click', () => {
+    onRetrain();
+  });
+
+  const delBtn = document.createElement('button');
+  delBtn.type = 'button';
+  delBtn.textContent = '×';
+  delBtn.title = `Delete ${label} weights`;
+  delBtn.setAttribute('aria-label', `Delete ${kind} ${label}`);
+  delBtn.addEventListener('click', () => {
+    onDelete();
+  });
+
+  actions.appendChild(renameBtn);
+  actions.appendChild(retrainBtn);
+  actions.appendChild(delBtn);
+  chip.appendChild(labelSpan);
+  chip.appendChild(actions);
+  return chip;
+}
+
 function renderWebAiStatus(st) {
   if (els.optWebaiAudio && st?.prefs) {
     els.optWebaiAudio.checked = st.prefs.enableAudioReflex;
@@ -965,6 +1160,11 @@ function renderWebAiStatus(st) {
     els.optWebaiFace.checked = st.prefs.enableFaceRecognition;
   }
 
+  const classes = Array.isArray(st?.trainedClasses) ? st.trainedClasses : [];
+  const faces = Array.isArray(st?.trainedFaces) ? st.trainedFaces : [];
+  const cueCount = classes.length;
+  const faceCount = faces.length;
+
   if (els.webaiStatusBadge && st) {
     const parts = [];
     if (st.audio?.state === 'ready') parts.push('YAMNet');
@@ -974,57 +1174,85 @@ function renderWebAiStatus(st) {
     if (st.face?.state === 'ready') parts.push('FaceID');
     else if (st.face?.state === 'loading') parts.push('FaceID...');
 
-    const cueCount = st.trainedClasses?.length || 0;
-    const faceCount = st.trainedFaces?.length || 0;
     if (cueCount > 0) parts.push(`${cueCount} Cue${cueCount > 1 ? 's' : ''}`);
     if (faceCount > 0) parts.push(`${faceCount} Face${faceCount > 1 ? 's' : ''}`);
     els.webaiStatusBadge.textContent = parts.length ? parts.join(' • ') : 'WebAI Ready on Activate';
   }
 
   spatialHud.setEnrolledModelsSummary({
-    faces: st?.trainedFaces || [],
-    cues: st?.trainedClasses || [],
+    faces,
+    cues: classes,
   });
+
+  if (els.cuesMgmtRow) {
+    els.cuesMgmtRow.hidden = cueCount === 0;
+    if (els.cuesMgmtSummary && cueCount > 0) {
+      const approxCueKb = ((cueCount * 544 * 2) / 1024).toFixed(1);
+      els.cuesMgmtSummary.textContent = `Trained Sound & Front-Video Cues (${cueCount}/16 • ~${approxCueKb} KB f16)`;
+    }
+  }
+
+  if (els.facesMgmtRow) {
+    els.facesMgmtRow.hidden = faceCount === 0;
+    if (els.facesMgmtSummary && faceCount > 0) {
+      const approxFaceKb = ((faceCount * 1280 * 2) / 1024).toFixed(1);
+      els.facesMgmtSummary.textContent = `Enrolled FaceID Profiles (${faceCount}/16 • ~${approxFaceKb} KB f16)`;
+    }
+  }
+
+  if (els.weightsVaultBar) {
+    const totalModels = cueCount + faceCount;
+    els.weightsVaultBar.hidden = totalModels === 0;
+    if (els.weightsVaultSummary && totalModels > 0) {
+      const totalKb = (((cueCount * 544 + faceCount * 1280) * 2) / 1024).toFixed(1);
+      els.weightsVaultSummary.textContent = `Stored Local Weights: ${faceCount} Face(s), ${cueCount} Cue(s) (~${totalKb} KB f16 synced to Firestore)`;
+    }
+  }
+
+  if (cueCount + faceCount === 0) {
+    disarmSetupClearScope();
+  }
 
   if (els.trainedCuesList && st) {
     els.trainedCuesList.textContent = '';
-    const classes = Array.isArray(st.trainedClasses) ? st.trainedClasses : [];
     for (const cue of classes) {
-      const chip = document.createElement('span');
-      chip.className = 'cue-chip';
       const modTag = cue.modality === 'video' ? 'Front Video' : 'Audio';
-      const labelSpan = document.createElement('span');
-      labelSpan.textContent = `[${modTag} • T${cue.tier || 2}] ${cue.label}`;
-      const delBtn = document.createElement('button');
-      delBtn.type = 'button';
-      delBtn.textContent = '×';
-      delBtn.setAttribute('aria-label', `Delete custom cue ${cue.label}`);
-      delBtn.addEventListener('click', () => {
-        localReflex.removeCue(cue.id);
+      const sampleTag = cue.sampleCount ? ` • ${cue.sampleCount}s` : '';
+      const chip = buildManagedChipElement({
+        badgeText: `[${modTag} • T${cue.tier || 2}${sampleTag}]`,
+        label: cue.label,
+        kind: 'custom cue',
+        onRename: (nextLabel) => localReflex.renameCue(cue.id, nextLabel),
+        onRetrain: () =>
+          startLocalModelTraining({
+            kind: cue.modality === 'video' ? 'video' : 'audio',
+            label: cue.label,
+            tier: cue.tier || 2,
+            fromXr: false,
+          }),
+        onDelete: () => localReflex.removeCue(cue.id),
       });
-      chip.appendChild(labelSpan);
-      chip.appendChild(delBtn);
       els.trainedCuesList.appendChild(chip);
     }
   }
 
   if (els.trainedFacesList && st) {
     els.trainedFacesList.textContent = '';
-    const faces = Array.isArray(st.trainedFaces) ? st.trainedFaces : [];
     for (const person of faces) {
-      const chip = document.createElement('span');
-      chip.className = 'cue-chip';
-      const labelSpan = document.createElement('span');
-      labelSpan.textContent = `[FaceID] ${person.label} (${person.sampleCount || 0}f)`;
-      const delBtn = document.createElement('button');
-      delBtn.type = 'button';
-      delBtn.textContent = '×';
-      delBtn.setAttribute('aria-label', `Delete enrolled face ${person.label}`);
-      delBtn.addEventListener('click', () => {
-        localReflex.removeFace(person.id);
+      const chip = buildManagedChipElement({
+        badgeText: `[FaceID • ${person.sampleCount || 0}f]`,
+        label: person.label,
+        kind: 'enrolled face',
+        onRename: (nextLabel) => localReflex.renameFace(person.id, nextLabel),
+        onRetrain: () =>
+          startLocalModelTraining({
+            kind: 'face',
+            label: person.label,
+            tier: person.tier || 2,
+            fromXr: false,
+          }),
+        onDelete: () => localReflex.removeFace(person.id),
       });
-      chip.appendChild(labelSpan);
-      chip.appendChild(delBtn);
       els.trainedFacesList.appendChild(chip);
     }
   }
@@ -1210,6 +1438,7 @@ authVault.onChange(async (state) => {
     spatialHud.setActiveVisible(false);
     spatialHud.setMenuExpanded(false);
     spatialHud.setTrainerPanelOpen(false);
+    spatialHud.setManagerPanelOpen(false);
     spatialHud.closeNamePrompt({ silent: true });
     clearEdgeGlows();
     els.setupOverlay.hidden = false;
@@ -2173,6 +2402,28 @@ if (els.trainCueBtn) {
   });
 }
 
+if (els.clearCuesBtn) {
+  els.clearCuesBtn.addEventListener('click', () => {
+    handleSetupBulkClearClick('cues', els.clearCuesBtn, 'Confirm Clear Cues?');
+  });
+}
+
+if (els.clearFacesBtn) {
+  els.clearFacesBtn.addEventListener('click', () => {
+    handleSetupBulkClearClick('faces', els.clearFacesBtn, 'Confirm Clear Faces?');
+  });
+}
+
+if (els.clearAllWeightsBtn) {
+  els.clearAllWeightsBtn.addEventListener('click', () => {
+    handleSetupBulkClearClick(
+      'all',
+      els.clearAllWeightsBtn,
+      'Confirm Clear All Weights?'
+    );
+  });
+}
+
 if (els.optOpticsMode) {
   els.optOpticsMode.value = opticsOverride;
   els.optOpticsMode.addEventListener('change', () => {
@@ -2452,6 +2703,9 @@ window.addEventListener('keydown', (e) => {
       if (spatialHud.keyboardOpen) {
         spatialHud.closeNamePrompt();
       }
+      if (spatialHud.managerOpen) {
+        spatialHud.setManagerPanelOpen(false);
+      }
       if (spatialHud.showTrainerPanel) {
         spatialHud.setTrainerPanelOpen(false);
       }
@@ -2526,6 +2780,53 @@ function executeVoiceMenuCommand(cmd) {
     case 'close_trainer':
       spatialHud.setTrainerPanelOpen(false);
       showVoiceToast('Closed XR Local Trainer');
+      break;
+    case 'open_model_manager':
+      spatialHud.setManagerPanelOpen(true);
+      showVoiceToast('Manage Trained Models');
+      break;
+    case 'close_model_manager':
+      spatialHud.setManagerPanelOpen(false);
+      showVoiceToast('Closed Models Manager');
+      break;
+    case 'delete_named_face': {
+      const removed = localReflex.removeFaceByName(cmd.targetLabel);
+      if (removed) {
+        showVoiceToast(`Cleared Face: ${removed.label}`);
+        announceMenuGuidance(`Cleared face profile ${removed.label}.`, {
+          caption: `✓ Cleared FaceID: "${removed.label}"`,
+        });
+      } else {
+        announceMenuGuidance(
+          `No enrolled face matching ${cmd.targetLabel} was found.`,
+          { caption: `No face matching "${cmd.targetLabel}"` }
+        );
+      }
+      break;
+    }
+    case 'delete_named_cue': {
+      const removed = localReflex.removeCueByName(cmd.targetLabel);
+      if (removed) {
+        showVoiceToast(`Cleared Cue: ${removed.label}`);
+        announceMenuGuidance(`Cleared custom cue ${removed.label}.`, {
+          caption: `✓ Cleared Cue: "${removed.label}"`,
+        });
+      } else {
+        announceMenuGuidance(
+          `No custom cue matching ${cmd.targetLabel} was found.`,
+          { caption: `No cue matching "${cmd.targetLabel}"` }
+        );
+      }
+      break;
+    }
+    case 'clear_all_faces':
+      clearTrainedWeightsByScope('faces');
+      break;
+    case 'clear_all_cues':
+      clearTrainedWeightsByScope('cues');
+      break;
+    case 'clear_all_weights':
+      clearTrainedWeightsByScope('all');
       break;
     case 'dictate_train_name':
       if (!spatialHud.showTrainerPanel && !spatialHud.keyboardOpen) {
@@ -2773,6 +3074,7 @@ const voiceNav = new VoiceMenuNavigator({
   getContext: () => ({
     hudActive: Boolean(spatialHud.hudRoot?.visible),
     keyboardOpen: Boolean(spatialHud.keyboardOpen),
+    managerOpen: Boolean(spatialHud.managerOpen),
     menuExpanded: Boolean(spatialHud.menuExpanded),
     trainerOpen: Boolean(spatialHud.showTrainerPanel),
     phrasesOpen: Boolean(spatialHud.showPhrasesPanel),
