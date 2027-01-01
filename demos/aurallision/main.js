@@ -10,16 +10,16 @@ import { GoogleGenAI } from '@google/genai';
 import * as THREE from 'three';
 import { FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
 import * as xb from 'xrblocks';
-import { AuthVaultService } from './services/auth-vault.js?v=19';
+import { AuthVaultService } from './services/auth-vault.js?v=20';
 import {
   createDefaultProfile,
   normalizeProfile,
   hasHardOfHearingOptions,
   parseTriggerPhrases,
-} from './services/profile-config.js?v=19';
-import { FeedbackEngine } from './services/feedback-engine.js?v=19';
-import { GeminiLiveGuardian } from './services/gemini-live-guardian.js?v=19';
-import { LocalReflexEngine } from './services/local-reflex-engine.js?v=19';
+} from './services/profile-config.js?v=20';
+import { FeedbackEngine } from './services/feedback-engine.js?v=20';
+import { GeminiLiveGuardian } from './services/gemini-live-guardian.js?v=20';
+import { LocalReflexEngine } from './services/local-reflex-engine.js?v=20';
 import {
   OPTICS_MODES,
   detectBrowserDeviceProfile,
@@ -27,7 +27,7 @@ import {
   getEffectiveOpticsMode,
   loadSavedOpticsOverride,
   saveOpticsOverride,
-} from './services/device-profile.js?v=19';
+} from './services/device-profile.js?v=20';
 import {
   VDO_VIEWPORT_POSITIONS,
   parseVdoNinjaInput,
@@ -36,12 +36,12 @@ import {
   clearSavedVdoNinjaLink,
   loadVdoViewportPrefs,
   saveVdoViewportPrefs,
-} from './services/vdo-ninja-camera.js?v=19';
+} from './services/vdo-ninja-camera.js?v=20';
 import {
   VoiceMenuNavigator,
   VOICE_COMMAND_CHEATSHEET,
-} from './services/voice-menu-navigator.js?v=19';
-import { AurallisionSpatialHud } from './xr/aurallision-hud.js?v=19';
+} from './services/voice-menu-navigator.js?v=20';
+import { AurallisionSpatialHud } from './xr/aurallision-hud.js?v=20';
 
 // Self-heal if a browser initially loaded a pre-fix cached index.html from disk cache:
 // strip any legacy rear-cam training elements immediately and refresh the cached HTML once.
@@ -62,8 +62,8 @@ if (typeof document !== 'undefined') {
     });
   if (foundStaleTrainingDom && typeof window !== 'undefined') {
     try {
-      if (sessionStorage.getItem('aurallision_html_revalidated') !== 'v19') {
-        sessionStorage.setItem('aurallision_html_revalidated', 'v19');
+      if (sessionStorage.getItem('aurallision_html_revalidated') !== 'v20') {
+        sessionStorage.setItem('aurallision_html_revalidated', 'v20');
         fetch(window.location.pathname, { cache: 'reload' })
           .then(() => window.location.reload())
           .catch(() => {});
@@ -2195,19 +2195,9 @@ async function queryWhoIsHere() {
 
   if (guardian.session && !guardian.isPaused) {
     guardian.sendTextPrompt(
-      `Tell me briefly who is in front of me right now. (Authoritative on-device FaceID scan just found: ${
-        present.length
-          ? present
-              .map((p) => `${p.name} ${p.positionDescription} (${p.confidencePercent}%)`)
-              .join(', ')
-          : summary.unrecognizedFacesInView > 0
-            ? `${summary.unrecognizedFacesInView} unenrolled person(s) in view`
-            : 'no faces currently in front view'
-      }; enrolled FaceID profiles: ${
-        enrolled.length ? enrolled.map((f) => f.name).join(', ') : 'none'
-      }.)`
+      'Who is in front of me right now, and what are they doing? Answer naturally in one short sentence.'
     );
-  } else if (currentProfile.outputs?.spokenAudio) {
+  } else if (shouldReadMenuAloud()) {
     feedback.speakLocal(`${headline}. ${detail}`, { force: true, interrupt: true });
   }
   return summary;

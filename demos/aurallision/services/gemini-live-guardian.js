@@ -960,11 +960,14 @@ export class GeminiLiveGuardian {
     const outputTx = message?.serverContent?.outputTranscription?.text;
     if (outputTx && Date.now() >= this._muteModelTurnUntil) {
       this.currentOutputText += outputTx;
-      this._emit('caption', {
-        source: 'guardian',
-        text: this.currentOutputText.trim(),
-        partial: true,
-      });
+      const cleanPartial = this._sanitizeGuardianOutputText(this.currentOutputText);
+      if (cleanPartial) {
+        this._emit('caption', {
+          source: 'guardian',
+          text: cleanPartial,
+          partial: true,
+        });
+      }
     }
 
     if (message?.serverContent?.turnComplete) {
@@ -982,10 +985,11 @@ export class GeminiLiveGuardian {
           partial: false,
         });
       }
-      if (this.currentOutputText.trim()) {
+      const cleanFinal = this._sanitizeGuardianOutputText(this.currentOutputText);
+      if (cleanFinal) {
         this._emit('caption', {
           source: 'guardian',
-          text: this.currentOutputText.trim(),
+          text: cleanFinal,
           partial: false,
         });
       }
@@ -993,6 +997,30 @@ export class GeminiLiveGuardian {
       this.currentOutputText = '';
       this._triggeredInCurrentTurn.clear();
     }
+  }
+
+  /**
+   * Strips any leaked internal tool-call narration or system-instruction phrases
+   * (e.g. "Calling query_local_trained_models..." or "Call local models when user asks who is here")
+   * so the 3D Caption Ribbon only displays natural user-facing Guardian responses.
+   */
+  _sanitizeGuardianOutputText(rawText) {
+    const raw = String(rawText || '').trim();
+    if (!raw) return '';
+
+    const leakPattern =
+      /(?:\bquery_local_trained_models\b|\bemit_guardian_alert\b|\bSYSTEM\s+CONTEXT\b|\bLOCAL\s+FACEID\s+(?:VERIFIED|PRESENCE)\b|\bcall(?:ing)?\s+(?:the\s+)?(?:local\s+(?:trained\s+)?models?|face\s*id\s+tool)\b|\bwhen(?:ever)?\s+(?:the\s+)?user\s+asks\s+who\s+is\s+(?:here|present|in\s+front)\b)/i;
+
+    if (!leakPattern.test(raw)) {
+      return raw;
+    }
+
+    // Filter only the offending meta-narration sentence(s) while preserving any real answer sentences
+    const sentences = raw.match(/[^.!?]+[.!?]*/g) || [raw];
+    const kept = sentences
+      .map((s) => s.trim())
+      .filter((s) => s && !leakPattern.test(s));
+    return kept.join(' ').replace(/\s+/g, ' ').trim();
   }
 
   _processStructuredAlert(args, { latencyOverrideMs = null, fromLocalReflex = false } = {}) {
@@ -1141,9 +1169,10 @@ export class GeminiLiveGuardian {
   }
 
   /**
-   * Pushes updated local FaceID / custom cue enrollment roster into the active Gemini Live
-   * session silently (`turnComplete: false`) so faces trained mid-session in the XR HUD are
-   * immediately queryable without restarting Guardian.
+   * Updates the enrolled FaceID / custom cue roster in runtimeContext and pushes an out-of-band
+   * systemInstruction update when `session.sendContextUpdate` is available.
+   * Never injects developer/tool rules via `sendClientContent` (`role: 'user'`), which would
+   * cause Gemini Live to acknowledge or echo internal tool instructions in the responses HUD.
    */
   notifyLocalModelsUpdated() {
     if (!this.localReflex) return false;
@@ -1155,25 +1184,33 @@ export class GeminiLiveGuardian {
     this.runtimeContext.enrolledCueNames = cues;
     if (!this.session || this.isPaused) return false;
 
-    const note = `[SYSTEM CONTEXT — DO NOT SPEAK UNLESS ASKED] Updated on-device local WebAI models. Enrolled FaceID people: ${
-      faces.length ? faces.join(', ') : 'none'
-    }. Enrolled custom cues: ${
-      cues.length ? cues.join(', ') : 'none'
-    }. Call query_local_trained_models whenever the user asks who is present or what models are trained.`;
-    try {
-      this.session.sendClientContent({
-        turns: [{ role: 'user', parts: [{ text: note }] }],
-        turnComplete: false,
-      });
-      return true;
-    } catch {
-      return false;
+    if (typeof this.session.sendContextUpdate === 'function') {
+      try {
+        this.session.sendContextUpdate({
+          systemInstruction: {
+            parts: [
+              {
+                text: buildGuardianSystemInstruction(
+                  this.profile,
+                  this.runtimeContext
+                ),
+              },
+            ],
+          },
+          tools: GUARDIAN_TOOLS,
+        });
+        return true;
+      } catch {
+        return false;
+      }
     }
+    return false;
   }
 
   /**
-   * Pushes silent real-time FaceID presence transitions into the live Gemini session
-   * (`turnComplete: false`) whenever an enrolled person steps into or leaves front-camera view.
+   * Temporarily boosts Front-Camera frame delivery when an enrolled person enters or leaves view
+   * so Gemini Live immediately receives an updated visual frame without injecting synthetic
+   * `role: 'user'` text turns into the conversation buffer.
    */
   notifyFacePresenceChanged(summary) {
     if (!this.session || this.isPaused || !summary) return false;
@@ -1192,39 +1229,10 @@ export class GeminiLiveGuardian {
     ) {
       return false;
     }
-    if (!present.length && now - this._lastPresenceContextAt < 2500) {
-      return false;
-    }
-
     this._lastPresenceContextSig = sig;
     this._lastPresenceContextAt = now;
-
-    const statusLine = present.length
-      ? `Currently visible in Front-Facing Camera via local FaceID: ${present
-          .map(
-            (p) =>
-              `${p.name} (${p.positionDescription || p.direction}, ${p.confidencePercent}% match)`
-          )
-          .join('; ')}.`
-      : 'No enrolled FaceID person is currently visible in the Front-Facing Camera.';
-    try {
-      this.session.sendClientContent({
-        turns: [
-          {
-            role: 'user',
-            parts: [
-              {
-                text: `[LOCAL FACEID PRESENCE UPDATE — SILENT CONTEXT ONLY, DO NOT SPEAK UNLESS ASKED] ${statusLine}`,
-              },
-            ],
-          },
-        ],
-        turnComplete: false,
-      });
-      return true;
-    } catch {
-      return false;
-    }
+    this.boostUntil = Math.max(this.boostUntil, now + 2500);
+    return true;
   }
 
   /**

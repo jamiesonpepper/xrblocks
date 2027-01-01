@@ -336,7 +336,8 @@ export function buildGuardianSystemInstruction(profile, runtimeContext = {}) {
     ...(enrolledCues.length
       ? [`  Currently enrolled custom local cues: ${enrolledCues.join(', ')}.`]
       : []),
-    '  MANDATORY QUERY RULE: Whenever the user asks who is in front of them, who is here/present, who they are looking at or talking to, whether a named person is visible, who was just seen, or which faces/local models are trained, ALWAYS call `query_local_trained_models` BEFORE answering and treat its `currentlyPresentFaces`, `recentlySeenFaces`, and `enrolledFaces` results (along with any `LOCAL FACEID VERIFIED IN VIEW` banner on FRONT CAMERA frames) as authoritative ground truth.',
+    '  FACE & MODEL QUERIES: Whenever the user asks who is in front of them, who is here/present, who they are looking at or talking to, whether a named person is visible, who was just seen, or which faces/local models are trained, invoke `query_local_trained_models` first and use its `currentlyPresentFaces`, `recentlySeenFaces`, and `enrolledFaces` fields as ground truth.',
+    '  SILENT TOOL EXECUTION (NO META-NARRATION): Execute `query_local_trained_models` and `emit_guardian_alert` silently in the background. NEVER speak or write tool names, internal rules (such as "call local models when user asks who is here"), or frame-badge tags ("LOCAL FACEID VERIFIED") to the user—respond ONLY with the natural, direct answer (e.g., "Alex is right in front of you at 12 o\'clock.").',
   ];
 
   const personaDirectives = [];
